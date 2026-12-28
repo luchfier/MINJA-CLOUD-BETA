@@ -2,11 +2,14 @@
 // SUPER ADMIN & EXECUTIVE NETWORK COMMAND CENTER (MinjaPhotobooth Enterprise)
 // Mendukung Tampilan Desktop Widescreen (1700px) & Mobile Smartphone via Cloudflare Tunnel
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, Suspense, lazy } from 'react';
+import { copyToClipboard } from '../../utils/clipboard';
 import {
   ShieldCheck,
   KeyRound,
   Lock,
+  Unlock,
+  MessageCircle,
   Printer,
   Smartphone,
   Copy,
@@ -41,13 +44,29 @@ import {
   Settings,
   Power,
   FileText,
+  Edit3,
+  Search,
 } from 'lucide-react';
 import { cloudApi, isJwtExpired } from '../../services/cloudApi';
-import { FleetTab } from './tabs/FleetTab';
-import { SessionsTab } from './tabs/SessionsTab';
-import { TransactionsTab } from './tabs/TransactionsTab';
-import { ExecutiveSummaryModal } from '../../components/admin/ExecutiveSummaryModal';
+import { LiveWibClock } from '../../components/common/LiveWibClock';
+import { getWibDateString, getWibMonthString, getWibDateOffsetString } from '../../utils/formatters';
 import { usePwaInstall } from '../../utils/usePwaInstall';
+
+const FleetTab = lazy(() =>
+  import('./tabs/FleetTab').then((m) => ({ default: m.FleetTab }))
+);
+const SessionsTab = lazy(() =>
+  import('./tabs/SessionsTab').then((m) => ({ default: m.SessionsTab }))
+);
+const TransactionsTab = lazy(() =>
+  import('./tabs/TransactionsTab').then((m) => ({ default: m.TransactionsTab }))
+);
+const SystemSettingsTab = lazy(() =>
+  import('./tabs/SystemSettingsTab').then((m) => ({ default: m.SystemSettingsTab }))
+);
+const ExecutiveSummaryModal = lazy(() =>
+  import('../../components/admin/ExecutiveSummaryModal').then((m) => ({ default: m.ExecutiveSummaryModal }))
+);
 import {
   CategorizedTransactionItem,
   TransactionSummaryDto,
@@ -59,13 +78,12 @@ import {
   PartnerDrilldownDetails,
   NetworkSessionItem,
 } from '../../types/api';
-import { PackageItem } from '../../types/package';
 
-export type TabKey = 'overview' | 'partners' | 'fleet' | 'sessions' | 'transactions';
+export type TabKey = 'overview' | 'partners' | 'fleet' | 'sessions' | 'transactions' | 'system';
 
 export const OwnerPortal: React.FC = () => {
   // ==========================================
-  // AUTENTIKASI PIN & SESI ADMIN
+  // AUTENTIKASI & SESI SUPER ADMIN
   // ==========================================
   const [token, setToken] = useState<string | null>(() => {
     const saved = localStorage.getItem('minja_owner_token');
@@ -100,7 +118,6 @@ export const OwnerPortal: React.FC = () => {
     if (pref === 'desktop' || pref === 'mobile') return pref;
     return getDetectedMode();
   });
-  const [currentTimeStr, setCurrentTimeStr] = useState('');
 
   useEffect(() => {
     const handleResize = () => {
@@ -109,15 +126,8 @@ export const OwnerPortal: React.FC = () => {
       }
     };
     window.addEventListener('resize', handleResize);
-    const clockTimer = setInterval(() => {
-      const now = new Date();
-      setCurrentTimeStr(
-        now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' WIB'
-      );
-    }, 1000);
     return () => {
       window.removeEventListener('resize', handleResize);
-      clearInterval(clockTimer);
     };
   }, [devicePref]);
 
@@ -139,7 +149,6 @@ export const OwnerPortal: React.FC = () => {
   // ==========================================
   // DATA STATES
   // ==========================================
-  const [packages, setPackages] = useState<PackageItem[]>([]);
   const [kiosks, setKiosks] = useState<KioskItem[]>([]);
   const [partners, setPartners] = useState<PartnerItem[]>([]);
 
@@ -153,13 +162,44 @@ export const OwnerPortal: React.FC = () => {
   // PWA Install & Executive Report States
   const { isInstallable, triggerInstall } = usePwaInstall();
   const [isExecutiveModalOpen, setIsExecutiveModalOpen] = useState(false);
+  const [executiveModalSource, setExecutiveModalSource] = useState<'overview' | 'transactions'>('overview');
+
+  // Bersihkan seluruh state sensitif di RAM (API key booth, password partner baru, transaksi, modal) saat logout / 401
+  const clearOwnerSessionState = useCallback(() => {
+    localStorage.removeItem('minja_owner_token');
+    hasInitializedMasterRef.current = false;
+    setToken(null);
+    setPasswordInput('');
+    setKiosks([]);
+    setPartners([]);
+    setNetworkAnalytics(null);
+    setSelectedDrilldownPartner(null);
+    setNetworkSessions([]);
+    setTransactions([]);
+    setTransactionSummary(null);
+    setSelectedTxDetail(null);
+    setCreatedPartnerResult(null);
+    setCreatedKioskResult(null);
+    setPartnerPassInput('');
+    setCurrentPassword('');
+    setNewPasswordInput('');
+    setConfirmPasswordInput('');
+    setNewCashierPin('');
+    setResetPinTarget(null);
+    setEditingKioskTarget(null);
+    setTargetLockKiosk(null);
+    setResendModalSession(null);
+    setIsExecutiveModalOpen(false);
+    setIsCreatePartnerModalOpen(false);
+    setIsCreateKioskModalOpen(false);
+    setIsLockKioskModalOpen(false);
+    setIsChangePasswordOpen(false);
+  }, []);
 
   // Tangkap event 401 Unauthorized secara terpusat & watchdog kedaluwarsa JWT proaktif
   useEffect(() => {
     const handleUnauthorized = () => {
-      localStorage.removeItem('minja_owner_token');
-      setToken(null);
-      setPasswordInput('');
+      clearOwnerSessionState();
       setLoginError('Sesi login telah kedaluwarsa. Silakan masukkan kredensial kembali.');
     };
 
@@ -181,7 +221,7 @@ export const OwnerPortal: React.FC = () => {
       clearInterval(intervalId);
       window.removeEventListener('visibilitychange', checkTokenExpiry);
     };
-  }, []);
+  }, [clearOwnerSessionState]);
 
   // ==========================================
   // GLOBAL FILTER JARINGAN (MULTI-TIER)
@@ -199,6 +239,8 @@ export const OwnerPortal: React.FC = () => {
   const handlePartnerFilterChange = (pId: string) => {
     setGlobalPartnerFilter(pId);
     setGlobalKioskFilter('ALL');
+    setSessionPage(1);
+    setTxPage(1);
   };
 
   // ==========================================
@@ -207,17 +249,21 @@ export const OwnerPortal: React.FC = () => {
   const [networkPeriod, setNetworkPeriod] = useState<
     'today' | 'yesterday' | '7d' | '30d' | 'this_month' | 'last_month' | 'custom'
   >('today');
-  const [customStartDate, setCustomStartDate] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 7);
-    return d.toISOString().slice(0, 10);
-  });
-  const [customEndDate, setCustomEndDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [customStartDate, setCustomStartDate] = useState<string>(() => getWibDateOffsetString(-7));
+  const [customEndDate, setCustomEndDate] = useState<string>(() => getWibDateString());
   const [networkAnalytics, setNetworkAnalytics] = useState<NetworkFinancialAnalyticsResponse | null>(null);
   const [isAnalyticsLoading, setIsAnalyticsLoading] = useState(false);
+  const [networkTrendMetric, setNetworkTrendMetric] = useState<'revenue' | 'minjaRoyalty' | 'partnerShare'>('revenue');
+
+  // Partner search & status filter
+  const [partnerSearch, setPartnerSearch] = useState('');
+  const [partnerStatusFilter, setPartnerStatusFilter] = useState<'ALL' | 'ACTIVE' | 'SUSPENDED'>('ALL');
 
   const fetchNetworkAnalytics = useCallback(async () => {
     if (!token) return;
+    if (networkPeriod === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate)) {
+      return;
+    }
     setIsAnalyticsLoading(true);
     try {
       const res = await cloudApi.getNetworkFinancialAnalytics(
@@ -245,7 +291,7 @@ export const OwnerPortal: React.FC = () => {
   // ==========================================
   const [selectedDrilldownPartner, setSelectedDrilldownPartner] = useState<PartnerDrilldownDetails | null>(null);
   const [isDrilldownLoading, setIsDrilldownLoading] = useState(false);
-  const [drilldownSubTab, setDrilldownSubTab] = useState<'booths' | 'packages' | 'vouchers' | 'cashiers' | 'financials' | 'passes'>('booths');
+  const [drilldownSubTab, setDrilldownSubTab] = useState<'booths' | 'vouchers' | 'cashiers' | 'financials' | 'passes'>('booths');
 
   // Hapus Booth Modal State (Putus Akses API)
   const [kioskToDelete, setKioskToDelete] = useState<KioskItem | null>(null);
@@ -276,11 +322,6 @@ export const OwnerPortal: React.FC = () => {
   const [resetPinTarget, setResetPinTarget] = useState<{ id: string; name: string } | null>(null);
   const [newCashierPin, setNewCashierPin] = useState('');
   const [isResettingPin, setIsResettingPin] = useState(false);
-
-  // Konfigurasi Paket Kiosk Modal State
-  const [packageConfigKiosk, setPackageConfigKiosk] = useState<KioskItem | null>(null);
-  const [disabledPackagesState, setDisabledPackagesState] = useState<string[]>([]);
-  const [isSavingPackages, setIsSavingPackages] = useState(false);
 
   const fetchPartnerDrilldown = async (partnerId: string) => {
     if (!token) return;
@@ -326,27 +367,6 @@ export const OwnerPortal: React.FC = () => {
     }
   };
 
-  const handleSavePackageConfig = async () => {
-    if (!token || !packageConfigKiosk) return;
-    setIsSavingPackages(true);
-    try {
-      const res = await cloudApi.updateKioskPackages(packageConfigKiosk.id, disabledPackagesState, token);
-      if (res.success) {
-        showFeedback('success', `Konfigurasi paket untuk ${packageConfigKiosk.name} berhasil disimpan!`);
-        setPackageConfigKiosk(null);
-        if (selectedDrilldownPartner) {
-          fetchPartnerDrilldown(selectedDrilldownPartner.partner.id);
-        }
-      } else {
-        showFeedback('error', res.error?.message || 'Gagal menyimpan paket');
-      }
-    } catch {
-      showFeedback('error', 'Gagal menghubungi server');
-    } finally {
-      setIsSavingPackages(false);
-    }
-  };
-
   // Toggle Voucher Mitra
   const handleTogglePartnerVoucher = async (voucherId: string, currentActive: boolean) => {
     if (!token) return;
@@ -357,6 +377,8 @@ export const OwnerPortal: React.FC = () => {
         if (selectedDrilldownPartner) {
           fetchPartnerDrilldown(selectedDrilldownPartner.partner.id);
         }
+      } else {
+        showFeedback('error', res.error?.message || 'Gagal mengubah status voucher');
       }
     } catch {
       showFeedback('error', 'Gagal mengubah status voucher');
@@ -373,6 +395,8 @@ export const OwnerPortal: React.FC = () => {
         if (selectedDrilldownPartner) {
           fetchPartnerDrilldown(selectedDrilldownPartner.partner.id);
         }
+      } else {
+        showFeedback('error', res.error?.message || 'Gagal menghapus voucher');
       }
     } catch {
       showFeedback('error', 'Gagal menghapus voucher');
@@ -462,10 +486,10 @@ export const OwnerPortal: React.FC = () => {
       const res = await cloudApi.updateAdminPartner(token, settingPartnerTarget.id, {
         name: editPartnerName.trim(),
         email: editPartnerEmail.trim(),
-        phone: editPartnerPhone.trim() || undefined,
+        phone: editPartnerPhone.trim() || null,
         revenueSharePct: editPartnerSharePct,
-        receiptHeader: editPartnerHeader.trim() || undefined,
-        receiptFooter: editPartnerFooter.trim() || undefined,
+        receiptHeader: editPartnerHeader.trim() || null,
+        receiptFooter: editPartnerFooter.trim() || null,
         isActive: editPartnerIsActive,
       });
       if (res.success) {
@@ -543,11 +567,18 @@ export const OwnerPortal: React.FC = () => {
   // ==========================================
   const [networkSessions, setNetworkSessions] = useState<NetworkSessionItem[]>([]);
   const [sessionSearch, setSessionSearch] = useState('');
+  const [debouncedSessionSearch, setDebouncedSessionSearch] = useState('');
   const [sessionStatus, setSessionStatus] = useState<string>('ALL');
   const [sessionPage, setSessionPage] = useState(1);
   const [sessionTotalPages, setSessionTotalPages] = useState(1);
   const [sessionTotalCount, setSessionTotalCount] = useState(0);
   const [isSessionsLoading, setIsSessionsLoading] = useState(false);
+
+  // Debounce pencarian sesi 400ms agar tidak menembak Supabase pada setiap ketikan huruf
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSessionSearch(sessionSearch), 400);
+    return () => clearTimeout(t);
+  }, [sessionSearch]);
 
   const fetchNetworkSessions = useCallback(async () => {
     if (!token) return;
@@ -557,7 +588,7 @@ export const OwnerPortal: React.FC = () => {
         {
           partnerId: globalPartnerFilter !== 'ALL' ? globalPartnerFilter : undefined,
           kioskId: globalKioskFilter !== 'ALL' ? globalKioskFilter : undefined,
-          search: sessionSearch.trim() || undefined,
+          search: debouncedSessionSearch.trim() || undefined,
           status: sessionStatus !== 'ALL' ? sessionStatus : undefined,
           page: sessionPage,
           limit: 20,
@@ -574,7 +605,7 @@ export const OwnerPortal: React.FC = () => {
     } finally {
       setIsSessionsLoading(false);
     }
-  }, [token, globalPartnerFilter, globalKioskFilter, sessionSearch, sessionStatus, sessionPage]);
+  }, [token, globalPartnerFilter, globalKioskFilter, debouncedSessionSearch, sessionStatus, sessionPage]);
 
   // ==========================================
   // 4. TRANSACTIONS LEDGER (MULTI-TIER)
@@ -585,23 +616,29 @@ export const OwnerPortal: React.FC = () => {
   const [txCategoryFilter, setTxCategoryFilter] = useState<TransactionCategory | 'ALL'>('ALL');
   const [txStatusFilter, setTxStatusFilter] = useState<TransactionStatus | 'ALL'>('ALL');
   const [txDateMode, setTxDateMode] = useState<'today' | 'monthly' | 'custom' | 'all'>('today');
-  const [txSelectedDate, setTxSelectedDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
-  const [txSelectedMonth, setTxSelectedMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
-  const [txStartDate, setTxStartDate] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 7);
-    return d.toISOString().slice(0, 10);
-  });
-  const [txEndDate, setTxEndDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [txSelectedDate, setTxSelectedDate] = useState<string>(() => getWibDateString());
+  const [txSelectedMonth, setTxSelectedMonth] = useState<string>(() => getWibMonthString());
+  const [txStartDate, setTxStartDate] = useState<string>(() => getWibDateOffsetString(-7));
+  const [txEndDate, setTxEndDate] = useState<string>(() => getWibDateString());
   const [txSearchQuery, setTxSearchQuery] = useState<string>('');
+  const [debouncedTxSearchQuery, setDebouncedTxSearchQuery] = useState<string>('');
   const [txPage, setTxPage] = useState<number>(1);
   const [txLimit] = useState<number>(15);
   const [txTotalPages, setTxTotalPages] = useState<number>(1);
   const [selectedTxDetail, setSelectedTxDetail] = useState<CategorizedTransactionItem | null>(null);
   const [isExportingCsv, setIsExportingCsv] = useState(false);
 
+  // Debounce pencarian transaksi 400ms agar tidak menembak Supabase pada setiap ketikan huruf
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedTxSearchQuery(txSearchQuery), 400);
+    return () => clearTimeout(t);
+  }, [txSearchQuery]);
+
   const fetchTransactions = useCallback(async () => {
     if (!token) return;
+    if (txDateMode === 'custom' && (!txStartDate || !txEndDate || txStartDate > txEndDate)) {
+      return;
+    }
     try {
       const [txRes, sumRes] = await Promise.all([
         cloudApi.getOwnerTransactions(
@@ -615,7 +652,7 @@ export const OwnerPortal: React.FC = () => {
             endDate: txEndDate,
             partnerId: globalPartnerFilter !== 'ALL' ? globalPartnerFilter : undefined,
             kioskId: globalKioskFilter !== 'ALL' ? globalKioskFilter : undefined,
-            search: txSearchQuery.trim() || undefined,
+            search: debouncedTxSearchQuery.trim() || undefined,
             page: txPage,
             limit: txLimit,
           },
@@ -655,7 +692,7 @@ export const OwnerPortal: React.FC = () => {
     txSelectedMonth,
     txStartDate,
     txEndDate,
-    txSearchQuery,
+    debouncedTxSearchQuery,
     txPage,
     txLimit,
     globalPartnerFilter,
@@ -663,6 +700,10 @@ export const OwnerPortal: React.FC = () => {
   ]);
 
   const handleExportTransactionsCsv = async () => {
+    if (txDateMode === 'custom' && (!txStartDate || !txEndDate || txStartDate > txEndDate)) {
+      showFeedback('error', 'Rentang tanggal kustom tidak valid untuk ekspor CSV.');
+      return;
+    }
     setIsExportingCsv(true);
     try {
       const csvContent = await cloudApi.exportOwnerTransactionsCsv(
@@ -680,14 +721,19 @@ export const OwnerPortal: React.FC = () => {
         },
         token || undefined
       );
+      if (!csvContent) {
+        showFeedback('error', 'Gagal mengunduh file CSV dari server');
+        return;
+      }
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.setAttribute('download', `laporan_transaksi_minja_${new Date().toISOString().slice(0, 10)}.csv`);
+      link.setAttribute('download', `laporan_transaksi_minja_${getWibDateString()}.csv`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       showFeedback('success', 'File CSV berhasil diunduh!');
     } catch {
       showFeedback('error', 'Gagal mengekspor laporan CSV');
@@ -697,38 +743,50 @@ export const OwnerPortal: React.FC = () => {
   };
 
   // ==========================================
-  // 5. MASTER DATA FETCHING (ACTIVE-TAB AWARE)
+  // 5. MASTER DATA FETCHING (ACTIVE-TAB AWARE, ANTI DOUBLE-FETCH & IN-FLIGHT GUARD)
   // ==========================================
+  const hasInitializedMasterRef = React.useRef(false);
+  const isFetchingMasterRef = React.useRef(false);
+  const lastMasterFetchAtRef = React.useRef(0);
+
+  useEffect(() => {
+    if (!token) {
+      hasInitializedMasterRef.current = false;
+    }
+  }, [token]);
+
   const fetchAllData = useCallback(async () => {
-    if (!token) return;
+    if (!token || isFetchingMasterRef.current) return;
+    isFetchingMasterRef.current = true;
+    lastMasterFetchAtRef.current = Date.now();
 
     try {
-      const needMasterInit = kiosks.length === 0 && partners.length === 0;
+      const needMasterInit = !hasInitializedMasterRef.current;
       const shouldFetchKiosks =
         needMasterInit || activeTab === 'overview' || activeTab === 'fleet' || activeTab === 'partners';
       const shouldFetchPartners =
         needMasterInit || activeTab === 'overview' || activeTab === 'partners';
-      const shouldFetchPackages =
-        needMasterInit || activeTab === 'fleet';
 
-      const [packagesRes, kiosksRes, partnersRes] = await Promise.all([
-        shouldFetchPackages ? cloudApi.getPackages() : Promise.resolve(null),
+      const [kiosksRes, partnersRes] = await Promise.all([
         shouldFetchKiosks ? cloudApi.getOwnerKiosks(token) : Promise.resolve(null),
         shouldFetchPartners ? cloudApi.getAdminPartners(token) : Promise.resolve(null),
       ]);
 
       if ((kiosksRes && !kiosksRes.success && kiosksRes.error?.code === 'UNAUTHORIZED') ||
           (partnersRes && !partnersRes.success && partnersRes.error?.code === 'UNAUTHORIZED')) {
-        localStorage.removeItem('minja_owner_token');
-        setToken(null);
-        setPasswordInput('');
+        clearOwnerSessionState();
         setLoginError('Sesi login telah kedaluwarsa. Silakan masukkan kredensial kembali.');
         return;
       }
 
-      if (packagesRes && packagesRes.success && packagesRes.data) setPackages(packagesRes.data);
-      if (kiosksRes && kiosksRes.success && kiosksRes.data) setKiosks(kiosksRes.data);
-      if (partnersRes && partnersRes.success && partnersRes.data) setPartners(partnersRes.data);
+      if (kiosksRes && kiosksRes.success && kiosksRes.data) {
+        setKiosks(kiosksRes.data);
+        hasInitializedMasterRef.current = true;
+      }
+      if (partnersRes && partnersRes.success && partnersRes.data) {
+        setPartners(partnersRes.data);
+        hasInitializedMasterRef.current = true;
+      }
 
       if (activeTab === 'overview') {
         await fetchNetworkAnalytics();
@@ -739,29 +797,31 @@ export const OwnerPortal: React.FC = () => {
       }
     } catch (e) {
       console.warn('Gagal memuat master data owner:', e);
+    } finally {
+      isFetchingMasterRef.current = false;
     }
   }, [
     token,
     activeTab,
-    kiosks.length,
-    partners.length,
     fetchNetworkAnalytics,
     fetchTransactions,
     fetchNetworkSessions,
   ]);
 
-  // Polling Real-Time efisien: 30 detik hanya untuk tab aktif (dan berhenti saat tab browser tersembunyi)
+  // Polling efisien: 60 detik hanya untuk tab aktif, jeda saat tab browser tersembunyi, throttle visibilitychange >= 15s
   useEffect(() => {
     if (token) {
       fetchAllData();
       const interval = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         fetchAllData();
-      }, 30000);
+      }, 60000);
 
       const handleVisibilityChange = () => {
         if (typeof document !== 'undefined' && !document.hidden) {
-          fetchAllData();
+          if (Date.now() - lastMasterFetchAtRef.current >= 15000) {
+            fetchAllData();
+          }
         }
       };
       document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -782,34 +842,120 @@ export const OwnerPortal: React.FC = () => {
   const [partnerNameInput, setPartnerNameInput] = useState('');
   const [partnerEmailInput, setPartnerEmailInput] = useState('');
   const [partnerPassInput, setPartnerPassInput] = useState('');
+  const [showCreatePartnerPass, setShowCreatePartnerPass] = useState(false);
   const [partnerPhoneInput, setPartnerPhoneInput] = useState('');
   const [partnerSharePctInput, setPartnerSharePctInput] = useState<number>(70);
+  const [createPartnerError, setCreatePartnerError] = useState('');
   const [isCreatingPartner, setIsCreatingPartner] = useState(false);
+  const [createdPartnerResult, setCreatedPartnerResult] = useState<{
+    id: string;
+    name: string;
+    email: string;
+    password: string;
+    phone?: string | null;
+    revenueSharePct: number;
+  } | null>(null);
+
+  const openCreatePartnerModal = () => {
+    setPartnerNameInput('');
+    setPartnerEmailInput('');
+    setPartnerPassInput('');
+    setShowCreatePartnerPass(false);
+    setPartnerPhoneInput('');
+    setPartnerSharePctInput(70);
+    setCreatePartnerError('');
+    setCreatedPartnerResult(null);
+    setIsCreatePartnerModalOpen(true);
+  };
+
+  const closeCreatePartnerModal = () => {
+    setIsCreatePartnerModalOpen(false);
+    setCreatedPartnerResult(null);
+    setPartnerPassInput('');
+    setShowCreatePartnerPass(false);
+    setCreatePartnerError('');
+  };
+
+  const formatWhatsAppNumber = (raw?: string | null): string => {
+    const digits = String(raw || '').replace(/\D/g, '');
+    if (!digits) return '';
+    if (digits.startsWith('0')) return `62${digits.slice(1)}`;
+    if (digits.startsWith('8')) return `62${digits}`;
+    return digits;
+  };
+
+  const buildPartnerHandoverText = (p: {
+    name: string;
+    email: string;
+    password: string;
+    revenueSharePct: number;
+  }) => {
+    const royaltyPct = 100 - p.revenueSharePct;
+    return [
+      `Halo *${p.name}*,`,
+      `Akun Portal Mitra MinjaPhotobooth Anda telah aktif!`,
+      ``,
+      `🔗 *Portal Mitra:* https://rich.minja.my.id/partner`,
+      `📧 *Email Login:* ${p.email}`,
+      `🔑 *Password Awal:* ${p.password}`,
+      `📊 *Bagi Hasil:* Mitra ${p.revenueSharePct}% • Royalty Minja ${royaltyPct}%`,
+      ``,
+      `Demi keamanan, silakan segera ubah password setelah login pertama di menu Pengaturan Akun.`,
+    ].join('\n');
+  };
 
   const handleCreatePartner = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
+    setCreatePartnerError('');
+
+    const cleanName = partnerNameInput.trim();
+    const cleanEmail = partnerEmailInput.trim().toLowerCase();
+    const cleanPass = partnerPassInput;
+    const cleanPhone = partnerPhoneInput.trim();
+    const safeShare = Math.max(0, Math.min(100, Math.round(Number(partnerSharePctInput) || 0)));
+
+    if (cleanName.length < 2) {
+      setCreatePartnerError('Nama mitra minimal 2 karakter.');
+      return;
+    }
+    if (cleanPass.length < 6) {
+      setCreatePartnerError('Password login minimal 6 karakter.');
+      return;
+    }
+
     setIsCreatingPartner(true);
     try {
       const res = await cloudApi.createAdminPartner(token, {
-        name: partnerNameInput,
-        email: partnerEmailInput,
-        password: partnerPassInput,
-        phone: partnerPhoneInput,
-        revenueSharePct: partnerSharePctInput,
+        name: cleanName,
+        email: cleanEmail,
+        password: cleanPass,
+        phone: cleanPhone || undefined,
+        revenueSharePct: safeShare,
       });
-      if (res.success) {
-        showFeedback('success', `Mitra [${partnerNameInput}] berhasil didaftarkan!`);
-        setIsCreatePartnerModalOpen(false);
+      if (res.success && res.data) {
+        setCreatedPartnerResult({
+          id: res.data.id,
+          name: res.data.name || cleanName,
+          email: res.data.email || cleanEmail,
+          password: cleanPass,
+          phone: res.data.phone ?? (cleanPhone || null),
+          revenueSharePct: res.data.revenueSharePct ?? safeShare,
+        });
+        showFeedback('success', `Mitra [${cleanName}] berhasil didaftarkan!`);
         setPartnerNameInput('');
         setPartnerEmailInput('');
         setPartnerPassInput('');
         setPartnerPhoneInput('');
+        setPartnerSharePctInput(70);
         fetchAllData();
       } else {
-        showFeedback('error', res.error?.message || 'Gagal mendaftarkan mitra');
+        const msg = (!res.success && res.error?.message) || 'Gagal mendaftarkan mitra';
+        setCreatePartnerError(msg);
+        showFeedback('error', msg);
       }
     } catch {
+      setCreatePartnerError('Gagal menghubungi server. Coba lagi beberapa saat.');
       showFeedback('error', 'Gagal menghubungi server');
     } finally {
       setIsCreatingPartner(false);
@@ -823,35 +969,151 @@ export const OwnerPortal: React.FC = () => {
   const [kioskCodeInput, setKioskCodeInput] = useState('');
   const kioskCapacityInput = 400;
   const [kioskPartnerIdInput, setKioskPartnerIdInput] = useState<string>('');
+  const [kioskInitialLocked, setKioskInitialLocked] = useState(false);
+  const [kioskInitialLockReason, setKioskInitialLockReason] = useState('Persiapan & instalasi booth baru');
+  const [createKioskError, setCreateKioskError] = useState('');
   const [isCreatingKiosk, setIsCreatingKiosk] = useState(false);
   const [createdKioskResult, setCreatedKioskResult] = useState<KioskItem | null>(null);
+
+  const nextAutoKioskCode = useMemo(() => {
+    const existingCodes = new Set(kiosks.map((k) => k.code.trim().toUpperCase()));
+    let seq = kiosks.length + 1;
+    let candidate = `MJA-${String(seq).padStart(2, '0')}`;
+    while (existingCodes.has(candidate)) {
+      seq++;
+      candidate = `MJA-${String(seq).padStart(2, '0')}`;
+    }
+    return candidate;
+  }, [kiosks]);
+
+  const normalizedKioskCodeInput = kioskCodeInput.trim().toUpperCase();
+  const isDuplicateKioskCode = useMemo(() => {
+    if (!normalizedKioskCodeInput) return false;
+    return kiosks.some((k) => k.code.trim().toUpperCase() === normalizedKioskCodeInput);
+  }, [kiosks, normalizedKioskCodeInput]);
+
+  const openCreateKioskModal = (preservePartnerId?: string) => {
+    setCreatedKioskResult(null);
+    setCreateKioskError('');
+    setKioskNameInput('');
+    setKioskLocationInput('');
+    setKioskCodeInput('');
+    setKioskInitialLocked(false);
+    setKioskInitialLockReason('Persiapan & instalasi booth baru');
+    if (preservePartnerId !== undefined) {
+      setKioskPartnerIdInput(preservePartnerId);
+    } else {
+      setKioskPartnerIdInput(globalPartnerFilter !== 'ALL' ? globalPartnerFilter : '');
+    }
+    setIsCreateKioskModalOpen(true);
+  };
+
+  const buildBoothActivationGuideText = (k: KioskItem) => {
+    const partnerName = partners.find((p) => p.id === k.partnerId)?.name || 'Pusat Minja (Direct)';
+    const lines = [
+      `🖥️ *Panduan Aktivasi Booth MinjaPhotobooth*`,
+      ``,
+      `• *Kode Booth:* ${k.code}`,
+      `• *Nama Booth:* ${k.name}`,
+      `• *Lokasi:* ${k.location}`,
+      `• *Mitra:* ${partnerName}`,
+      `• *Status Awal:* ${k.isLocked ? 'Terkunci / Persiapan' : 'Aktif / Siap Pakai'}`,
+      ``,
+      `🔑 *BOOTH API KEY (1 Key = 1 PC Fisik):*`,
+      `${k.apiKey}`,
+      ``,
+      `📋 *Langkah Aktivasi di PC Booth:*`,
+      `1. Buka aplikasi desktop *Minja Photobooth* (minja-app).`,
+      `2. Tempel API Key di atas pada *Layar Aktivasi* (atau Admin → Integrasi API).`,
+      `3. Identitas booth, penyimpanan galeri R2, & QRIS DOKU otomatis terhubung.`,
+    ];
+    if (k.isLocked) {
+      lines.push(``, `⚠️ _Catatan: Booth disetel Terkunci (Persiapan). Hubungi Owner untuk membuka kunci saat siap beroperasi._`);
+    }
+    return lines.join('\n');
+  };
+
+  // Modal: Edit Booth & Re-assign Mitra
+  const [editingKioskTarget, setEditingKioskTarget] = useState<KioskItem | null>(null);
+  const [editKioskName, setEditKioskName] = useState('');
+  const [editKioskLocation, setEditKioskLocation] = useState('');
+  const [editKioskCapacity, setEditKioskCapacity] = useState(400);
+  const [editKioskPartnerId, setEditKioskPartnerId] = useState('');
+  const [isUpdatingKiosk, setIsUpdatingKiosk] = useState(false);
+
+  const handleOpenEditKiosk = (k: KioskItem) => {
+    setEditingKioskTarget(k);
+    setEditKioskName(k.name);
+    setEditKioskLocation(k.location);
+    setEditKioskCapacity(k.paperRollCapacity || 400);
+    setEditKioskPartnerId(k.partnerId || '');
+  };
+
+  const handleSaveEditKiosk = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !editingKioskTarget) return;
+    setIsUpdatingKiosk(true);
+    try {
+      const res = await cloudApi.updateOwnerKiosk(token, editingKioskTarget.id, {
+        name: editKioskName.trim(),
+        location: editKioskLocation.trim(),
+        paperRollCapacity: editKioskCapacity,
+        partnerId: editKioskPartnerId || null,
+      });
+      if (res.success) {
+        showFeedback('success', `Booth [${editingKioskTarget.code}] berhasil diperbarui.`);
+        setEditingKioskTarget(null);
+        fetchAllData();
+      } else {
+        showFeedback('error', res.error?.message || 'Gagal memperbarui booth');
+      }
+    } catch {
+      showFeedback('error', 'Gagal menghubungi server');
+    } finally {
+      setIsUpdatingKiosk(false);
+    }
+  };
+
+  const handleCopyKioskValue = async (val: string, label: string) => {
+    const ok = await copyToClipboard(val);
+    showFeedback(ok ? 'success' : 'error', ok ? `${label} disalin ke clipboard!` : `Gagal menyalin ${label}.`);
+  };
 
   const handleCreateKiosk = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
+    setCreateKioskError('');
+
+    if (isDuplicateKioskCode) {
+      setCreateKioskError(`Kode booth "${normalizedKioskCodeInput}" sudah terdaftar. Gunakan kode lain atau kosongkan untuk kode otomatis.`);
+      return;
+    }
+
     setIsCreatingKiosk(true);
     try {
       const res = await cloudApi.createOwnerKiosk(token, {
-        name: kioskNameInput,
-        location: kioskLocationInput,
-        code: kioskCodeInput.trim() || undefined,
+        name: kioskNameInput.trim(),
+        location: kioskLocationInput.trim(),
+        code: normalizedKioskCodeInput || undefined,
         paperRollCapacity: kioskCapacityInput,
+        partnerId: kioskPartnerIdInput || null,
+        isLocked: kioskInitialLocked,
+        lockReason: kioskInitialLocked ? kioskInitialLockReason.trim() || undefined : undefined,
       });
       if (res.success && res.data) {
-        if (kioskPartnerIdInput) {
-          await cloudApi.assignKioskToPartner(token, res.data.id, kioskPartnerIdInput);
-        }
         setCreatedKioskResult(res.data);
-        showFeedback('success', `Booth [${res.data.name}] berhasil didaftarkan!`);
+        showFeedback('success', `Booth [${res.data.code}] ${res.data.name} berhasil didaftarkan!`);
         setKioskNameInput('');
         setKioskLocationInput('');
         setKioskCodeInput('');
         fetchAllData();
       } else {
-        const errMsg = !res.success ? res.error?.message : 'Gagal mendaftarkan booth';
-        showFeedback('error', errMsg || 'Gagal mendaftarkan booth');
+        const errMsg = (!res.success && res.error?.message) || 'Gagal mendaftarkan booth';
+        setCreateKioskError(errMsg);
+        showFeedback('error', errMsg);
       }
     } catch {
+      setCreateKioskError('Gagal menghubungi server. Coba lagi beberapa saat.');
       showFeedback('error', 'Gagal mendaftarkan booth');
     } finally {
       setIsCreatingKiosk(false);
@@ -876,6 +1138,8 @@ export const OwnerPortal: React.FC = () => {
         setIsLockKioskModalOpen(false);
         setTargetLockKiosk(null);
         fetchAllData();
+      } else {
+        showFeedback('error', res.error?.message || 'Gagal mengunci booth');
       }
     } catch {
       showFeedback('error', 'Gagal mengunci booth');
@@ -891,23 +1155,27 @@ export const OwnerPortal: React.FC = () => {
       if (res.success) {
         showFeedback('success', `Booth [${kioskCode}] berhasil dibuka kembali.`);
         fetchAllData();
+      } else {
+        showFeedback('error', res.error?.message || 'Gagal membuka kunci booth');
       }
     } catch {
       showFeedback('error', 'Gagal membuka kunci booth');
     }
   };
 
-  // Remote Reset Sesi Booth
+  // Reset Status Cloud Booth
   const handleRemoteResetKiosk = async (kioskId: string, kioskCode: string) => {
-    if (!token || !window.confirm(`Reset sesi aktif di booth [${kioskCode}] sekarang?`)) return;
+    if (!token || !window.confirm(`Reset catatan status Cloud untuk booth [${kioskCode}] ke ONLINE standby?\n\nCatatan: Aksi ini membersihkan catatan sesi macet di database Cloud (tidak me-restart layar booth fisik).`)) return;
     try {
       const res = await cloudApi.remoteResetKioskSession(kioskId, token);
       if (res.success) {
-        showFeedback('success', `Booth [${kioskCode}] berhasil direset.`);
+        showFeedback('success', `Status Cloud booth [${kioskCode}] berhasil disinkronkan ke standby.`);
         fetchAllData();
+      } else {
+        showFeedback('error', res.error?.message || 'Gagal mereset status Cloud booth');
       }
     } catch {
-      showFeedback('error', 'Gagal mereset booth');
+      showFeedback('error', 'Gagal mereset status Cloud booth');
     }
   };
 
@@ -917,9 +1185,16 @@ export const OwnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.rotateOwnerKioskApiKey(token, kioskId);
       if (res.success && res.data) {
-        navigator.clipboard.writeText(res.data.apiKey);
-        showFeedback('success', `API Key [${kioskCode}] berhasil dirotasi & disalin ke clipboard!`);
+        const copied = await copyToClipboard(res.data.apiKey);
+        showFeedback(
+          'success',
+          copied
+            ? `API Key [${kioskCode}] berhasil dirotasi & disalin ke clipboard!`
+            : `API Key [${kioskCode}] berhasil dirotasi: ${res.data.apiKey}`
+        );
         fetchAllData();
+      } else {
+        showFeedback('error', !res.success ? res.error?.message || 'Gagal rotasi API Key' : 'Gagal rotasi API Key');
       }
     } catch {
       showFeedback('error', 'Gagal rotasi API Key');
@@ -942,41 +1217,41 @@ export const OwnerPortal: React.FC = () => {
   };
 
   // Modal Ubah Password Super Admin
-  const [isChangePinOpen, setIsChangePinOpen] = useState(false);
-  const [oldPin, setOldPin] = useState('');
-  const [newPin, setNewPin] = useState('');
-  const [confirmPin, setConfirmPin] = useState('');
-  const [changePinError, setChangePinError] = useState('');
-  const [isChangingPin, setIsChangingPin] = useState(false);
+  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [changePasswordError, setChangePasswordError] = useState('');
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
 
-  const handleChangePin = async (e: React.FormEvent) => {
+  const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
-    if (newPin.length < 6) {
-      setChangePinError('Password baru minimal harus 6 karakter.');
+    if (newPasswordInput.length < 6) {
+      setChangePasswordError('Password baru minimal harus 6 karakter.');
       return;
     }
-    if (newPin !== confirmPin) {
-      setChangePinError('Konfirmasi password baru tidak cocok.');
+    if (newPasswordInput !== confirmPasswordInput) {
+      setChangePasswordError('Konfirmasi password baru tidak cocok.');
       return;
     }
-    setIsChangingPin(true);
-    setChangePinError('');
+    setIsChangingPassword(true);
+    setChangePasswordError('');
     try {
-      const res = await cloudApi.changePassword(token, oldPin, newPin);
+      const res = await cloudApi.changePassword(token, currentPassword, newPasswordInput);
       if (res.success) {
         showFeedback('success', 'Password Super Admin berhasil diubah!');
-        setIsChangePinOpen(false);
-        setOldPin('');
-        setNewPin('');
-        setConfirmPin('');
+        setIsChangePasswordOpen(false);
+        setCurrentPassword('');
+        setNewPasswordInput('');
+        setConfirmPasswordInput('');
       } else {
-        setChangePinError(res.error?.message || 'Gagal mengubah password');
+        setChangePasswordError(res.error?.message || 'Gagal mengubah password');
       }
     } catch {
-      setChangePinError('Gagal menghubungi server');
+      setChangePasswordError('Gagal menghubungi server');
     } finally {
-      setIsChangingPin(false);
+      setIsChangingPassword(false);
     }
   };
 
@@ -1036,17 +1311,20 @@ export const OwnerPortal: React.FC = () => {
     }
   };
 
-  const handleLogout = () => {
-    localStorage.removeItem('minja_owner_token');
-    setToken(null);
+  const handleLogout = async () => {
+    const activeToken = token;
+    clearOwnerSessionState();
+    if (activeToken) {
+      await cloudApi.logoutAdmin(activeToken);
+    }
     showFeedback('success', 'Sesi Master Command Console telah diakhiri.');
   };
 
   // Helper Warna Kategori Transaksi
   const getCategoryBadgeInfo = (cat: TransactionCategory) => {
     switch (cat) {
-      case 'QRIS_MIDTRANS':
-        return { label: 'QRIS Midtrans', icon: Smartphone, bg: 'bg-violet-500/15 text-violet-300 border-violet-500/30' };
+      case 'QRIS':
+        return { label: 'QRIS (DOKU)', icon: Smartphone, bg: 'bg-violet-500/15 text-violet-300 border-violet-500/30' };
       case 'CASH_DESK':
         return { label: 'Tunai Kasir', icon: Banknote, bg: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' };
       case 'CASH_PASSCODE':
@@ -1227,6 +1505,12 @@ export const OwnerPortal: React.FC = () => {
         { id: 'sessions' as const, label: 'Sesi Jaringan', icon: Clock, badge: sessionTotalCount },
       ],
     },
+    {
+      group: 'SISTEM & KEAMANAN',
+      items: [
+        { id: 'system' as const, label: 'Pengaturan & Audit', icon: Settings, badge: undefined },
+      ],
+    },
   ];
 
   // Helper Status Counts
@@ -1287,6 +1571,8 @@ export const OwnerPortal: React.FC = () => {
                       onClick={() => {
                         setGlobalPartnerFilter('ALL');
                         setGlobalKioskFilter('ALL');
+                        setSessionPage(1);
+                        setTxPage(1);
                       }}
                       className="text-indigo-400 hover:text-indigo-300 text-[9px] font-bold cursor-pointer"
                     >
@@ -1315,7 +1601,11 @@ export const OwnerPortal: React.FC = () => {
                   <label className="text-[10px] text-slate-500 block mb-1">Pilih Booth:</label>
                   <select
                     value={globalKioskFilter}
-                    onChange={(e) => setGlobalKioskFilter(e.target.value)}
+                    onChange={(e) => {
+                      setGlobalKioskFilter(e.target.value);
+                      setSessionPage(1);
+                      setTxPage(1);
+                    }}
                     className="w-full bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 cursor-pointer"
                   >
                     <option value="ALL">Semua Booth ({availableKiosksForFilter.length})</option>
@@ -1384,8 +1674,8 @@ export const OwnerPortal: React.FC = () => {
               )}
 
               <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span className="flex items-center gap-1 font-mono">{currentTimeStr}</span>
-                <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-400">Windows Kiosk</span>
+                <LiveWibClock showSuffix className="flex items-center gap-1 font-mono" />
+                <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-400">Cloud Hub</span>
               </div>
 
               {/* Device Mode Switcher */}
@@ -1445,7 +1735,7 @@ export const OwnerPortal: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               {isInstallable && (
                 <button
                   type="button"
@@ -1457,7 +1747,18 @@ export const OwnerPortal: React.FC = () => {
                 </button>
               )}
               <button
-                onClick={() => switchDeviceMode(devicePref === 'desktop' ? 'mobile' : 'desktop')}
+                onClick={() => setIsChangePasswordOpen(true)}
+                className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-amber-400 hover:text-amber-300"
+                title="Ganti Password Super Admin"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() =>
+                  switchDeviceMode(
+                    devicePref === 'auto' ? 'desktop' : devicePref === 'desktop' ? 'mobile' : 'auto'
+                  )
+                }
                 className="px-2 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[10px] text-slate-300 font-bold"
               >
                 Mode: {devicePref.toUpperCase()}
@@ -1465,6 +1766,7 @@ export const OwnerPortal: React.FC = () => {
               <button
                 onClick={handleLogout}
                 className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300"
+                title="Keluar Portal"
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -1472,26 +1774,44 @@ export const OwnerPortal: React.FC = () => {
           </header>
 
           {/* Mobile Global Filter Indicator */}
-          <div className="p-3 bg-slate-900/50 border-b border-slate-800/80 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-1.5 text-slate-400">
-              <Filter className="w-3.5 h-3.5 text-indigo-400" />
-              <span>
+          <div className="p-3 bg-slate-900/50 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5 text-slate-400 min-w-0">
+              <Filter className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="truncate">
                 {globalPartnerFilter === 'ALL' ? 'Semua Mitra' : partners.find((p) => p.id === globalPartnerFilter)?.name}
-                {globalKioskFilter !== 'ALL' && ` • Booth ${kiosks.find((k) => k.id === globalKioskFilter)?.code}`}
+                {globalKioskFilter !== 'ALL' && ` • ${kiosks.find((k) => k.id === globalKioskFilter)?.code}`}
               </span>
             </div>
-            <select
-              value={globalPartnerFilter}
-              onChange={(e) => handlePartnerFilterChange(e.target.value)}
-              className="bg-slate-950 border border-slate-800 rounded-lg text-[10px] text-white px-2 py-1"
-            >
-              <option value="ALL">Semua Mitra</option>
-              {partners.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={globalPartnerFilter}
+                onChange={(e) => handlePartnerFilterChange(e.target.value)}
+                className="bg-slate-950 border border-slate-800 rounded-lg text-[10px] text-white px-2 py-1 max-w-[130px]"
+              >
+                <option value="ALL">Semua Mitra</option>
+                {partners.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={globalKioskFilter}
+                onChange={(e) => {
+                  setGlobalKioskFilter(e.target.value);
+                  setSessionPage(1);
+                  setTxPage(1);
+                }}
+                className="bg-slate-950 border border-slate-800 rounded-lg text-[10px] text-white px-2 py-1 max-w-[130px]"
+              >
+                <option value="ALL">Semua Booth</option>
+                {availableKiosksForFilter.map((k) => (
+                  <option key={k.id} value={k.id}>
+                    [{k.code}] {k.name}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Mobile Main Content */}
@@ -1500,13 +1820,14 @@ export const OwnerPortal: React.FC = () => {
           </main>
 
           {/* Fixed Bottom Dock Navigation (Native App UX) */}
-          <nav className="fixed bottom-0 inset-x-0 z-40 bg-slate-900/95 backdrop-blur-xl border-t border-slate-800 px-2 py-1 flex items-center justify-around shadow-2xl">
+          <nav className="fixed bottom-0 inset-x-0 z-40 bg-slate-900/95 backdrop-blur-xl border-t border-slate-800 px-1.5 py-1 flex items-center justify-between overflow-x-auto no-scrollbar shadow-2xl">
             {[
               { id: 'overview' as const, label: 'Command', icon: Layers },
               { id: 'partners' as const, label: 'Mitra', icon: Building2, badge: partners.length },
               { id: 'fleet' as const, label: 'Booth', icon: Monitor, badge: onlineKiosksCount },
               { id: 'sessions' as const, label: 'Sesi', icon: Clock, badge: sessionTotalCount },
               { id: 'transactions' as const, label: 'Ledger', icon: Receipt, badge: transactionTotal },
+              { id: 'system' as const, label: 'Sistem', icon: Settings },
             ].map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
@@ -1555,79 +1876,123 @@ export const OwnerPortal: React.FC = () => {
         return renderPartnersTab();
       case 'fleet':
         return (
-          <FleetTab
-            kiosks={kiosks}
-            partners={partners}
-            globalPartnerFilter={globalPartnerFilter}
-            onOpenCreateModal={() => {
-              setCreatedKioskResult(null);
-              setIsCreateKioskModalOpen(true);
-            }}
-            onOpenLockModal={(k) => {
-              setTargetLockKiosk(k);
-              setIsLockKioskModalOpen(true);
-            }}
-            onUnlockKiosk={handleUnlockKiosk}
-            onConfigurePackages={(k) => {
-              setPackageConfigKiosk(k);
-              setDisabledPackagesState((k.disabledPackageIds as string[]) || []);
-            }}
-            onRemoteReset={handleRemoteResetKiosk}
-            onRotateApiKey={handleRotateApiKey}
-            onResetHardware={handleResetHardware}
-            onDeleteKiosk={(k) => setKioskToDelete(k)}
-          />
+          <Suspense
+            fallback={
+              <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-400">
+                <RefreshCw className="w-6 h-6 animate-spin text-indigo-400" />
+                <span className="text-xs font-semibold">Memuat Armada Booth...</span>
+              </div>
+            }
+          >
+            <FleetTab
+              kiosks={kiosks}
+              partners={partners}
+              globalPartnerFilter={globalPartnerFilter}
+              globalKioskFilter={globalKioskFilter}
+              onOpenCreateModal={() => openCreateKioskModal()}
+              onOpenEditModal={handleOpenEditKiosk}
+              onCopyApiKey={handleCopyKioskValue}
+              onOpenLockModal={(k) => {
+                setTargetLockKiosk(k);
+                setIsLockKioskModalOpen(true);
+              }}
+              onUnlockKiosk={handleUnlockKiosk}
+              onRemoteReset={handleRemoteResetKiosk}
+              onRotateApiKey={handleRotateApiKey}
+              onResetHardware={handleResetHardware}
+              onDeleteKiosk={(k) => setKioskToDelete(k)}
+            />
+          </Suspense>
         );
       case 'sessions':
         return (
-          <SessionsTab
-            networkSessions={networkSessions}
-            sessionTotalCount={sessionTotalCount}
-            isSessionsLoading={isSessionsLoading}
-            sessionSearch={sessionSearch}
-            setSessionSearch={setSessionSearch}
-            sessionStatus={sessionStatus}
-            setSessionStatus={setSessionStatus}
-            sessionPage={sessionPage}
-            setSessionPage={setSessionPage}
-            sessionTotalPages={sessionTotalPages}
-            onResendEmail={(s) => {
-              setResendModalSession({ id: s.id, code: s.code });
-              setTargetEmail(s.email || '');
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-400">
+                <RefreshCw className="w-6 h-6 animate-spin text-indigo-400" />
+                <span className="text-xs font-semibold">Memuat Riwayat Sesi...</span>
+              </div>
+            }
+          >
+            <SessionsTab
+              networkSessions={networkSessions}
+              sessionTotalCount={sessionTotalCount}
+              isSessionsLoading={isSessionsLoading}
+              sessionSearch={sessionSearch}
+              setSessionSearch={setSessionSearch}
+              sessionStatus={sessionStatus}
+              setSessionStatus={setSessionStatus}
+              sessionPage={sessionPage}
+              setSessionPage={setSessionPage}
+              sessionTotalPages={sessionTotalPages}
+              onResendEmail={(s) => {
+                setResendModalSession({ id: s.id, code: s.code });
+                setTargetEmail(s.email || '');
+              }}
+              onCopyGalleryLink={(url, code) => handleCopyKioskValue(url, `Link galeri #${code}`)}
+            />
+          </Suspense>
         );
       case 'transactions':
         return (
-          <TransactionsTab
-            transactionTotal={transactionTotal}
-            isExportingCsv={isExportingCsv}
-            onExportCsv={handleExportTransactionsCsv}
-            onOpenExecutiveSummary={() => setIsExecutiveModalOpen(true)}
-            transactionSummary={transactionSummary}
-            txDateMode={txDateMode}
-            setTxDateMode={setTxDateMode}
-            txSelectedDate={txSelectedDate}
-            setTxSelectedDate={setTxSelectedDate}
-            txSelectedMonth={txSelectedMonth}
-            setTxSelectedMonth={setTxSelectedMonth}
-            txStartDate={txStartDate}
-            setTxStartDate={setTxStartDate}
-            txEndDate={txEndDate}
-            setTxEndDate={setTxEndDate}
-            txCategoryFilter={txCategoryFilter}
-            setTxCategoryFilter={setTxCategoryFilter}
-            txStatusFilter={txStatusFilter}
-            setTxStatusFilter={setTxStatusFilter}
-            txSearchQuery={txSearchQuery}
-            setTxSearchQuery={setTxSearchQuery}
-            transactions={transactions}
-            txTotalPages={txTotalPages}
-            txPage={txPage}
-            setTxPage={setTxPage}
-            onSelectTxDetail={(tx) => setSelectedTxDetail(tx)}
-            getCategoryBadgeInfo={getCategoryBadgeInfo}
-          />
+          <Suspense
+            fallback={
+              <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-400">
+                <RefreshCw className="w-6 h-6 animate-spin text-indigo-400" />
+                <span className="text-xs font-semibold">Memuat Buku Besar Transaksi...</span>
+              </div>
+            }
+          >
+            <TransactionsTab
+              transactionTotal={transactionTotal}
+              isExportingCsv={isExportingCsv}
+              onExportCsv={handleExportTransactionsCsv}
+              onOpenExecutiveSummary={() => {
+                setExecutiveModalSource('transactions');
+                setIsExecutiveModalOpen(true);
+              }}
+              transactionSummary={transactionSummary}
+              txDateMode={txDateMode}
+              setTxDateMode={setTxDateMode}
+              txSelectedDate={txSelectedDate}
+              setTxSelectedDate={setTxSelectedDate}
+              txSelectedMonth={txSelectedMonth}
+              setTxSelectedMonth={setTxSelectedMonth}
+              txStartDate={txStartDate}
+              setTxStartDate={setTxStartDate}
+              txEndDate={txEndDate}
+              setTxEndDate={setTxEndDate}
+              txCategoryFilter={txCategoryFilter}
+              setTxCategoryFilter={setTxCategoryFilter}
+              txStatusFilter={txStatusFilter}
+              setTxStatusFilter={setTxStatusFilter}
+              txSearchQuery={txSearchQuery}
+              setTxSearchQuery={setTxSearchQuery}
+              transactions={transactions}
+              txTotalPages={txTotalPages}
+              txPage={txPage}
+              setTxPage={setTxPage}
+              onSelectTxDetail={(tx) => setSelectedTxDetail(tx)}
+              getCategoryBadgeInfo={getCategoryBadgeInfo}
+            />
+          </Suspense>
+        );
+      case 'system':
+        return (
+          <Suspense
+            fallback={
+              <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-400">
+                <RefreshCw className="w-6 h-6 animate-spin text-indigo-400" />
+                <span className="text-xs font-semibold">Memuat Pengaturan Sistem & Audit Keamanan...</span>
+              </div>
+            }
+          >
+            <SystemSettingsTab
+              token={token!}
+              showFeedback={showFeedback}
+              onOpenChangePassword={() => setIsChangePasswordOpen(true)}
+            />
+          </Suspense>
         );
       default:
         return renderOverviewTab();
@@ -1694,14 +2059,26 @@ export const OwnerPortal: React.FC = () => {
                 <input
                   type="date"
                   value={customStartDate}
-                  onChange={(e) => setCustomStartDate(e.target.value)}
+                  onChange={(e) => {
+                    const nextStart = e.target.value;
+                    setCustomStartDate(nextStart);
+                    if (nextStart && customEndDate && nextStart > customEndDate) {
+                      showFeedback('error', 'Tanggal awal tidak boleh lebih besar dari tanggal akhir.');
+                    }
+                  }}
                   className="bg-transparent text-xs text-white px-2 py-1 focus:outline-none"
                 />
                 <span className="text-xs text-slate-500">s/d</span>
                 <input
                   type="date"
                   value={customEndDate}
-                  onChange={(e) => setCustomEndDate(e.target.value)}
+                  onChange={(e) => {
+                    const nextEnd = e.target.value;
+                    setCustomEndDate(nextEnd);
+                    if (customStartDate && nextEnd && customStartDate > nextEnd) {
+                      showFeedback('error', 'Tanggal awal tidak boleh lebih besar dari tanggal akhir.');
+                    }
+                  }}
                   className="bg-transparent text-xs text-white px-2 py-1 focus:outline-none"
                 />
               </div>
@@ -1732,7 +2109,10 @@ export const OwnerPortal: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
               <button
                 type="button"
-                onClick={() => setIsExecutiveModalOpen(true)}
+                onClick={() => {
+                  setExecutiveModalSource('overview');
+                  setIsExecutiveModalOpen(true);
+                }}
                 className="px-3 py-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 hover:text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer border border-indigo-500/30"
                 title="Buka Ringkasan Eksekutif Finansial & Dokumen Bagi Hasil"
               >
@@ -1754,7 +2134,7 @@ export const OwnerPortal: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3">
             {/* 1. Onboarding Mitra */}
             <button
-              onClick={() => setIsCreatePartnerModalOpen(true)}
+              onClick={openCreatePartnerModal}
               className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-slate-950/80 hover:bg-indigo-600/10 border border-slate-800 hover:border-indigo-500/40 text-left transition-all cursor-pointer group flex flex-col justify-between"
             >
               <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center mb-2 group-hover:scale-110 transition-transform">
@@ -1772,10 +2152,7 @@ export const OwnerPortal: React.FC = () => {
 
             {/* 2. Provisioning Booth */}
             <button
-              onClick={() => {
-                setCreatedKioskResult(null);
-                setIsCreateKioskModalOpen(true);
-              }}
+              onClick={() => openCreateKioskModal()}
               className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-slate-950/80 hover:bg-cyan-600/10 border border-slate-800 hover:border-cyan-500/40 text-left transition-all cursor-pointer group flex flex-col justify-between"
             >
               <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-cyan-500/20 text-cyan-400 flex items-center justify-center mb-2 group-hover:scale-110 transition-transform">
@@ -1829,7 +2206,7 @@ export const OwnerPortal: React.FC = () => {
 
             {/* 5. Master Security Key */}
             <button
-              onClick={() => setIsChangePinOpen(true)}
+              onClick={() => setIsChangePasswordOpen(true)}
               className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-slate-950/80 hover:bg-violet-600/10 border border-slate-800 hover:border-violet-500/40 text-left transition-all cursor-pointer group flex flex-col justify-between col-span-2 sm:col-span-1"
             >
               <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-violet-500/20 text-violet-400 flex items-center justify-center mb-2 group-hover:scale-110 transition-transform">
@@ -1948,6 +2325,122 @@ export const OwnerPortal: React.FC = () => {
 
 
 
+        {/* ALERT KERTAS KRITIS JARINGAN */}
+        {(analytics?.criticalPaperAlerts?.length || 0) > 0 && (
+          <div className="p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-rose-950/30 border border-rose-500/40 shadow-xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-rose-300 font-black text-xs sm:text-sm">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>Peringatan Kertas Kritis ({analytics?.criticalPaperAlerts.length} Booth &le; 50 Lembar)</span>
+              </div>
+              <button
+                onClick={() => setActiveTab('fleet')}
+                className="text-xs font-bold text-rose-300 hover:text-white underline cursor-pointer"
+              >
+                Kelola Armada
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {analytics?.criticalPaperAlerts.map((alert) => (
+                <div
+                  key={alert.kioskId}
+                  onClick={() => {
+                    setGlobalKioskFilter(alert.kioskId);
+                    setActiveTab('fleet');
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-950/80 border border-rose-500/30 hover:border-rose-400 text-xs flex items-center gap-2 cursor-pointer transition"
+                >
+                  <span className={`w-2 h-2 rounded-full ${alert.isOnline ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+                  <span className="font-mono font-bold text-amber-300">[{alert.kioskCode}]</span>
+                  <span className="text-white font-semibold">{alert.kioskName}</span>
+                  <span className="text-slate-400 text-[10px]">({alert.partnerName})</span>
+                  <span className="font-mono font-black text-rose-400 ml-1">
+                    {alert.paperRemaining}/{alert.paperRollCapacity} lbr
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* GRAFIK TREN PENDAPATAN JARINGAN HARIAN (WIB) */}
+        <div className="p-4 sm:p-6 rounded-2xl sm:rounded-3xl bg-slate-900/80 border border-slate-800 shadow-xl space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
+                <TrendingUp className="w-4 h-4 text-indigo-400" />
+                <span>Grafik Tren Pendapatan Jaringan Harian (WIB)</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Pergerakan harian {networkTrendMetric === 'revenue' ? 'omzet kotor jaringan' : networkTrendMetric === 'minjaRoyalty' ? 'royalty Minja Pusat' : 'hak bagi hasil mitra'}
+              </p>
+            </div>
+            <div className="flex items-center p-0.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-bold self-start sm:self-auto">
+              {[
+                { key: 'revenue' as const, label: 'Omzet' },
+                { key: 'minjaRoyalty' as const, label: 'Royalty' },
+                { key: 'partnerShare' as const, label: 'Mitra' },
+              ].map((m) => (
+                <button
+                  key={m.key}
+                  onClick={() => setNetworkTrendMetric(m.key)}
+                  className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                    networkTrendMetric === m.key ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {!analytics?.dailyTrend || analytics.dailyTrend.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-2xl">
+              Belum ada data tren harian pada rentang periode dan filter yang dipilih.
+            </div>
+          ) : (() => {
+            const items = analytics.dailyTrend;
+            const maxVal = Math.max(1, ...items.map((d) => d[networkTrendMetric]));
+            return (
+              <div className="overflow-x-auto pb-2">
+                <div className="min-w-[520px] flex items-end gap-2.5 h-52 pt-8 px-2 border-b border-slate-800/80">
+                  {items.map((d) => {
+                    const val = d[networkTrendMetric];
+                    const heightPct = val > 0 ? Math.max(8, Math.round((val / maxVal) * 100)) : 4;
+                    return (
+                      <div
+                        key={d.date}
+                        className="flex-1 min-w-[44px] max-w-[84px] h-full flex flex-col justify-end items-center group relative"
+                      >
+                        <div className="opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity absolute -top-2 z-10 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-[10px] text-white whitespace-nowrap shadow-xl">
+                          <div className="font-bold text-indigo-300">Rp {val.toLocaleString('id-ID')}</div>
+                          <div className="text-slate-400">{d.sessionsCount} sesi • {d.label}</div>
+                        </div>
+                        <span className="text-[10px] font-bold text-slate-400 mb-1">{d.sessionsCount}s</span>
+                        <div className="w-full h-36 flex items-end justify-center">
+                          <div
+                            className={`w-full max-w-[36px] rounded-t-lg transition-all duration-300 ${
+                              networkTrendMetric === 'revenue'
+                                ? 'bg-gradient-to-t from-indigo-600/80 to-indigo-400'
+                                : networkTrendMetric === 'minjaRoyalty'
+                                ? 'bg-gradient-to-t from-emerald-600/80 to-emerald-400'
+                                : 'bg-gradient-to-t from-amber-600/80 to-amber-400'
+                            }`}
+                            style={{ height: `${heightPct}%` }}
+                          />
+                        </div>
+                        <span className="text-[10px] font-semibold text-slate-400 mt-2 truncate max-w-full">
+                          {d.label}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+
         {/* 2-COLUMN SECTION: LEADERBOARD MITRA & CHANNEL BREAKDOWN */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
           {/* Leaderboard Performa Mitra */}
@@ -2014,7 +2507,7 @@ export const OwnerPortal: React.FC = () => {
 
             <div className="grid grid-cols-2 gap-2 sm:gap-3">
               <div className="p-3 sm:p-3.5 rounded-xl sm:rounded-2xl bg-violet-500/10 border border-violet-500/20">
-                <span className="text-[10px] uppercase font-bold text-violet-300 block">QRIS Midtrans</span>
+                <span className="text-[10px] uppercase font-bold text-violet-300 block">QRIS (DOKU)</span>
                 <span className="text-sm sm:text-lg font-black text-white font-mono mt-0.5 sm:mt-1 block truncate">
                   Rp {(channelBreakdown?.qris.total || 0).toLocaleString('id-ID')}
                 </span>
@@ -2054,6 +2547,78 @@ export const OwnerPortal: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {/* PERFORMA PER BOOTH SELURUH JARINGAN */}
+        {(analytics?.kiosksBreakdown?.length || 0) > 0 && (
+          <div className="p-4 sm:p-6 rounded-2xl sm:rounded-3xl bg-slate-900/80 border border-slate-800 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Monitor className="w-4 h-4 text-cyan-400" />
+                <h3 className="text-xs sm:text-sm font-bold text-white">
+                  Performa Perbandingan Per Booth ({analytics?.kiosksBreakdown.length} Unit)
+                </h3>
+              </div>
+              <button
+                onClick={() => setActiveTab('fleet')}
+                className="text-xs font-bold text-indigo-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer"
+              >
+                <span>Buka Armada</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs min-w-[600px]">
+                <thead className="border-b border-slate-800 text-slate-400 text-[10px] uppercase font-bold">
+                  <tr>
+                    <th className="py-2.5 px-3">Booth</th>
+                    <th className="py-2.5 px-3">Mitra</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3">Kertas</th>
+                    <th className="py-2.5 px-3 text-center">Transaksi</th>
+                    <th className="py-2.5 px-3 text-right">Omzet Kotor</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {analytics?.kiosksBreakdown.map((kb) => (
+                    <tr
+                      key={kb.kioskId}
+                      onClick={() => {
+                        setGlobalKioskFilter(kb.kioskId);
+                        setActiveTab('fleet');
+                      }}
+                      className="hover:bg-slate-800/40 cursor-pointer transition"
+                    >
+                      <td className="py-2.5 px-3 font-bold text-white">
+                        <span className="font-mono text-amber-300">[{kb.kioskCode}]</span> {kb.kioskName}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-300">{kb.partnerName}</td>
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                            kb.status === 'ONLINE'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : kb.status === 'MAINTENANCE'
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {kb.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-300">
+                        {kb.paperRemaining}/{kb.paperRollCapacity}
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-mono text-white">{kb.transactionsCount}</td>
+                      <td className="py-2.5 px-3 text-right font-mono font-black text-emerald-400">
+                        Rp {kb.grossRevenue.toLocaleString('id-ID')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -2223,11 +2788,10 @@ export const OwnerPortal: React.FC = () => {
             </div>
           </div>
 
-          {/* Drilldown Sub-Tab Navigation (5 Subtabs) */}
+          {/* Drilldown Sub-Tab Navigation */}
           <div className="flex items-center gap-1.5 p-1 bg-slate-900/90 rounded-2xl border border-slate-800 overflow-x-auto no-scrollbar w-full">
             {[
               { id: 'booths' as const, label: `Daftar Booth (${selectedDrilldownPartner.kiosks.length})`, icon: Monitor },
-              { id: 'packages' as const, label: `Pengaturan Paket`, icon: Layers },
               { id: 'vouchers' as const, label: `Voucher Diskon (${selectedDrilldownPartner.vouchers.length})`, icon: Ticket },
               { id: 'passes' as const, label: `Kode Akses PASS (${selectedDrilldownPartner.accessCodes?.length || 0})`, icon: Banknote },
               { id: 'cashiers' as const, label: `Operator / Kasir (${selectedDrilldownPartner.operators.length})`, icon: Users },
@@ -2265,12 +2829,16 @@ export const OwnerPortal: React.FC = () => {
                     </div>
 
                     <span
-                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${k.isLocked
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${k.isLocked || k.status === 'MAINTENANCE'
                         ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : k.status === 'ONLINE'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : k.status === 'IN_SESSION' || k.status === 'PRINTING'
+                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                        : 'bg-slate-800 text-slate-400 border border-slate-700'
                         }`}
                     >
-                      {k.isLocked ? 'Terkunci' : 'Online'}
+                      {k.isLocked || k.status === 'MAINTENANCE' ? 'Terkunci' : k.status}
                     </span>
                   </div>
 
@@ -2278,25 +2846,12 @@ export const OwnerPortal: React.FC = () => {
 
                   <div className="flex items-center gap-2 pt-1">
                     <button
-                      onClick={() => {
-                        const fullKiosk = kiosks.find((item) => item.id === k.id);
-                        if (fullKiosk) {
-                          setPackageConfigKiosk(fullKiosk);
-                          setDisabledPackagesState((k.disabledPackageIds as string[]) || []);
-                        }
-                      }}
-                      className="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-indigo-300 flex items-center justify-center gap-1.5 border border-slate-700 cursor-pointer"
-                    >
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>Atur Paket</span>
-                    </button>
-
-                    <button
                       onClick={() => handleRemoteResetKiosk(k.id, k.code)}
-                      className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-rose-500/20 text-xs font-bold text-slate-400 hover:text-rose-300 flex items-center justify-center gap-1.5 border border-slate-700 cursor-pointer"
+                      className="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-rose-500/20 text-xs font-bold text-slate-400 hover:text-rose-300 flex items-center justify-center gap-1.5 border border-slate-700 cursor-pointer"
+                      title="Bersihkan status sesi macet di Cloud dan kembalikan telemetri ke ONLINE"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Reset Sesi</span>
+                      <span>Reset Status</span>
                     </button>
                   </div>
 
@@ -2316,35 +2871,7 @@ export const OwnerPortal: React.FC = () => {
             </div>
           )}
 
-          {/* SubTab 2: Packages Configuration */}
-          {drilldownSubTab === 'packages' && (
-            <div className="p-6 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-4">
-              <div>
-                <h3 className="text-sm font-bold text-white">Konfigurasi Seluruh Paket Sesi</h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Paket aktif yang dapat dipilih oleh pelanggan saat berfoto di booth mitra ini
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {selectedDrilldownPartner.packages.map((pkg) => (
-                  <div key={pkg.id} className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-bold text-white">{pkg.name}</span>
-                      <span className="text-xs font-black font-mono text-emerald-400">
-                        Rp {pkg.price.toLocaleString('id-ID')}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-400">
-                      {pkg.maxShots || pkg.shotsCount || 6} Foto • {pkg.defaultPrints || pkg.printCopies || 2} Lembar Cetak • Durasi {pkg.durationSeconds}s
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* SubTab 3: Vouchers Created by Partner */}
+          {/* SubTab 2: Vouchers Created by Partner */}
           {drilldownSubTab === 'vouchers' && (
             <div className="p-6 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-4">
               <div className="flex items-center justify-between">
@@ -2434,16 +2961,33 @@ export const OwnerPortal: React.FC = () => {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {selectedDrilldownPartner.accessCodes.map((ac) => (
+                  {selectedDrilldownPartner.accessCodes.map((ac) => {
+                    const isPassExpired =
+                      ac.status === 'EXPIRED' || (ac.status === 'ACTIVE' && new Date(ac.expiresAt) < new Date());
+                    const badgeClass =
+                      ac.status === 'USED'
+                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                        : isPassExpired
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                        : ac.status === 'ACTIVE'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : 'bg-slate-800 text-slate-400 border border-slate-700';
+                    const badgeLabel =
+                      ac.status === 'USED'
+                        ? 'Terpakai'
+                        : isPassExpired
+                        ? 'Kedaluwarsa'
+                        : ac.status === 'ACTIVE'
+                        ? 'Aktif'
+                        : ac.status;
+                    return (
                     <div key={ac.id} className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="font-mono font-black text-sm text-amber-400 bg-amber-400/10 px-2 py-0.5 rounded-lg border border-amber-400/20">
                           {ac.code}
                         </span>
-                        <span className={`text-[9px] px-2 py-0.5 rounded-full font-bold ${ac.status === 'ACTIVE' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' :
-                          ac.status === 'USED' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30' : 'bg-slate-800 text-slate-500'
-                          }`}>
-                          {ac.status === 'ACTIVE' ? 'Aktif' : ac.status === 'USED' ? 'Terpakai' : ac.status}
+                        <span className={`text-[9px] px-2 py-0.5 rounded-full font-bold ${badgeClass}`}>
+                          {badgeLabel}
                         </span>
                       </div>
                       <div className="text-xs text-slate-400 space-y-0.5">
@@ -2455,7 +2999,8 @@ export const OwnerPortal: React.FC = () => {
                         </div>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -2513,29 +3058,83 @@ export const OwnerPortal: React.FC = () => {
     }
 
     // JIKA TAMPILAN UTAMA LIST MITRA
+    const pq = partnerSearch.trim().toLowerCase();
+    const filteredPartners = partners.filter((p) => {
+      const isSuspended = p.isActive === false;
+      if (partnerStatusFilter === 'ACTIVE' && isSuspended) return false;
+      if (partnerStatusFilter === 'SUSPENDED' && !isSuspended) return false;
+      if (pq) {
+        const hay = `${p.name} ${p.email} ${p.phone || ''}`.toLowerCase();
+        if (!hay.includes(pq)) return false;
+      }
+      return true;
+    });
+
     return (
       <div className="space-y-4 sm:space-y-6 animate-fade-in">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-slate-900/60 border border-slate-800 shadow-xl">
-          <div>
-            <span className="text-[10px] font-mono uppercase text-indigo-400 font-bold">Master Franchise Directory</span>
-            <h1 className="text-lg sm:text-2xl font-black text-white mt-0.5">Daftar Seluruh Mitra ({partners.length})</h1>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Kelola entitas mitra franchise, kredensial login, bagi hasil royalti, dan penetapan unit booth
-            </p>
+        <div className="p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-slate-900/60 border border-slate-800 shadow-xl space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+            <div>
+              <span className="text-[10px] font-mono uppercase text-indigo-400 font-bold">Master Franchise Directory</span>
+              <h1 className="text-lg sm:text-2xl font-black text-white mt-0.5">
+                Daftar Seluruh Mitra ({filteredPartners.length} / {partners.length})
+              </h1>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Kelola entitas mitra franchise, kredensial login, bagi hasil royalti, dan penetapan unit booth
+              </p>
+            </div>
+
+            <button
+              onClick={openCreatePartnerModal}
+              className="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-indigo-600/30 transition cursor-pointer self-stretch sm:self-auto"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Daftarkan Mitra Baru</span>
+            </button>
           </div>
 
-          <button
-            onClick={() => setIsCreatePartnerModalOpen(true)}
-            className="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-indigo-600/30 transition cursor-pointer self-stretch sm:self-auto"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Daftarkan Mitra Baru</span>
-          </button>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-slate-800/80">
+            <div className="relative flex-1 sm:max-w-xs">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={partnerSearch}
+                onChange={(e) => setPartnerSearch(e.target.value)}
+                placeholder="Cari nama, email, atau nomor WA mitra..."
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <select
+              value={partnerStatusFilter}
+              onChange={(e) => setPartnerStatusFilter(e.target.value as any)}
+              className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+            >
+              <option value="ALL">Semua Status Mitra</option>
+              <option value="ACTIVE">Aktif</option>
+              <option value="SUSPENDED">Nonaktif (Suspended)</option>
+            </select>
+          </div>
         </div>
 
         {/* PARTNERS GRID */}
+        {filteredPartners.length === 0 ? (
+          <div className="text-center py-12 bg-slate-900/50 rounded-2xl border border-slate-800 text-xs text-slate-500 space-y-2">
+            <p>Tidak ada mitra yang cocok dengan pencarian Anda.</p>
+            {(partnerSearch || partnerStatusFilter !== 'ALL') && (
+              <button
+                onClick={() => {
+                  setPartnerSearch('');
+                  setPartnerStatusFilter('ALL');
+                }}
+                className="text-indigo-400 hover:underline font-bold"
+              >
+                Reset Pencarian
+              </button>
+            )}
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
-          {partners.map((p) => {
+          {filteredPartners.map((p) => {
             const partnerKiosks = kiosks.filter((k) => k.partnerId === p.id);
             return (
               <div
@@ -2599,7 +3198,7 @@ export const OwnerPortal: React.FC = () => {
                   <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
                     <span className="text-[10px] text-slate-400 block font-semibold">Royalty Minja</span>
                     <span className="text-sm font-black text-indigo-400 font-mono mt-0.5 block">
-                      {100 - (p.revenueSharePct || 70)}%
+                      {100 - (p.revenueSharePct ?? 70)}%
                     </span>
                   </div>
                 </div>
@@ -2651,6 +3250,7 @@ export const OwnerPortal: React.FC = () => {
             );
           })}
         </div>
+        )}
       </div>
     );
   }
@@ -2659,14 +3259,32 @@ export const OwnerPortal: React.FC = () => {
   // SUB-RENDER: ALL OPERATIONAL MODALS
   // =============================================================
   function renderModals() {
+    const selectedPartnerObj =
+      globalPartnerFilter !== 'ALL' ? partners.find((p) => p.id === globalPartnerFilter) : undefined;
+    const isTxExecutive = executiveModalSource === 'transactions' && Boolean(transactionSummary);
+    const txNetRevenue = transactionSummary?.periodGrossRevenue ?? transactionSummary?.totalGrossRevenue ?? 0;
+    const txTotalDiscount = transactionSummary?.breakdown?.voucherPromo?.totalDiscountGiven ?? 0;
+
     return (
       <>
-        {/* MODAL RINGKASAN EKSEKUTIF FINANSIAL & BAGI HASIL */}
-        <ExecutiveSummaryModal
-          isOpen={isExecutiveModalOpen}
+        {/* MODAL RINGKASAN EKSEKUTIF FINANSIAL & BAGI HASIL (Lazy-loaded saat dibuka) */}
+        {isExecutiveModalOpen && (
+          <Suspense fallback={null}>
+            <ExecutiveSummaryModal
+              isOpen={isExecutiveModalOpen}
           onClose={() => setIsExecutiveModalOpen(false)}
+          defaultPartnerSharePercent={selectedPartnerObj?.revenueSharePct ?? 70}
           periodLabel={
-            networkPeriod === 'today'
+            isTxExecutive
+              ? transactionSummary?.periodLabel ||
+                (txDateMode === 'today'
+                  ? `Tanggal ${txSelectedDate}`
+                  : txDateMode === 'monthly'
+                  ? `Bulan ${txSelectedMonth}`
+                  : txDateMode === 'custom'
+                  ? `${txStartDate} s/d ${txEndDate}`
+                  : 'Semua Waktu')
+              : networkPeriod === 'today'
               ? 'Hari Ini'
               : networkPeriod === 'yesterday'
               ? 'Kemarin'
@@ -2683,34 +3301,69 @@ export const OwnerPortal: React.FC = () => {
           partnerName={
             globalPartnerFilter === 'ALL'
               ? 'Seluruh Jaringan Mitra'
-              : partners.find((p) => p.id === globalPartnerFilter)?.name || 'Mitra'
+              : selectedPartnerObj?.name || 'Mitra'
           }
           kioskName={
             globalKioskFilter === 'ALL'
               ? 'Seluruh Photobooth'
               : kiosks.find((k) => k.id === globalKioskFilter)?.name || 'Booth'
           }
-          grossRevenue={networkAnalytics?.summary?.grossRevenue || 0}
-          totalDiscount={networkAnalytics?.summary?.voucherDiscountsTotal || 0}
-          netRevenue={
-            (networkAnalytics?.summary?.grossRevenue || 0) -
-            (networkAnalytics?.summary?.voucherDiscountsTotal || 0)
+          grossRevenue={
+            isTxExecutive
+              ? txNetRevenue + txTotalDiscount
+              : (networkAnalytics?.summary?.grossRevenue || 0) +
+                (networkAnalytics?.summary?.voucherDiscountsTotal || 0)
           }
-          totalSessions={networkAnalytics?.summary?.totalSessions || 0}
-          channelBreakdown={{
-            qris: networkAnalytics?.breakdownByChannel?.qris?.total || 0,
-            cash: networkAnalytics?.breakdownByChannel?.cashDesk?.total || 0,
-            accessCode: networkAnalytics?.breakdownByChannel?.cashPass?.total || 0,
-            extraPrints: networkAnalytics?.breakdownByChannel?.extraPrints?.total || 0,
-          }}
-          kioskList={kiosks.map((k) => ({
-            code: k.code,
-            name: k.name,
-            sessions: 0,
-            revenue: 0,
-            location: k.location,
-          }))}
-        />
+          totalDiscount={
+            isTxExecutive
+              ? txTotalDiscount
+              : networkAnalytics?.summary?.voucherDiscountsTotal || 0
+          }
+          netRevenue={
+            isTxExecutive
+              ? txNetRevenue
+              : networkAnalytics?.summary?.grossRevenue || 0
+          }
+          totalSessions={
+            isTxExecutive
+              ? transactionSummary?.periodTransactionsCount ?? transactionSummary?.totalTransactions ?? 0
+              : networkAnalytics?.summary?.totalSessions || 0
+          }
+          channelBreakdown={
+            isTxExecutive
+              ? {
+                  qris: transactionSummary?.breakdown?.qris?.totalRevenue || 0,
+                  cash: transactionSummary?.breakdown?.cashDesk?.totalRevenue || 0,
+                  accessCode: transactionSummary?.breakdown?.cashPasscode?.totalRevenue || 0,
+                  extraPrints: transactionSummary?.breakdown?.extraPrints?.totalRevenue || 0,
+                }
+              : {
+                  qris: networkAnalytics?.breakdownByChannel?.qris?.total || 0,
+                  cash: networkAnalytics?.breakdownByChannel?.cashDesk?.total || 0,
+                  accessCode: networkAnalytics?.breakdownByChannel?.cashPass?.total || 0,
+                  extraPrints: networkAnalytics?.breakdownByChannel?.extraPrints?.total || 0,
+                }
+          }
+          kioskList={
+            networkAnalytics?.kiosksBreakdown
+              ? networkAnalytics.kiosksBreakdown.map((kb: any) => ({
+                  code: kb.kioskCode,
+                  name: kb.kioskName,
+                  sessions: kb.transactionsCount || 0,
+                  revenue: kb.grossRevenue || 0,
+                  location: kiosks.find((k) => k.id === kb.kioskId)?.location,
+                }))
+                : kiosks.map((k) => ({
+                    code: k.code,
+                    name: k.name,
+                    sessions: 0,
+                    revenue: 0,
+                    location: k.location,
+                  }))
+              }
+            />
+          </Suspense>
+        )}
         {/* MODAL RESET PIN KASIR */}
         {resetPinTarget && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
@@ -2761,125 +3414,183 @@ export const OwnerPortal: React.FC = () => {
           </div>
         )}
 
-        {/* MODAL KONFIGURASI PAKET BOOTH */}
-        {packageConfigKiosk && (
-          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-            <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold">
-                  <Layers className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-black text-white">Atur Paket Aktif di Booth</h3>
-                  <p className="text-xs text-slate-400">[{packageConfigKiosk.code}] {packageConfigKiosk.name}</p>
-                </div>
-              </div>
-
-              <div className="space-y-2 max-h-60 overflow-y-auto">
-                {packages.map((pkg) => {
-                  const isDisabled = disabledPackagesState.includes(pkg.id);
-                  return (
-                    <div
-                      key={pkg.id}
-                      onClick={() => {
-                        if (isDisabled) {
-                          setDisabledPackagesState(disabledPackagesState.filter((id) => id !== pkg.id));
-                        } else {
-                          setDisabledPackagesState([...disabledPackagesState, pkg.id]);
-                        }
-                      }}
-                      className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${!isDisabled
-                        ? 'bg-indigo-500/10 border-indigo-500/30 text-white'
-                        : 'bg-slate-950 border-slate-800 text-slate-500'
-                        }`}
-                    >
-                      <div>
-                        <span className="text-xs font-bold block">{pkg.name}</span>
-                        <span className="text-[10px] text-slate-400 font-mono">Rp {pkg.price.toLocaleString('id-ID')}</span>
-                      </div>
-                      <span className={`text-[10px] font-bold ${!isDisabled ? 'text-emerald-400' : 'text-slate-500'}`}>
-                        {!isDisabled ? '✓ Aktif' : 'Nonaktif'}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setPackageConfigKiosk(null)}
-                  className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300 cursor-pointer"
-                >
-                  Batal
-                </button>
-                <button
-                  type="button"
-                  disabled={isSavingPackages}
-                  onClick={handleSavePackageConfig}
-                  className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-black shadow-lg shadow-indigo-600/30 cursor-pointer"
-                >
-                  {isSavingPackages ? 'Menyimpan...' : 'Simpan Pengaturan'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* MODAL DAFTARKAN MITRA BARU */}
         {isCreatePartnerModalOpen && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-            <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
+            <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold">
+                <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold shrink-0">
                   <Building2 className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-black text-white">Daftarkan Mitra Baru</h3>
-                  <p className="text-xs text-slate-400">Pemilik lokasi atau cabang franchise baru</p>
+                  <h3 className="text-sm font-black text-white">
+                    {createdPartnerResult ? 'Mitra Berhasil Didaftarkan!' : 'Daftarkan Mitra Baru'}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    {createdPartnerResult
+                      ? 'Serahkan kredensial login ini ke pemilik mitra'
+                      : 'Pemilik lokasi atau cabang franchise baru'}
+                  </p>
                 </div>
               </div>
 
-              <form onSubmit={handleCreatePartner} className="space-y-3">
-                <div>
-                  <label className="text-xs font-semibold text-slate-300 block mb-1">Nama Mitra / PT:</label>
-                  <input
-                    type="text"
-                    required
-                    value={partnerNameInput}
-                    onChange={(e) => setPartnerNameInput(e.target.value)}
-                    placeholder="PT Berkah Jaya / Mitra Mall B"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
+              {createdPartnerResult ? (
+                <div className="space-y-3.5 py-1">
+                  <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs space-y-1">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>Akun Mitra Aktif & Siap Login</span>
+                    </span>
+                    <div className="text-slate-200 font-semibold">
+                      {createdPartnerResult.name} • Bagi Hasil {createdPartnerResult.revenueSharePct}% / Royalty {100 - createdPartnerResult.revenueSharePct}%
+                    </div>
+                  </div>
 
-                <div>
-                  <label className="text-xs font-semibold text-slate-300 block mb-1">Email Login Partner:</label>
-                  <input
-                    type="email"
-                    required
-                    value={partnerEmailInput}
-                    onChange={(e) => setPartnerEmailInput(e.target.value)}
-                    placeholder="mitra@gmail.com"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
+                  <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5 text-xs">
+                    <div>
+                      <span className="text-[10px] uppercase font-bold text-slate-500 block">URL Portal Mitra</span>
+                      <span className="font-mono text-indigo-300 font-semibold select-all">
+                        https://rich.minja.my.id/partner
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
+                      <div>
+                        <span className="text-[10px] uppercase font-bold text-slate-500 block">Email Login</span>
+                        <span className="font-mono text-white font-semibold break-all select-all">
+                          {createdPartnerResult.email}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] uppercase font-bold text-slate-500 block">Password Awal</span>
+                        <span className="font-mono text-amber-300 font-bold break-all select-all">
+                          {createdPartnerResult.password}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
 
-                <div>
-                  <label className="text-xs font-semibold text-slate-300 block mb-1">Password Login:</label>
-                  <input
-                    type="password"
-                    required
-                    value={partnerPassInput}
-                    onChange={(e) => setPartnerPassInput(e.target.value)}
-                    placeholder="Minimal 6 karakter"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
+                  <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2">
+                    Password awal hanya ditampilkan sekali di layar ini. Pastikan sudah disalin atau dikirim ke mitra.
+                  </p>
 
-                <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyToClipboard(buildPartnerHandoverText(createdPartnerResult));
+                        showFeedback(
+                          ok ? 'success' : 'error',
+                          ok ? 'Kredensial mitra disalin ke clipboard!' : 'Gagal menyalin kredensial.'
+                        );
+                      }}
+                      className="py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Salin Kredensial</span>
+                    </button>
+
+                    <a
+                      href={`https://wa.me/${formatWhatsAppNumber(createdPartnerResult.phone)}?text=${encodeURIComponent(
+                        buildPartnerHandoverText(createdPartnerResult)
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/25"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>Kirim via WA</span>
+                    </a>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={closeCreatePartnerModal}
+                    className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleCreatePartner} className="space-y-3">
+                  {createPartnerError && (
+                    <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                      <span>{createPartnerError}</span>
+                    </div>
+                  )}
+
                   <div>
-                    <label className="text-xs font-semibold text-slate-300 block mb-1">No. WhatsApp:</label>
+                    <label className="text-xs font-semibold text-slate-300 block mb-1">Nama Mitra / PT:</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      value={partnerNameInput}
+                      onChange={(e) => {
+                        setPartnerNameInput(e.target.value);
+                        if (createPartnerError) setCreatePartnerError('');
+                      }}
+                      placeholder="PT Berkah Jaya / Mitra Mall B"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-semibold text-slate-300 block mb-1">Email Login Partner:</label>
+                    <input
+                      type="email"
+                      required
+                      value={partnerEmailInput}
+                      onChange={(e) => {
+                        setPartnerEmailInput(e.target.value);
+                        if (createPartnerError) setCreatePartnerError('');
+                      }}
+                      placeholder="mitra@gmail.com"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-slate-300">Password Login:</label>
+                      <span
+                        className={`text-[10px] font-mono ${
+                          partnerPassInput.length === 0
+                            ? 'text-slate-500'
+                            : partnerPassInput.length >= 6
+                            ? 'text-emerald-400 font-bold'
+                            : 'text-amber-400'
+                        }`}
+                      >
+                        {partnerPassInput.length}/6+ karakter
+                      </span>
+                    </div>
+                    <div className="relative">
+                      <input
+                        type={showCreatePartnerPass ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={partnerPassInput}
+                        onChange={(e) => {
+                          setPartnerPassInput(e.target.value);
+                          if (createPartnerError) setCreatePartnerError('');
+                        }}
+                        placeholder="Minimal 6 karakter"
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-3 pr-10 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowCreatePartnerPass((prev) => !prev)}
+                        className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-white cursor-pointer"
+                        title={showCreatePartnerPass ? 'Sembunyikan password' : 'Lihat password'}
+                      >
+                        {showCreatePartnerPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-semibold text-slate-300 block mb-1">No. WhatsApp (Opsional):</label>
                     <input
                       type="text"
                       value={partnerPhoneInput}
@@ -2889,36 +3600,89 @@ export const OwnerPortal: React.FC = () => {
                     />
                   </div>
 
-                  <div>
-                    <label className="text-xs font-semibold text-slate-300 block mb-1">Bagi Hasil (%):</label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={partnerSharePctInput}
-                      onChange={(e) => setPartnerSharePctInput(Number(e.target.value))}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
-                    />
-                  </div>
-                </div>
+                  {/* Preset & Live Preview Bagi Hasil */}
+                  <div className="p-3 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-slate-300">Skema Bagi Hasil:</label>
+                      <div className="flex items-center gap-1">
+                        {[60, 70, 80].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setPartnerSharePctInput(preset)}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border transition cursor-pointer ${
+                              partnerSharePctInput === preset
+                                ? 'bg-indigo-600 text-white border-indigo-400 shadow-sm'
+                                : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                            }`}
+                          >
+                            {preset}/{100 - preset}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
 
-                <div className="flex items-center gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsCreatePartnerModalOpen(false)}
-                    className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300 cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isCreatingPartner}
-                    className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-black shadow-lg shadow-indigo-600/30 cursor-pointer"
-                  >
-                    {isCreatingPartner ? 'Mendaftarkan...' : 'Daftarkan Mitra'}
-                  </button>
-                </div>
-              </form>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={partnerSharePctInput}
+                        onChange={(e) => setPartnerSharePctInput(Number(e.target.value))}
+                        className="flex-1 accent-indigo-500 cursor-pointer"
+                      />
+                      <div className="relative w-20">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={partnerSharePctInput}
+                          onChange={(e) =>
+                            setPartnerSharePctInput(Math.max(0, Math.min(100, Number(e.target.value) || 0)))
+                          }
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-2.5 pr-6 py-1 text-xs text-white font-mono text-right focus:outline-none focus:border-indigo-500"
+                        />
+                        <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 font-mono">%</span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="h-2 rounded-full bg-slate-800 overflow-hidden flex">
+                        <div
+                          className="bg-indigo-500 transition-all duration-200"
+                          style={{ width: `${Math.max(0, Math.min(100, partnerSharePctInput))}%` }}
+                        />
+                        <div
+                          className="bg-emerald-500 transition-all duration-200"
+                          style={{ width: `${Math.max(0, Math.min(100, 100 - partnerSharePctInput))}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-indigo-300 font-bold">Mitra: {partnerSharePctInput}%</span>
+                        <span className="text-emerald-300 font-bold">Royalty Minja: {100 - partnerSharePctInput}%</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={closeCreatePartnerModal}
+                      className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isCreatingPartner || partnerPassInput.length < 6}
+                      className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-black shadow-lg shadow-indigo-600/30 cursor-pointer"
+                    >
+                      {isCreatingPartner ? 'Mendaftarkan...' : 'Daftarkan Mitra'}
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         )}
@@ -2926,75 +3690,157 @@ export const OwnerPortal: React.FC = () => {
         {/* MODAL DAFTARKAN BOOTH BARU */}
         {isCreateKioskModalOpen && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-            <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
+            <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold">
+                <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold shrink-0">
                   <Monitor className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-black text-white">Daftarkan Booth Baru</h3>
-                  <p className="text-xs text-slate-400">Hubungkan komputer photobooth baru ke jaringan</p>
+                  <h3 className="text-sm font-black text-white">
+                    {createdKioskResult ? 'Booth Siap Diaktivasi!' : 'Daftarkan Booth Baru'}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    {createdKioskResult
+                      ? 'Tempel API Key ini langsung di aplikasi desktop minja-app'
+                      : 'Hubungkan komputer photobooth baru ke jaringan'}
+                  </p>
                 </div>
               </div>
 
               {createdKioskResult ? (
-                <div className="space-y-3 py-2">
-                  <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs">
-                    <span className="font-bold block mb-1">✓ Booth Berhasil Didaftarkan!</span>
-                    Kode: <strong>{createdKioskResult.code}</strong> • {createdKioskResult.name}
+                <div className="space-y-3.5 py-1">
+                  <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span>Booth Berhasil Didaftarkan!</span>
+                      </span>
+                      <span
+                        className={`text-[9px] px-2 py-0.5 rounded-full font-bold border ${
+                          createdKioskResult.isLocked
+                            ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                            : 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
+                        }`}
+                      >
+                        {createdKioskResult.isLocked ? 'Terkunci / Persiapan' : 'Aktif / Siap Pakai'}
+                      </span>
+                    </div>
+                    <div className="text-slate-200">
+                      <strong className="font-mono text-amber-300">{createdKioskResult.code}</strong> • {createdKioskResult.name}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      📍 {createdKioskResult.location} • Mitra:{' '}
+                      <span className="text-indigo-300 font-semibold">
+                        {partners.find((p) => p.id === createdKioskResult.partnerId)?.name || 'Pusat Minja (Direct)'}
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
-                    <span className="text-[10px] text-slate-400 uppercase font-bold block">Salin ke .env PC Booth:</span>
+                  {/* Pure API Key Box (Tanpa jargon .env) */}
+                  <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-slate-400 uppercase font-bold">
+                        Kunci Lisensi Booth (minja-app)
+                      </span>
+                      <span className="text-[10px] font-mono text-amber-400">1 Key = 1 PC Fisik</span>
+                    </div>
                     <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-700 font-mono text-xs text-indigo-300 break-all select-all">
-                      BOOTH_API_KEY={createdKioskResult.apiKey}
+                      {createdKioskResult.apiKey}
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(createdKioskResult.apiKey);
-                          showFeedback('success', 'API Key murni disalin ke clipboard!');
+                        onClick={async () => {
+                          const ok = await copyToClipboard(createdKioskResult.apiKey);
+                          showFeedback(
+                            ok ? 'success' : 'error',
+                            ok ? 'API Key disalin ke clipboard!' : 'Gagal menyalin API Key ke clipboard.'
+                          );
                         }}
-                        className="py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20"
+                        className="py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20"
                       >
                         <Copy className="w-3.5 h-3.5" />
-                        <span>Salin Key Saja</span>
+                        <span>Salin Key</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(`BOOTH_API_KEY=${createdKioskResult.apiKey}`);
-                          showFeedback('success', 'Format .env disalin ke clipboard!');
+                        onClick={async () => {
+                          const ok = await copyToClipboard(buildBoothActivationGuideText(createdKioskResult));
+                          showFeedback(
+                            ok ? 'success' : 'error',
+                            ok ? 'Panduan aktivasi WA teknisi disalin!' : 'Gagal menyalin panduan teknisi.'
+                          );
                         }}
-                        className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer border border-slate-700"
+                        className="py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer border border-emerald-500/30"
                       >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Format .env</span>
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>Salin Panduan WA</span>
                       </button>
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsCreateKioskModalOpen(false);
-                      setCreatedKioskResult(null);
-                    }}
-                    className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
-                  >
-                    Tutup
-                  </button>
+                  {/* Panduan 3 Langkah Aktivasi minja-app */}
+                  <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800/80 space-y-1.5 text-[11px] text-slate-300">
+                    <span className="text-[10px] uppercase font-bold text-indigo-400 block">
+                      Cara Aktivasi di PC Booth (minja-app)
+                    </span>
+                    <ol className="list-decimal list-inside space-y-1 text-slate-400 leading-relaxed">
+                      <li>Buka aplikasi desktop <strong className="text-slate-200">Minja Photobooth</strong>.</li>
+                      <li>Tempel API Key di <strong className="text-slate-200">Layar Aktivasi</strong> (atau Admin → Integrasi API).</li>
+                      <li>Identitas booth, galeri Cloudflare R2, & QRIS DOKU terpusat otomatis aktif.</li>
+                    </ol>
+                  </div>
+
+                  {createdKioskResult.isLocked && (
+                    <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] flex items-start gap-2">
+                      <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Booth disetel <strong>Terkunci / Persiapan</strong>. Kredensial R2 ditahan hingga Anda klik <strong>Buka Kunci Booth</strong> saat go-live.
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openCreateKioskModal(createdKioskResult.partnerId || '')}
+                      className="py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-black text-white flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-indigo-600/30"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Daftarkan Booth Lagi</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsCreateKioskModalOpen(false);
+                        setCreatedKioskResult(null);
+                      }}
+                      className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
+                    >
+                      Tutup
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <form onSubmit={handleCreateKiosk} className="space-y-3">
+                  {createKioskError && (
+                    <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                      <span>{createKioskError}</span>
+                    </div>
+                  )}
+
                   <div>
                     <label className="text-xs font-semibold text-slate-300 block mb-1">Nama Booth:</label>
                     <input
                       type="text"
                       required
+                      minLength={2}
                       value={kioskNameInput}
-                      onChange={(e) => setKioskNameInput(e.target.value)}
+                      onChange={(e) => {
+                        setKioskNameInput(e.target.value);
+                        if (createKioskError) setCreateKioskError('');
+                      }}
                       placeholder="Minja Booth 03 - Mall Gandaria"
                       className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
                     />
@@ -3005,40 +3851,128 @@ export const OwnerPortal: React.FC = () => {
                     <input
                       type="text"
                       required
+                      minLength={2}
                       value={kioskLocationInput}
-                      onChange={(e) => setKioskLocationInput(e.target.value)}
+                      onChange={(e) => {
+                        setKioskLocationInput(e.target.value);
+                        if (createKioskError) setCreateKioskError('');
+                      }}
                       placeholder="Lantai 1 Depan Funworld"
                       className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="col-span-2">
-                      <label className="text-xs font-semibold text-slate-300 block mb-1">Kode Booth (Opsional):</label>
-                      <input
-                        type="text"
-                        value={kioskCodeInput}
-                        onChange={(e) => setKioskCodeInput(e.target.value)}
-                        placeholder="MJA-03"
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 uppercase font-mono"
-                      />
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-slate-300">Kode Booth (Opsional):</label>
+                      {!normalizedKioskCodeInput ? (
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
+                          Otomatis: {nextAutoKioskCode}
+                        </span>
+                      ) : isDuplicateKioskCode ? (
+                        <span className="text-[10px] font-bold text-rose-400">Kode sudah dipakai!</span>
+                      ) : (
+                        <span className="text-[10px] font-bold text-emerald-400">Kode tersedia ✓</span>
+                      )}
                     </div>
+                    <input
+                      type="text"
+                      value={kioskCodeInput}
+                      onChange={(e) => {
+                        setKioskCodeInput(e.target.value);
+                        if (createKioskError) setCreateKioskError('');
+                      }}
+                      placeholder={`Kosongkan untuk otomatis (${nextAutoKioskCode})`}
+                      className={`w-full bg-slate-950 border rounded-xl px-3 py-2 text-xs text-white focus:outline-none uppercase font-mono ${
+                        isDuplicateKioskCode
+                          ? 'border-rose-500 focus:border-rose-400'
+                          : 'border-slate-700 focus:border-indigo-500'
+                      }`}
+                    />
+                    {isDuplicateKioskCode && (
+                      <p className="text-[11px] text-rose-400 mt-1">
+                        Kode <strong className="font-mono">{normalizedKioskCodeInput}</strong> sudah terdaftar di jaringan.
+                      </p>
+                    )}
                   </div>
 
                   <div>
-                    <label className="text-xs font-semibold text-slate-300 block mb-1">Tautkan ke Mitra (Opsional):</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-slate-300">Tautkan ke Mitra (Opsional):</label>
+                      {globalPartnerFilter !== 'ALL' && kioskPartnerIdInput === globalPartnerFilter && (
+                        <span className="text-[10px] text-indigo-400 font-semibold">Sesuai filter aktif</span>
+                      )}
+                    </div>
                     <select
                       value={kioskPartnerIdInput}
                       onChange={(e) => setKioskPartnerIdInput(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
                     >
-                      <option value="">-- Pusat Minja (Direct) --</option>
-                      {partners.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
+                      <option value="">
+                        -- Pusat Minja (Direct) ({kiosks.filter((k) => !k.partnerId).length} booth) --
+                      </option>
+                      {partners.map((p) => {
+                        const boothCount = kiosks.filter((k) => k.partnerId === p.id).length;
+                        return (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({boothCount} booth)
+                          </option>
+                        );
+                      })}
                     </select>
+                  </div>
+
+                  {/* Status Awal Booth: Aktif vs Terkunci/Persiapan */}
+                  <div className="space-y-2 pt-1">
+                    <label className="text-xs font-semibold text-slate-300 block">Status Awal Booth:</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setKioskInitialLocked(false)}
+                        className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                          !kioskInitialLocked
+                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-bold">
+                          <Unlock className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Aktif / Siap Pakai</span>
+                        </div>
+                        <span className="text-[10px] text-slate-400 block mt-0.5 leading-tight">
+                          Langsung siap terima sesi
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setKioskInitialLocked(true)}
+                        className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                          kioskInitialLocked
+                            ? 'bg-amber-500/15 border-amber-500/50 text-amber-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-bold">
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Terkunci / Persiapan</span>
+                        </div>
+                        <span className="text-[10px] text-slate-400 block mt-0.5 leading-tight">
+                          Pre-register sebelum kirim
+                        </span>
+                      </button>
+                    </div>
+
+                    {kioskInitialLocked && (
+                      <input
+                        type="text"
+                        maxLength={200}
+                        value={kioskInitialLockReason}
+                        onChange={(e) => setKioskInitialLockReason(e.target.value)}
+                        placeholder="Catatan persiapan (opsional)"
+                        className="w-full bg-slate-950 border border-amber-500/40 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+                      />
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 pt-2">
@@ -3051,7 +3985,7 @@ export const OwnerPortal: React.FC = () => {
                     </button>
                     <button
                       type="submit"
-                      disabled={isCreatingKiosk}
+                      disabled={isCreatingKiosk || isDuplicateKioskCode}
                       className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-black shadow-lg shadow-indigo-600/30 cursor-pointer"
                     >
                       {isCreatingKiosk ? 'Mendaftarkan...' : 'Daftarkan Mesin'}
@@ -3063,7 +3997,92 @@ export const OwnerPortal: React.FC = () => {
           </div>
         )}
 
+        {/* MODAL EDIT BOOTH & RE-ASSIGN MITRA */}
+        {editingKioskTarget && (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold">
+                  <Edit3 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-white">Edit Booth [{editingKioskTarget.code}]</h3>
+                  <p className="text-xs text-slate-400">Perbarui nama, lokasi, kapasitas roll, atau mitra pemilik</p>
+                </div>
+              </div>
 
+              <form onSubmit={handleSaveEditKiosk} className="space-y-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-300 block mb-1">Nama Booth:</label>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    value={editKioskName}
+                    onChange={(e) => setEditKioskName(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-300 block mb-1">Lokasi / Venue:</label>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    value={editKioskLocation}
+                    onChange={(e) => setEditKioskLocation(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-300 block mb-1">Kapasitas Roll:</label>
+                    <input
+                      type="number"
+                      min={50}
+                      max={2000}
+                      required
+                      value={editKioskCapacity}
+                      onChange={(e) => setEditKioskCapacity(Number(e.target.value))}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-slate-300 block mb-1">Mitra Pemilik:</label>
+                    <select
+                      value={editKioskPartnerId}
+                      onChange={(e) => setEditKioskPartnerId(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                    >
+                      <option value="">-- Pusat Minja (Direct) --</option>
+                      {partners.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingKioskTarget(null)}
+                    className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isUpdatingKiosk}
+                    className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-black shadow-lg shadow-indigo-600/30 cursor-pointer"
+                  >
+                    {isUpdatingKiosk ? 'Menyimpan...' : 'Simpan Perubahan'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
 
         {/* MODAL KUNCI BOOTH */}
         {isLockKioskModalOpen && targetLockKiosk && (
@@ -3113,7 +4132,7 @@ export const OwnerPortal: React.FC = () => {
 
 
         {/* MODAL UBAH PASSWORD ADMIN */}
-        {isChangePinOpen && (
+        {isChangePasswordOpen && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
             <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
               <div className="flex items-center gap-3">
@@ -3126,15 +4145,15 @@ export const OwnerPortal: React.FC = () => {
                 </div>
               </div>
 
-              <form onSubmit={handleChangePin} className="space-y-3">
+              <form onSubmit={handleChangePassword} className="space-y-3">
                 <div>
                   <label className="text-xs font-semibold text-slate-300 block mb-1">Password Lama:</label>
                   <input
                     type="password"
                     required
                     placeholder="Masukkan password saat ini..."
-                    value={oldPin}
-                    onChange={(e) => setOldPin(e.target.value)}
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -3146,8 +4165,8 @@ export const OwnerPortal: React.FC = () => {
                     minLength={6}
                     required
                     placeholder="Minimal 6 karakter..."
-                    value={newPin}
-                    onChange={(e) => setNewPin(e.target.value)}
+                    value={newPasswordInput}
+                    onChange={(e) => setNewPasswordInput(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -3159,27 +4178,27 @@ export const OwnerPortal: React.FC = () => {
                     minLength={6}
                     required
                     placeholder="Konfirmasi password baru..."
-                    value={confirmPin}
-                    onChange={(e) => setConfirmPin(e.target.value)}
+                    value={confirmPasswordInput}
+                    onChange={(e) => setConfirmPasswordInput(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
-                  {changePinError && <p className="text-rose-400 text-xs mt-1">{changePinError}</p>}
+                  {changePasswordError && <p className="text-rose-400 text-xs mt-1">{changePasswordError}</p>}
                 </div>
 
                 <div className="flex items-center gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setIsChangePinOpen(false)}
+                    onClick={() => setIsChangePasswordOpen(false)}
                     className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300 cursor-pointer"
                   >
                     Batal
                   </button>
                   <button
                     type="submit"
-                    disabled={isChangingPin || !oldPin || !newPin || !confirmPin}
+                    disabled={isChangingPassword || !currentPassword || !newPasswordInput || !confirmPasswordInput}
                     className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-black shadow-lg shadow-indigo-600/30 cursor-pointer"
                   >
-                    {isChangingPin ? 'Menyimpan...' : 'Simpan Password'}
+                    {isChangingPassword ? 'Menyimpan...' : 'Simpan Password'}
                   </button>
                 </div>
               </form>

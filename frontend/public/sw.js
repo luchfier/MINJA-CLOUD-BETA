@@ -1,10 +1,15 @@
-// Minja Photobooth PWA Service Worker
-const CACHE_NAME = 'minja-portal-v1';
+// Minja Photobooth & Management Portals PWA Service Worker
+const CACHE_NAME = 'minja-portal-v4';
 
 const STATIC_ASSETS = [
   '/',
   '/manifest.webmanifest',
+  '/partner-manifest.webmanifest',
+  '/owner-manifest.webmanifest',
+  '/operator-manifest.webmanifest',
   '/icons/minja-icon.png',
+  '/icons/minja-icon-192.png',
+  '/icons/minja-icon-512.png',
 ];
 
 // Install Event
@@ -17,7 +22,7 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
 
-// Activate Event
+// Activate Event: Bersihkan cache versi lama
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
@@ -33,29 +38,40 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Fetch Event: Bypass API calls, network-first for pages, cache-first for icons/static
+// Fetch Event: Hanya tangani GET same-origin non-API; jangan pernah cegat R2/cross-origin atau fallback HTML untuk JS/CSS
 self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
+  if (event.request.method !== 'GET') return;
 
-  // Jangan sentuh API requests atau WebSocket
-  if (url.pathname.startsWith('/api') || url.protocol === 'ws:' || url.protocol === 'wss:') {
+  let url;
+  try {
+    url = new URL(event.request.url);
+  } catch {
     return;
   }
 
-  // Khusus aset statis (gambar, font, svg, manifest)
+  // Abaikan cross-origin (Cloudflare R2, Google Fonts, CDN eksternal) & WebSocket
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api') || url.pathname.startsWith('/storage/')) return;
+
+  // Aset statis hashed Vite (/assets/) & ikon/manifest lokal: Cache-First
   if (
+    url.pathname.startsWith('/assets/') ||
     url.pathname.startsWith('/icons/') ||
-    url.pathname.endsWith('.svg') ||
-    url.pathname.endsWith('.png') ||
-    url.pathname.endsWith('.webmanifest')
+    url.pathname === '/favicon.png' ||
+    url.pathname === '/manifest.webmanifest' ||
+    url.pathname === '/partner-manifest.webmanifest' ||
+    url.pathname === '/owner-manifest.webmanifest' ||
+    url.pathname === '/operator-manifest.webmanifest'
   ) {
     event.respondWith(
       caches.match(event.request).then((cached) => {
         return (
           cached ||
           fetch(event.request).then((response) => {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+            if (response && response.ok) {
+              const clone = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+            }
             return response;
           })
         );
@@ -64,11 +80,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network first untuk halaman HTML
-  event.respondWith(
-    fetch(event.request).catch(() => {
-      return caches.match(event.request) || caches.match('/');
-    })
-  );
+  // Navigasi halaman HTML: Network-First dengan fallback offline ke '/'
+  const acceptHeader = event.request.headers.get('accept') || '';
+  if (event.request.mode === 'navigate' || acceptHeader.includes('text/html')) {
+    event.respondWith(
+      fetch(event.request)
+        .then((response) => {
+          if (response && response.ok && (url.pathname === '/' || url.pathname === '/partner')) {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          }
+          return response;
+        })
+        .catch(() => {
+          return caches.match(event.request).then((cached) => {
+            return cached || caches.match('/').then((root) => root || Response.error());
+          });
+        })
+    );
+  }
 });
 

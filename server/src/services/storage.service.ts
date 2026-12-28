@@ -2,10 +2,39 @@
 // Service Penyimpanan Object Storage Murni Cloudflare R2 (Zero Local Session Files on VPS)
 
 import path from 'node:path';
-import { S3Client, ListObjectsV2Command, GetObjectCommand } from '@aws-sdk/client-s3';
+import {
+  S3Client,
+  ListObjectsV2Command,
+  GetObjectCommand,
+  PutObjectCommand,
+  DeleteObjectsCommand,
+} from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getEnv } from '../config/env.js';
+import { AppError, ErrorCode } from '../types/common.types.js';
 import { humanLogger } from '../utils/humanLogger.js';
+
+export interface PresignedUploadUrlItem {
+  fileName: string;
+  objectKey: string;
+  contentType: string;
+  putUrl: string;
+  publicUrl: string;
+  expiresInSeconds: number;
+}
+
+const ALLOWED_UPLOAD_EXT_TO_MIME: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+};
+
+const SAFE_SESSION_ID_REGEX = /^[a-zA-Z0-9_-]{3,80}$/;
+const SAFE_FILENAME_REGEX = /^[a-zA-Z0-9._-]{1,120}$/;
 
 export interface SessionGalleryItem {
   key: string;
@@ -23,6 +52,7 @@ export class StorageService {
   private isS3Configured: boolean;
   private s3Client: S3Client | null = null;
   private r2PublicDomain: string;
+  private useSignedUrls: boolean;
 
   constructor() {
     let env: any;
@@ -32,9 +62,10 @@ export class StorageService {
       env = process.env;
     }
     this.s3Endpoint = env.S3_ENDPOINT || '';
-    this.s3Bucket = env.S3_BUCKET_NAME || 'backup';
+    this.s3Bucket = env.S3_BUCKET_NAME || 'minjaphotobooth';
     const rawR2Domain = (env.R2_PUBLIC_DOMAIN || 'https://tampung.minja.my.id').trim();
     this.r2PublicDomain = rawR2Domain ? rawR2Domain.replace(/\/+$/, '') : 'https://tampung.minja.my.id';
+    this.useSignedUrls = env.R2_USE_SIGNED_URLS !== false && String(env.R2_USE_SIGNED_URLS || '').toLowerCase() !== 'false';
     this.isS3Configured =
       this.s3Endpoint.trim().length > 0 &&
       (env.S3_ACCESS_KEY || '').trim().length > 0 &&
@@ -64,31 +95,119 @@ export class StorageService {
     return this.s3Endpoint;
   }
 
+  public getPublicDomain(): string {
+    return this.r2PublicDomain;
+  }
+
   /**
-   * Menghasilkan URL unduh langsung dari Cloudflare R2 (CDN Public Domain atau Presigned URL)
-   * Berlaku selama expiresInSeconds (default: 48 jam / 172800 detik)
+   * Menerbitkan Presigned PUT URL berbatas waktu (default 10 menit) yang terkunci
+   * strictly pada prefix `${sessionId}/${fileName}` sehingga booth PC tidak pernah
+   * memegang Master S3_ACCESS_KEY / S3_SECRET_KEY Cloudflare R2.
+   */
+  async createPresignedUploadUrls(
+    sessionId: string,
+    files: Array<{ fileName: string; contentType?: string }>,
+    expiresInSeconds = 600
+  ): Promise<PresignedUploadUrlItem[]> {
+    const cleanSessionId = (sessionId || '').trim();
+    if (!SAFE_SESSION_ID_REGEX.test(cleanSessionId)) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Format sessionId untuk unggahan R2 tidak valid.');
+    }
+
+    if (!Array.isArray(files) || files.length === 0 || files.length > 25) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Jumlah berkas per permintaan presigned URL harus antara 1 hingga 25.');
+    }
+
+    if (!this.s3Client || !this.isS3Configured) {
+      throw new AppError(503, ErrorCode.INTERNAL_ERROR, 'Penyimpanan objek Cloudflare R2 belum dikonfigurasi di server Cloud.');
+    }
+
+    const clampedExpiry = Math.max(60, Math.min(900, Math.round(expiresInSeconds || 600)));
+    const results: PresignedUploadUrlItem[] = [];
+
+    for (const file of files) {
+      const rawName = String(file?.fileName || '').trim();
+      if (
+        !rawName ||
+        rawName.includes('..') ||
+        rawName.includes('/') ||
+        rawName.includes('\\') ||
+        !SAFE_FILENAME_REGEX.test(rawName)
+      ) {
+        throw new AppError(
+          400,
+          ErrorCode.VALIDATION_ERROR,
+          `Nama berkas unggahan '${rawName || '(kosong)'}' tidak diizinkan.`
+        );
+      }
+
+      const ext = path.extname(rawName).toLowerCase();
+      const canonicalMime = ALLOWED_UPLOAD_EXT_TO_MIME[ext];
+      if (!canonicalMime) {
+        throw new AppError(
+          400,
+          ErrorCode.VALIDATION_ERROR,
+          `Ekstensi berkas '${ext || rawName}' tidak didukung untuk galeri R2.`
+        );
+      }
+
+      const objectKey = `${cleanSessionId}/${rawName}`;
+      const command = new PutObjectCommand({
+        Bucket: this.s3Bucket,
+        Key: objectKey,
+        ContentType: canonicalMime,
+      });
+
+      const putUrl = await getSignedUrl(this.s3Client, command, {
+        expiresIn: clampedExpiry,
+      });
+
+      results.push({
+        fileName: rawName,
+        objectKey,
+        contentType: canonicalMime,
+        putUrl,
+        publicUrl: `${this.r2PublicDomain}/${this.encodeKeyPath(objectKey)}`,
+        expiresInSeconds: clampedExpiry,
+      });
+    }
+
+    return results;
+  }
+
+  private encodeKeyPath(key: string): string {
+    return key
+      .replace(/^\/+/, '')
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+  }
+
+  /**
+   * Menghasilkan URL unduh dari Cloudflare R2 (Presigned GET URL berbatas waktu jika R2 privat,
+   * atau CDN Public Domain hanya jika R2_USE_SIGNED_URLS=false)
    */
   async getPresignedDownloadUrl(
     key: string,
-    expiresInSeconds = 48 * 3600,
+    expiresInSeconds = 1800,
     contentDispositionFilename?: string
   ): Promise<string> {
-    if (this.r2PublicDomain && !contentDispositionFilename) {
-      const cleanKey = key.replace(/^\/+/, '');
-      return `${this.r2PublicDomain}/${cleanKey}`;
+    if (!this.useSignedUrls && this.r2PublicDomain && !contentDispositionFilename) {
+      return `${this.r2PublicDomain}/${this.encodeKeyPath(key)}`;
     }
 
     if (this.s3Client && this.isS3Configured) {
       try {
+        const clampedExpiry = Math.max(60, Math.min(7 * 24 * 3600, Math.round(expiresInSeconds || 1800)));
         const command = new GetObjectCommand({
           Bucket: this.s3Bucket,
           Key: key,
           ResponseContentDisposition: contentDispositionFilename
-            ? `attachment; filename="${encodeURIComponent(contentDispositionFilename)}"`
+            ? `attachment; filename="${contentDispositionFilename.replace(/["\\\r\n]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(contentDispositionFilename)}`
             : undefined,
         });
         const signedUrl = await getSignedUrl(this.s3Client, command, {
-          expiresIn: expiresInSeconds,
+          expiresIn: clampedExpiry,
         });
         return signedUrl;
       } catch (err) {
@@ -96,8 +215,7 @@ export class StorageService {
       }
     }
 
-    const cleanKey = key.replace(/^\/+/, '');
-    return `${this.r2PublicDomain}/${cleanKey}`;
+    return `${this.r2PublicDomain}/${this.encodeKeyPath(key)}`;
   }
 
   /**
@@ -109,17 +227,30 @@ export class StorageService {
 
     if (this.s3Client && this.isS3Configured) {
       try {
-        const res = await this.s3Client.send(
-          new ListObjectsV2Command({
-            Bucket: this.s3Bucket,
-            Prefix: `${sessionId}/`,
-          })
-        );
+        const allContents: Array<{ Key?: string; Size?: number }> = [];
+        let continuationToken: string | undefined;
+        let pageCount = 0;
+        const prefix = `${sessionId}/`;
 
-        if (res.Contents && res.Contents.length > 0) {
-          const hasR2Mp4 = res.Contents.some((c) => (c.Key || '').toLowerCase().endsWith('.mp4'));
+        do {
+          const res = await this.s3Client.send(
+            new ListObjectsV2Command({
+              Bucket: this.s3Bucket,
+              Prefix: prefix,
+              ContinuationToken: continuationToken,
+            })
+          );
+          if (res.Contents && res.Contents.length > 0) {
+            allContents.push(...res.Contents);
+          }
+          continuationToken = res.IsTruncated ? res.NextContinuationToken : undefined;
+          pageCount++;
+        } while (continuationToken && pageCount < 5);
 
-          for (const obj of res.Contents) {
+        if (allContents.length > 0) {
+          const hasR2Mp4 = allContents.some((c) => (c.Key || '').toLowerCase().endsWith('.mp4'));
+
+          for (const obj of allContents) {
             if (!obj.Key) continue;
             const fileName = path.basename(obj.Key);
             const lower = fileName.toLowerCase();
@@ -154,11 +285,17 @@ export class StorageService {
             } else if (fileType === 'live_video') {
               if (lower.includes('slideshow')) {
                 dedupeKey = 'slideshow';
-              } else if (lower.includes('layout_live_4r') || lower.includes('layout_live_1')) {
-                dedupeKey = 'live_frame_1';
               } else {
-                const match = lower.match(/(?:layout_live|live_layout|live_photo)[-_](\d+)/i) || lower.match(/[-_](\d+)\.[a-z0-9]+$/i);
-                dedupeKey = match && match[1] ? `live_frame_${parseInt(match[1], 10)}` : `live_frame_${fileName}`;
+                const numberedLiveMatch =
+                  lower.match(/(?:layout_live_4r|layout_live|live_layout|live_frame|live_photo)[-_](\d+)/i) ||
+                  lower.match(/[-_](\d+)\.[a-z0-9]+$/i);
+                if (numberedLiveMatch && numberedLiveMatch[1]) {
+                  dedupeKey = `live_frame_${parseInt(numberedLiveMatch[1], 10)}`;
+                } else if (lower.includes('layout_live_4r') || lower.includes('layout_live')) {
+                  dedupeKey = 'live_frame_1';
+                } else {
+                  dedupeKey = `live_frame_${fileName}`;
+                }
               }
             }
 
@@ -169,8 +306,10 @@ export class StorageService {
               }
             }
 
-            const viewUrl = await this.getPresignedDownloadUrl(obj.Key, 48 * 3600);
-            const downloadUrl = `/api/public/gallery/${encodeURIComponent(sessionId)}/download/${encodeURIComponent(fileName)}`;
+            const viewUrl = await this.getPresignedDownloadUrl(obj.Key, 1800);
+            const relPath = obj.Key.startsWith(prefix) ? obj.Key.slice(prefix.length) : fileName;
+            const nestedQuery = relPath !== fileName ? `?key=${encodeURIComponent(relPath)}` : '';
+            const downloadUrl = `/api/public/gallery/${encodeURIComponent(sessionId)}/download/${encodeURIComponent(fileName)}${nestedQuery}`;
 
             itemsMap.set(dedupeKey, {
               key: obj.Key,
@@ -189,6 +328,30 @@ export class StorageService {
     }
 
     return Array.from(itemsMap.values());
+  }
+
+  /**
+   * Menyelesaikan R2 object key secara aman untuk endpoint /download/:fileName
+   * Mendukung file di root sesi maupun subfolder (melalui ?key= atau pencarian listSessionGalleryItems)
+   */
+  async resolveSessionObjectKey(
+    sessionId: string,
+    fileName: string,
+    relativeKey?: string
+  ): Promise<string> {
+    const safeSessionId = path.basename(sessionId);
+    const safeFileName = path.basename(fileName);
+
+    if (relativeKey) {
+      const normalized = path.posix
+        .normalize(relativeKey.replace(/\\/g, '/'))
+        .replace(/^\/+/, '');
+      if (normalized && !normalized.startsWith('..') && !normalized.includes('/../')) {
+        return `${safeSessionId}/${normalized}`;
+      }
+    }
+
+    return `${safeSessionId}/${safeFileName}`;
   }
 
   /**
@@ -249,6 +412,56 @@ export class StorageService {
     const publicCloudUrl = `${baseUrl}/s/${sessionId}${token ? `?token=${token}` : ''}`;
     humanLogger.sync(`Tautan Galeri Cloud disiapkan: ${publicCloudUrl}`);
     return publicCloudUrl;
+  }
+
+  /**
+   * Menghapus seluruh file media milik suatu sesi dari Cloudflare R2 (saat masa retensi 48 jam berakhir).
+   * Melempar error jika penghapusan R2 gagal agar pemanggil TIDAK menghapus record DB Gallery (mencegah orphan R2 permanen).
+   */
+  async deleteSessionObjects(sessionId: string): Promise<number> {
+    if (!this.s3Client || !this.isS3Configured || !sessionId) {
+      return 0;
+    }
+
+    let totalDeleted = 0;
+    let continuationToken: string | undefined;
+
+    do {
+      const listed = await this.s3Client.send(
+        new ListObjectsV2Command({
+          Bucket: this.s3Bucket,
+          Prefix: `${sessionId}/`,
+          ContinuationToken: continuationToken,
+        })
+      );
+
+      const keys = (listed.Contents || [])
+        .map((obj) => obj.Key)
+        .filter((k): k is string => Boolean(k));
+
+      if (keys.length > 0) {
+        const delRes = await this.s3Client.send(
+          new DeleteObjectsCommand({
+            Bucket: this.s3Bucket,
+            Delete: {
+              Objects: keys.map((Key) => ({ Key })),
+              Quiet: false,
+            },
+          })
+        );
+        if (delRes.Errors && delRes.Errors.length > 0) {
+          const sampleErr = delRes.Errors[0];
+          throw new Error(
+            `Gagal menghapus ${delRes.Errors.length} objek R2 untuk sesi ${sessionId} (${sampleErr?.Key}: ${sampleErr?.Message || sampleErr?.Code})`
+          );
+        }
+        totalDeleted += keys.length;
+      }
+
+      continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined;
+    } while (continuationToken);
+
+    return totalDeleted;
   }
 
   /**

@@ -2,9 +2,8 @@
 // Halaman Promosi & Informasi Publik Minja Studio (minja.my.id)
 // Modular Architecture: LandingNavbar, HeroSection, ShowcaseSection, PillarsSection, FrameLayoutsSection, StatsSection, EventBannerSection, LandingFooter, dan Sub-Views (About, Rent, Partner)
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useTheme } from '../../contexts/ThemeContext';
-import { cloudApi } from '../../services/cloudApi';
 
 import { Language, TRANSLATIONS } from './landing/translations';
 import { LandingNavbar, LandingView } from './landing/components/LandingNavbar';
@@ -20,8 +19,22 @@ import { AboutMinjaView } from './landing/views/AboutMinjaView';
 import { RentEventView } from './landing/views/RentEventView';
 import { PartnerCafeView } from './landing/views/PartnerCafeView';
 
+function sanitizeWhatsappNumber(raw?: string | null): string {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (!digits) return '6281321699090';
+  if (digits.startsWith('0')) return `62${digits.slice(1)}`;
+  return digits;
+}
+
+const VIEW_PATH_MAP: Record<LandingView, string> = {
+  home: '/',
+  about: '/about',
+  rent: '/sewa',
+  partner: '/mitra',
+};
+
 export const LandingPage: React.FC = () => {
-  const { branding, updateBranding } = useTheme();
+  const { branding } = useTheme();
   const [lang, setLang] = useState<Language>('id');
 
   // Resolusi view awal berdasarkan URL
@@ -54,48 +67,52 @@ export const LandingPage: React.FC = () => {
   }, []);
 
   // Handler navigasi mulus tanpa reload
-  const handleNavigate = (view: LandingView) => {
+  const handleNavigate = useCallback((view: LandingView) => {
     setCurrentView(view);
-    const pathMap: Record<LandingView, string> = {
-      home: '/',
-      about: '/about',
-      rent: '/sewa',
-      partner: '/mitra',
-    };
     if (typeof window !== 'undefined') {
-      window.history.pushState(null, '', pathMap[view]);
+      window.history.pushState(null, '', VIEW_PATH_MAP[view]);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  };
-
-  useEffect(() => {
-    cloudApi.getPublicSettings().then((res) => {
-      if (res.success && res.data) {
-        updateBranding(res.data);
-      }
-    });
-  }, [updateBranding]);
+  }, []);
 
   const t = TRANSLATIONS[lang];
 
-  // Sinkronisasi SEO (title & meta description) bilingual dinamis
+  // Sinkronisasi SEO (title, description, canonical, og:url, html lang) dinamis per halaman & bahasa
   useEffect(() => {
-    document.title = t.page_title;
+    const viewSeo: Record<LandingView, { title: string; desc: string }> = {
+      home: { title: t.page_title, desc: t.hero_desc },
+      about: { title: `${t.nav_about} — Minja Booth`, desc: t.about_hero_desc },
+      rent: { title: `${t.nav_rent} — Minja Booth`, desc: t.rent_hero_desc },
+      partner: { title: `${t.nav_partner} — Minja Booth`, desc: t.partner_hero_desc },
+    };
+    const activeSeo = viewSeo[currentView];
+    const canonicalHref = `https://minja.my.id${VIEW_PATH_MAP[currentView]}`;
+
+    document.documentElement.lang = lang;
+    document.title = activeSeo.title;
+
     let metaDesc = document.querySelector('meta[name="description"]');
     if (!metaDesc) {
       metaDesc = document.createElement('meta');
       metaDesc.setAttribute('name', 'description');
       document.head.appendChild(metaDesc);
     }
-    metaDesc.setAttribute('content', t.hero_desc);
+    metaDesc.setAttribute('content', activeSeo.desc);
 
     const ogTitle = document.querySelector('meta[property="og:title"]');
-    if (ogTitle) ogTitle.setAttribute('content', t.page_title);
+    if (ogTitle) ogTitle.setAttribute('content', activeSeo.title);
 
     const ogDesc = document.querySelector('meta[property="og:description"]');
-    if (ogDesc) ogDesc.setAttribute('content', t.hero_desc);
-  }, [t]);
-  const whatsappNumber = branding.whatsappNumber || '6281321699090';
+    if (ogDesc) ogDesc.setAttribute('content', activeSeo.desc);
+
+    const ogUrl = document.querySelector('meta[property="og:url"]');
+    if (ogUrl) ogUrl.setAttribute('content', canonicalHref);
+
+    const canonicalEl = document.querySelector('link[rel="canonical"]');
+    if (canonicalEl) canonicalEl.setAttribute('href', canonicalHref);
+  }, [t, lang, currentView]);
+
+  const whatsappNumber = sanitizeWhatsappNumber(branding.whatsappNumber);
   const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(
     lang === 'id'
       ? 'Halo Minja Studio, saya ingin menanyakan layanan sewa photobooth untuk acara kami.'
@@ -123,11 +140,6 @@ export const LandingPage: React.FC = () => {
 
   return (
     <div className="bg-[#FAF9F6] text-[#1A1917] font-['Plus_Jakarta_Sans',sans-serif] antialiased selection:bg-[#E7E3DC] selection:text-[#141312] relative overflow-x-hidden min-h-screen">
-      {/* INJECT PRO CUSTOM CSS (CMS ENGINE) */}
-      {branding.customCss && (
-        <style id="minja-public-custom-css">{branding.customCss}</style>
-      )}
-
       {/* DIFFUSED WARM AMBIENT LIGHTING BACKGROUND (STUDIO GLOW) */}
       <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden">
         <div className="absolute -top-[15%] left-1/2 -translate-x-1/2 w-[900px] h-[650px] bg-gradient-to-b from-[#FAF1E3]/70 via-[#F3ECE2]/40 to-transparent rounded-full blur-3xl opacity-75" />
@@ -144,6 +156,8 @@ export const LandingPage: React.FC = () => {
         t={t}
         whatsappUrl={whatsappUrl}
         galleryUrl={galleryUrl}
+        brandName={branding.boothName}
+        logoUrl={branding.logoUrl}
       />
 
       {/* DYNAMIC VIEW ROUTER */}
@@ -169,10 +183,14 @@ export const LandingPage: React.FC = () => {
             <FrameLayoutsSection t={t} />
 
             {/* 5. Statistik & Metrik Kepuasan Pelanggan */}
-            <StatsSection t={t} />
+            <StatsSection t={t} builderConfig={(branding.pageBuilderLanding as any)?.stats} />
 
             {/* 6. Banner Sewa Acara & Pesta */}
-            <EventBannerSection t={t} whatsappUrl={whatsappUrl} />
+            <EventBannerSection
+              t={t}
+              whatsappUrl={whatsappUrl}
+              builderConfig={(branding.pageBuilderLanding as any)?.events}
+            />
           </div>
         )}
 
@@ -205,9 +223,12 @@ export const LandingPage: React.FC = () => {
       {/* FOOTER & CATATAN PENUTUP HANGAT */}
       <LandingFooter
         t={t}
+        lang={lang}
         whatsappUrl={whatsappUrl}
         galleryUrl={galleryUrl}
         instagramHandle={branding.instagramHandle || '@minjabooth'}
+        brandName={branding.boothName}
+        logoUrl={branding.logoUrl}
         onNavigate={handleNavigate}
       />
     </div>

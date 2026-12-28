@@ -4,8 +4,10 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { OwnerService } from '../services/owner.service.js';
+import { formatWibDateYmd, parseSafeInt } from '../utils/date.util.js';
 import { VoucherService } from '../services/voucher.service.js';
 import { TransactionEngineService } from '../services/transactionEngine.service.js';
+import { DokuService } from '../services/doku.service.js';
 import { requireAdminAuth } from '../middleware/auth.middleware.js';
 
 export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
@@ -89,9 +91,9 @@ export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         page?: string;
       };
 
-      const limit = query.limit ? parseInt(query.limit, 10) : 10;
-      const page = query.page ? parseInt(query.page, 10) : 1;
-      const offset = query.offset ? parseInt(query.offset, 10) : (page - 1) * limit;
+      const limit = parseSafeInt(query.limit, 10, { min: 1, max: 100 });
+      const page = parseSafeInt(query.page, 1, { min: 1, max: 10000 });
+      const offset = parseSafeInt(query.offset, (page - 1) * limit, { min: 0, max: 1000000 });
 
       const result = await transactionEngine.getCategorizedTransactions({
         category: query.category,
@@ -186,7 +188,7 @@ export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         search: query.search,
       });
 
-      const filename = `transaksi_minja_${new Date().toISOString().slice(0, 10)}.csv`;
+      const filename = `transaksi_minja_${formatWibDateYmd()}.csv`;
       reply.header('Content-Type', 'text/csv; charset=utf-8');
       reply.header('Content-Disposition', `attachment; filename="${filename}"`);
       return reply.send(csvContent);
@@ -252,8 +254,8 @@ export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
         limit?: string;
       };
 
-      const page = query.page ? parseInt(query.page, 10) : 1;
-      const limit = query.limit ? parseInt(query.limit, 10) : 25;
+      const page = parseSafeInt(query.page, 1, { min: 1, max: 10000 });
+      const limit = parseSafeInt(query.limit, 25, { min: 1, max: 100 });
 
       const sessions = await ownerService.getNetworkSessions({
         partnerId: query.partnerId,
@@ -306,22 +308,58 @@ export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     }
   );
 
-  // 12. PATCH /api/owner/kiosks/:id/packages
-  // Super Admin: Konfigurasi Paket Aktif / Nonaktif per Booth
-  app.patch(
-    '/api/owner/kiosks/:id/packages',
+  // 12. GET /api/owner/audit-logs
+  // Mengambil riwayat audit keamanan & operasional sistem
+  app.get(
+    '/api/owner/audit-logs',
     { preHandler: [requireAdminAuth] },
     async (req, reply) => {
-      const { id } = req.params as { id: string };
-      const schema = z.object({
-        disabledPackageIds: z.array(z.string()),
+      const query = req.query as {
+        action?: string;
+        search?: string;
+        page?: string;
+        limit?: string;
+      };
+      const page = parseSafeInt(query.page, 1, { min: 1, max: 10000 });
+      const limit = parseSafeInt(query.limit, 25, { min: 1, max: 100 });
+      const result = await ownerService.getAuditLogs({
+        action: query.action,
+        search: query.search,
+        page,
+        limit,
       });
-      const parsed = schema.parse(req.body);
-
-      const res = await ownerService.updateKioskPackages(id, parsed.disabledPackageIds);
       return reply.send({
         success: true,
-        data: res,
+        data: result,
+      });
+    }
+  );
+
+  // 13. GET /api/owner/doku/status
+  // Status kesiapan DOKU SNAP BI QRIS di server VPS (tanpa membocorkan secret key / private key)
+  app.get(
+    '/api/owner/doku/status',
+    { preHandler: [requireAdminAuth] },
+    async (_req, reply) => {
+      const dokuService = new DokuService(app.prisma);
+      return reply.send({
+        success: true,
+        data: dokuService.getConfigStatus(),
+      });
+    }
+  );
+
+  // 14. POST /api/owner/doku/test
+  // Uji handshake live B2B RSA Access Token ke API DOKU (Sandbox / Production)
+  app.post(
+    '/api/owner/doku/test',
+    { preHandler: [requireAdminAuth] },
+    async (_req, reply) => {
+      const dokuService = new DokuService(app.prisma);
+      const result = await dokuService.testConnection();
+      return reply.send({
+        success: true,
+        data: result,
       });
     }
   );

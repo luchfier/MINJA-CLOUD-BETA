@@ -2,24 +2,54 @@
 // Footer & Catatan Penutup Hangat Minja Studio
 
 import React from 'react';
-import { LandingTranslations } from '../translations';
+import { Language, LandingTranslations } from '../translations';
 import { LandingView } from './LandingNavbar';
 
 interface LandingFooterProps {
   t: LandingTranslations;
+  lang?: Language;
   whatsappUrl: string;
   galleryUrl: string;
   instagramHandle?: string;
+  brandName?: string | null;
+  logoUrl?: string | null;
   onNavigate?: (view: LandingView) => void;
+}
+
+function sanitizeInstagramUsername(raw?: string | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'minjabooth';
+  const strippedUrl = trimmed
+    .replace(/^https?:\/\/(www\.)?instagram\.com\//i, '')
+    .split(/[/?#]/)[0]
+    .replace(/^@+/, '');
+  return strippedUrl || 'minjabooth';
 }
 
 export const LandingFooter: React.FC<LandingFooterProps> = ({
   t,
+  lang = 'id',
   whatsappUrl,
   galleryUrl,
   instagramHandle = '@minjabooth',
+  brandName,
+  logoUrl,
   onNavigate,
 }) => {
+  const igUsername = sanitizeInstagramUsername(instagramHandle);
+  const igDisplay = `@${igUsername}`;
+  const normalizedBrand = (brandName || '').trim();
+  const displayBrand =
+    !normalizedBrand || /^minja\s*photobooth$/i.test(normalizedBrand)
+      ? 'MINJA'
+      : normalizedBrand;
+  const activeLogoSrc = (logoUrl || '').trim() || '/icons/minja-icon.png';
+  const currentYear = new Date().getFullYear();
+  const copyrightText =
+    lang === 'en'
+      ? `© ${currentYear} ${displayBrand} SELF-SERVE PHOTOBOOTH. All rights reserved.`
+      : `© ${currentYear} ${displayBrand} SELF-SERVE PHOTOBOOTH. Seluruh hak cipta dilindungi.`;
+
   return (
     <footer className="w-full bg-[#FAF9F6] border-t border-[#E5DFD5] pt-14 pb-10 text-[#1F2022]">
       <div className="max-w-6xl mx-auto px-6">
@@ -28,9 +58,18 @@ export const LandingFooter: React.FC<LandingFooterProps> = ({
           <div className="md:col-span-6 space-y-4">
             <div className="flex items-center gap-2.5">
               <div className="w-7 h-7 flex items-center justify-center shrink-0">
-                <img src="/icons/minja-icon.png" alt="Minja Icon" className="w-full h-full object-contain" />
+                <img
+                  src={activeLogoSrc}
+                  alt={displayBrand}
+                  onError={(e) => {
+                    e.currentTarget.src = '/icons/minja-icon.png';
+                  }}
+                  className="w-full h-full object-contain rounded-md"
+                />
               </div>
-              <span className="font-bold tracking-tight text-lg font-['Playfair_Display',Georgia,serif]">MINJA</span>
+              <span className="font-bold tracking-tight text-lg font-['Playfair_Display',Georgia,serif]">
+                {displayBrand}
+              </span>
               <span className="text-xs uppercase tracking-widest text-[#8C857B] font-['JetBrains_Mono']">
                 SELF-SERVE PHOTOBOOTH
               </span>
@@ -41,12 +80,12 @@ export const LandingFooter: React.FC<LandingFooterProps> = ({
             <div className="flex flex-wrap gap-4 pt-2 text-xs text-[#8C857B]">
               <a
                 className="hover:text-[#1F2022] transition-colors flex items-center gap-1.5"
-                href={`https://instagram.com/${instagramHandle.replace('@', '')}`}
+                href={`https://instagram.com/${encodeURIComponent(igUsername)}`}
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 <span className="material-symbols-outlined text-[15px]">photo_camera</span>
-                <span>{instagramHandle}</span>
+                <span>{igDisplay}</span>
               </a>
               <a
                 className="hover:text-[#1F2022] transition-colors flex items-center gap-1.5"
@@ -120,7 +159,7 @@ export const LandingFooter: React.FC<LandingFooterProps> = ({
         </div>
 
         <div className="pt-6 flex flex-col sm:flex-row items-center justify-between text-xs text-[#8C857B] gap-4">
-          <p>{t.footer_copyright}</p>
+          <p>{copyrightText}</p>
           <div className="flex items-center gap-4 text-xs">
             <a className="hover:text-[#1F2022] transition-colors" href="mailto:admin@minja.my.id">
               admin@minja.my.id

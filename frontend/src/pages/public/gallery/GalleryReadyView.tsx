@@ -4,11 +4,146 @@
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { formatSessionDigits } from '../../../services/sessionHelper';
+import { useTheme } from '../../../contexts/ThemeContext';
+import { getApiBaseUrl } from '../../../services/cloudApi';
+import { buildGalleryShareUrl } from '../../../utils/galleryUrl';
+import { sanitizeInstagramHandle } from '../../../utils/formatters';
+
+const API_BASE = getApiBaseUrl().replace(/\/+$/, '');
+const MAX_ZIP_BYTES = 150 * 1024 * 1024;
+
+function isVideoGalleryItem(item: GalleryItem): boolean {
+  if (item.fileType === 'live_video') return true;
+  const ref = (item.fileName || item.url || '').toLowerCase().split('?')[0];
+  return ref.endsWith('.mp4') || ref.endsWith('.webm') || ref.endsWith('.mov');
+}
+
+function isIosDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/.test(ua)) return true;
+  // iPadOS 13+ melaporkan Macintosh + multi-touch
+  return /Macintosh/.test(ua) && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1;
+}
+
+function getFileExtension(item: GalleryItem | undefined, fallbackExt: string): string {
+  const source = (item?.fileName || item?.url || '').split('?')[0].toLowerCase();
+  const match = source.match(/\.([a-z0-9]{2,5})$/);
+  if (match && ['jpg', 'jpeg', 'png', 'webp', 'mp4', 'webm', 'mov'].includes(match[1])) {
+    return `.${match[1]}`;
+  }
+  return fallbackExt;
+}
+
+function computeCountdown(expiresAt: string): { hours: number; minutes: number; seconds: number } {
+  const targetMs = expiresAt ? new Date(expiresAt).getTime() : NaN;
+  if (!expiresAt || Number.isNaN(targetMs)) {
+    return { hours: 0, minutes: 0, seconds: 0 };
+  }
+  const diff = Math.max(0, targetMs - Date.now());
+  return {
+    hours: Math.floor(diff / (1000 * 60 * 60)),
+    minutes: Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60)),
+    seconds: Math.floor((diff % (1000 * 60)) / 1000),
+  };
+}
+
+/**
+ * Komponen Banner Countdown 1 Hz terisolasi agar tick setiap detik
+ * TIDAK memicu re-render ulang carousel foto, video player, atau seluruh GalleryReadyView.
+ */
+const GalleryCountdownBanner: React.FC<{
+  expiresAt: string;
+  onExpired?: () => void;
+}> = React.memo(({ expiresAt, onExpired }) => {
+  const [countdown, setCountdown] = useState(() => computeCountdown(expiresAt));
+  const expiredTriggeredRef = useRef(false);
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
+
+  useEffect(() => {
+    expiredTriggeredRef.current = false;
+    const targetMs = expiresAt ? new Date(expiresAt).getTime() : NaN;
+    if (!expiresAt || Number.isNaN(targetMs)) {
+      setCountdown({ hours: 0, minutes: 0, seconds: 0 });
+      return;
+    }
+
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const calculateTimeLeft = () => {
+      const diff = targetMs - Date.now();
+      if (diff <= 0) {
+        if (!expiredTriggeredRef.current) {
+          expiredTriggeredRef.current = true;
+          onExpiredRef.current?.();
+        }
+        if (timer) clearInterval(timer);
+        return { hours: 0, minutes: 0, seconds: 0 };
+      }
+      return {
+        hours: Math.floor(diff / (1000 * 60 * 60)),
+        minutes: Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60)),
+        seconds: Math.floor((diff % (1000 * 60)) / 1000),
+      };
+    };
+
+    setCountdown(calculateTimeLeft());
+    timer = setInterval(() => {
+      setCountdown(calculateTimeLeft());
+    }, 1000);
+
+    return () => {
+      if (timer) clearInterval(timer);
+    };
+  }, [expiresAt]);
+
+  return (
+    <div className="w-full bg-[#f4f2fd] rounded-2xl p-3.5 border border-zinc-200/80 shadow-sm flex items-center justify-between">
+      <div className="flex items-center gap-2.5">
+        <div className="w-9 h-9 rounded-xl bg-[#e1e0ff] text-[#4648d4] flex items-center justify-center shrink-0">
+          <span className="material-symbols-outlined text-[20px]">timer</span>
+        </div>
+        <div className="flex flex-col text-left">
+          <span className="text-[10px] uppercase tracking-wider text-[#47464b] font-bold font-['JetBrains_Mono']">
+            Sisa Waktu Unduh
+          </span>
+          <span className="text-[12px] text-[#1a1b22] font-semibold">
+            Tersimpan aman 48 jam
+          </span>
+        </div>
+      </div>
+      <div className="flex items-center gap-1 font-['JetBrains_Mono']">
+        <div className="flex flex-col items-center bg-white px-2 py-1 rounded-lg border border-zinc-200/70 min-w-[36px]">
+          <span className="text-[14px] font-bold text-[#1a1b22] leading-none">
+            {String(countdown.hours).padStart(2, '0')}
+          </span>
+          <span className="text-[8px] text-[#47464b] uppercase mt-0.5 font-medium">Jam</span>
+        </div>
+        <span className="text-[#1a1b22] font-bold text-[14px] pb-3">:</span>
+        <div className="flex flex-col items-center bg-white px-2 py-1 rounded-lg border border-zinc-200/70 min-w-[36px]">
+          <span className="text-[14px] font-bold text-[#1a1b22] leading-none">
+            {String(countdown.minutes).padStart(2, '0')}
+          </span>
+          <span className="text-[8px] text-[#47464b] uppercase mt-0.5 font-medium">Mnt</span>
+        </div>
+        <span className="text-[#1a1b22] font-bold text-[14px] pb-3">:</span>
+        <div className="flex flex-col items-center bg-white px-2 py-1 rounded-lg border border-zinc-200/70 min-w-[36px]">
+          <span className="text-[14px] font-bold text-[#4648d4] leading-none">
+            {String(countdown.seconds).padStart(2, '0')}
+          </span>
+          <span className="text-[8px] text-[#47464b] uppercase mt-0.5 font-medium">Dtk</span>
+        </div>
+      </div>
+    </div>
+  );
+});
+GalleryCountdownBanner.displayName = 'GalleryCountdownBanner';
 
 export interface GalleryItem {
   id?: string;
   fileType: 'layout_4r' | 'raw_photo' | 'live_video' | string;
   url: string;
+  downloadUrl?: string;
   fileName?: string;
   sizeBytes?: number;
 }
@@ -21,6 +156,7 @@ export interface GalleryReadyViewProps {
   createdAt?: string;
   studioAddress?: string;
   items: GalleryItem[];
+  onExpired?: () => void;
 }
 
 export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
@@ -29,38 +165,100 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   token,
   expiresAt,
   createdAt,
+  studioAddress,
   items,
+  onExpired,
 }) => {
+  const { branding } = useTheme();
+  const igInfo = sanitizeInstagramHandle(branding.instagramHandle);
+  const formattedIgHandle = igInfo.displayHandle;
+  const igUrl = igInfo.url;
+  const brandFooterName = branding.boothName || 'Minja Studio';
+  const brandShort = (branding.boothName || 'Minja').trim().split(/\s+/)[0];
+  const displayVenue = studioAddress || branding.studioAddress;
+  const currentYear = new Date().getFullYear();
+
   const [activeTab, setActiveTab] = useState<'strip' | 'single' | 'live'>('strip');
   const [currentStripIndex, setCurrentStripIndex] = useState(0);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [isZipping, setIsZipping] = useState(false);
   const [zipSuccess, setZipSuccess] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [copySuccess, setCopySuccess] = useState(false);
   const [zoomPhotoUrl, setZoomPhotoUrl] = useState<string | null>(null);
+  const [zoomImgFailed, setZoomImgFailed] = useState(false);
+  const [pendingIosShare, setPendingIosShare] = useState<{
+    file: File;
+    filename: string;
+    fallbackUrl?: string;
+  } | null>(null);
+  const isIos = useMemo(() => isIosDevice(), []);
   const trackRef = useRef<HTMLDivElement>(null);
+
+  // Escape-to-close untuk modal iOS Ready-to-Save
+  useEffect(() => {
+    if (!pendingIosShare) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingIosShare(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingIosShare]);
+
+  // Lightbox UX: tutup dengan tombol Escape & kunci scroll background saat terbuka
+  useEffect(() => {
+    if (!zoomPhotoUrl) return;
+    setZoomImgFailed(false);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomPhotoUrl(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [zoomPhotoUrl]);
 
   // Dynamic gallery items & realtime universal listener (Universal Live-Sync)
   const [currentItems, setCurrentItems] = useState<GalleryItem[]>(items);
+  const itemsRef = useRef<GalleryItem[]>(items);
+  itemsRef.current = currentItems;
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
+
   const [isVideoChecking, setIsVideoChecking] = useState<boolean>(
-    !items.some((i) => i.fileType === 'live_video' || i.url?.endsWith('.mp4'))
+    !items.some((i) => isVideoGalleryItem(i))
   );
 
   useEffect(() => {
     setCurrentItems(items);
-    if (items.some((i) => i.fileType === 'live_video' || i.url?.endsWith('.mp4'))) {
+    itemsRef.current = items;
+    if (items.some((i) => isVideoGalleryItem(i))) {
       setIsVideoChecking(false);
     }
   }, [items]);
 
   const [selectedVideoIndex, setSelectedVideoIndex] = useState<number>(0);
 
-  // Filter & sort items
-  const frameItems = currentItems.filter((i) => i.fileType === 'layout_4r');
-  const rawPhotos = currentItems.filter((i) => i.fileType === 'raw_photo');
+  // Filter & sort items (pisahkan ketat gambar vs video agar .mp4 tidak pernah dirender di <img>)
+  const frameItems = useMemo(
+    () => currentItems.filter((i) => i.fileType === 'layout_4r' && !isVideoGalleryItem(i)),
+    [currentItems]
+  );
+  const rawPhotos = useMemo(
+    () => currentItems.filter((i) => i.fileType === 'raw_photo' && !isVideoGalleryItem(i)),
+    [currentItems]
+  );
+  const fallbackImageItems = useMemo(
+    () => currentItems.filter((i) => !isVideoGalleryItem(i)),
+    [currentItems]
+  );
   const videoItems = useMemo(() => {
-    const vList = currentItems.filter((i) => i.fileType === 'live_video' || i.url?.endsWith('.mp4'));
+    const vList = currentItems.filter((i) => isVideoGalleryItem(i));
     return [...vList].sort((a, b) => {
       const aName = (a.fileName || a.url).toLowerCase();
       const bName = (b.fileName || b.url).toLowerCase();
@@ -85,66 +283,92 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     if (name.includes('slideshow')) {
       return '🎬 Video Slideshow';
     }
-    const match = name.match(/(?:layout_live|live_frame|live)[-_]?(\d+)/i);
+    const match = name.match(/(?:layout_live(?:_4r)?|live_frame|live)[-_]?(\d+)/i);
     if (match && match[1]) {
       return `🎞️ Live Desain #${match[1]}`;
     }
     return `🎞️ Live Desain #${index + 1}`;
   };
 
-  // Universal Live-Sync Poller: Memantau dan memperbarui foto, bingkai, dan video secara realtime
+  // Universal Live-Sync Poller hemat egress: berhenti cepat bila video sudah lengkap atau stabil tanpa perubahan
   useEffect(() => {
+    if (!sessionId) return;
+    const initialHasVideo = itemsRef.current.some((i) => isVideoGalleryItem(i));
+    if (initialHasVideo) {
+      setIsVideoChecking(false);
+    }
+
     let isMounted = true;
+    let inFlight = false;
     let pollCount = 0;
     let consecutiveStablePolls = 0;
-    const maxPolls = 30; // 30 x 2.5s = ~75 detik toleransi waktu upload booth
+    // Jika video sudah hadir saat mount, cukup maks 2 pengecekan tambahan; bila belum, maks 8 x 6s (~48 detik)
+    const maxPolls = initialHasVideo ? 2 : 8;
+    const stableStopThreshold = initialHasVideo ? 2 : 4;
 
     const poller = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (inFlight) return;
+      inFlight = true;
       pollCount++;
       try {
         const qToken = token ? `?token=${encodeURIComponent(token)}` : '';
-        const res = await fetch(`/api/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`);
-        if (!res.ok) return;
+        const res = await fetch(`${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`);
+        if (!res.ok) {
+          if (res.status === 410 && isMounted) {
+            clearInterval(poller);
+            onExpiredRef.current?.();
+          }
+          return;
+        }
         const data = await res.json().catch(() => null);
+        if (!isMounted || !data?.success || !data?.data) return;
 
-        if (data?.success && data?.data?.items && isMounted) {
+        if (data.data.status === 'expired') {
+          clearInterval(poller);
+          onExpiredRef.current?.();
+          return;
+        }
+
+        if (Array.isArray(data.data.items)) {
           const freshItems: GalleryItem[] = data.data.items;
-          const freshVideos = freshItems.filter((i) => i.fileType === 'live_video' || i.url?.endsWith('.mp4'));
+          const freshVideos = freshItems.filter((i) => isVideoGalleryItem(i));
 
-          // Jika video ditemukan, matikan loader video
           if (freshVideos.length > 0) {
             setIsVideoChecking(false);
           }
 
-          // Universal Live-Sync: Jika ada file baru mendarat (foto raw bertambah, frame bertambah, atau video mendarat)
-          setCurrentItems((prevItems) => {
-            const isCountChanged = freshItems.length !== prevItems.length;
-            const isUrlChanged = freshItems.some((f, idx) => prevItems[idx]?.url !== f.url);
+          const prevItems = itemsRef.current;
+          const isChanged =
+            freshItems.length !== prevItems.length ||
+            freshItems.some((f, idx) => prevItems[idx]?.url !== f.url);
 
-            if (isCountChanged || isUrlChanged) {
-              consecutiveStablePolls = 0;
-              return freshItems;
-            } else {
-              consecutiveStablePolls++;
-              return prevItems;
-            }
-          });
+          if (isChanged) {
+            consecutiveStablePolls = 0;
+            itemsRef.current = freshItems;
+            setCurrentItems(freshItems);
+          } else {
+            consecutiveStablePolls++;
+          }
 
-          // Optimasi hemat daya & bandwidth:
-          // Jika video sudah ada DAN jumlah item sudah stabil tanpa perubahan selama 4 kali polling (~10 detik)
-          if (freshVideos.length > 0 && consecutiveStablePolls >= 4) {
+          if (
+            (freshVideos.length > 0 && consecutiveStablePolls >= 2) ||
+            consecutiveStablePolls >= stableStopThreshold
+          ) {
+            setIsVideoChecking(false);
             clearInterval(poller);
             return;
           }
         }
-      } catch {}
+      } catch {} finally {
+        inFlight = false;
+      }
 
-      // Jika batas toleransi waktu telah habis, hentikan poller
       if (pollCount >= maxPolls && isMounted) {
         setIsVideoChecking(false);
         clearInterval(poller);
       }
-    }, 2500);
+    }, 6000);
 
     return () => {
       isMounted = false;
@@ -152,38 +376,35 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     };
   }, [sessionId, token]);
 
-  // Daftar frame aktif riil (fallback ke item pertama jika belum terklasifikasi)
-  const displayFrames = frameItems.length > 0 ? frameItems : (currentItems.length > 0 ? [currentItems[0]] : []);
+  // Daftar frame aktif riil (fallback HANYA ke file gambar, tidak pernah video .mp4)
+  const displayFrames =
+    frameItems.length > 0
+      ? frameItems
+      : fallbackImageItems.length > 0
+        ? [fallbackImageItems[0]]
+        : [];
   const isMultiFrame = displayFrames.length > 1;
 
-  // Countdown mundur realtime 48 jam (berdetik setiap 1 detik)
-  const [countdown, setCountdown] = useState({ hours: 47, minutes: 59, seconds: 59 });
+  // Jaga agar index carousel & video tidak pernah out-of-bounds saat Live-Sync memperbarui daftar
+  useEffect(() => {
+    if (displayFrames.length > 0 && currentStripIndex >= displayFrames.length) {
+      setCurrentStripIndex(0);
+    }
+  }, [displayFrames.length, currentStripIndex]);
 
   useEffect(() => {
-    const calculateTimeLeft = () => {
-      const diff = new Date(expiresAt).getTime() - Date.now();
-      if (diff <= 0) {
-        return { hours: 0, minutes: 0, seconds: 0 };
-      }
-      const hours = Math.floor(diff / (1000 * 60 * 60));
-      const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-      const seconds = Math.floor((diff % (1000 * 60)) / 1000);
-      return { hours, minutes, seconds };
-    };
+    if (videoItems.length > 0 && selectedVideoIndex >= videoItems.length) {
+      setSelectedVideoIndex(0);
+    }
+  }, [videoItems.length, selectedVideoIndex]);
 
-    setCountdown(calculateTimeLeft());
-    const timer = setInterval(() => {
-      setCountdown(calculateTimeLeft());
-    }, 1000);
-
-    return () => clearInterval(timer);
-  }, [expiresAt]);
-
-  // Format tanggal sesi (hanya tampilkan tanggal saja, misal: 3 Nov 2026)
+  // Format tanggal sesi WIB (aman terhadap Invalid Date)
   const formattedDate = useMemo(() => {
     try {
       const d = createdAt ? new Date(createdAt) : new Date();
+      if (Number.isNaN(d.getTime())) return 'Hari ini';
       return d.toLocaleDateString('id-ID', {
+        timeZone: 'Asia/Jakarta',
         day: 'numeric',
         month: 'short',
         year: 'numeric',
@@ -201,157 +422,374 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     setCurrentStripIndex(nextIdx);
 
     if (trackRef.current) {
-      const containerWidth = trackRef.current.offsetWidth;
-      trackRef.current.scrollTo({
-        left: nextIdx * containerWidth,
-        behavior: 'smooth',
-      });
+      const targetSlide = trackRef.current.children[nextIdx] as HTMLElement | undefined;
+      if (targetSlide) {
+        trackRef.current.scrollTo({
+          left: targetSlide.offsetLeft - trackRef.current.offsetLeft,
+          behavior: 'smooth',
+        });
+      }
     }
   };
 
   const handleTrackScroll = () => {
     if (trackRef.current && isMultiFrame) {
       const scrollLeft = trackRef.current.scrollLeft;
-      const width = trackRef.current.offsetWidth;
-      if (width > 0) {
-        const newIndex = Math.round(scrollLeft / width);
-        if (newIndex >= 0 && newIndex < displayFrames.length && newIndex !== currentStripIndex) {
-          setCurrentStripIndex(newIndex);
+      const children = Array.from(trackRef.current.children) as HTMLElement[];
+      let closestIdx = currentStripIndex;
+      let minDist = Infinity;
+      const trackOffset = trackRef.current.offsetLeft;
+      children.forEach((child, idx) => {
+        const dist = Math.abs(child.offsetLeft - trackOffset - scrollLeft);
+        if (dist < minDist) {
+          minDist = dist;
+          closestIdx = idx;
         }
+      });
+      if (closestIdx >= 0 && closestIdx < displayFrames.length && closestIdx !== currentStripIndex) {
+        setCurrentStripIndex(closestIdx);
       }
     }
   };
 
-  /**
-   * Universal Download Engine (3-Tier):
-   * Tier 1: Web Share API (iOS Safari 15+ & Android Chrome) -> Simpan langsung ke Galeri Foto HP (Camera Roll)
-   * Tier 2: Same-origin Blob Object URL (Desktop Windows, Mac, Linux, Android) -> Direct download tanpa tab baru
-   * Tier 3: Direct Attachment Fallback -> /api/public/gallery/:sessionId/download/:fileName
-   */
-  const universalDownload = async (url: string, filename: string, key?: string) => {
-    if (key) setDownloadingKey(key);
-    try {
-      // 1. Ambil data biner sebagai Blob melalui fetch (CORS)
-      const res = await fetch(url, { mode: 'cors' });
-      if (res.ok) {
-        const blob = await res.blob();
+  const buildAttachmentFallbackUrl = (url: string, fallbackDownloadUrl?: string): string => {
+    if (!fallbackDownloadUrl) return url;
+    const resolvedBase = fallbackDownloadUrl.startsWith('/api/')
+      ? `${API_BASE}${fallbackDownloadUrl.slice(4)}`
+      : fallbackDownloadUrl;
+    if (!token || resolvedBase.includes('token=')) return resolvedBase;
+    const sep = resolvedBase.includes('?') ? '&' : '?';
+    return `${resolvedBase}${sep}token=${encodeURIComponent(token)}`;
+  };
 
-        // TIER 1: Khusus Mobile (iOS Safari & Android) -> Simpan langsung ke Galeri Foto HP via Web Share API
-        if (typeof navigator !== 'undefined' && 'canShare' in navigator) {
-          const mimeType = blob.type || (filename.endsWith('.mp4') ? 'video/mp4' : 'image/jpeg');
-          const file = new File([blob], filename, { type: mimeType });
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    // 60 detik agar browser seluler sempat menyelesaikan penyimpanan berkas video besar
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  };
+
+  /**
+   * Universal Download Engine (3-Tier + Same-Origin CORS Fallback + iOS Gesture Recovery):
+   * Tier 1: Khusus iOS / iPadOS -> Web Share API (Simpan langsung ke Apple Photos / Camera Roll)
+   *         - Jika CORS R2 belum disetel, otomatis fetch dari endpoint same-origin server agar Share Sheet iOS tetap bekerja!
+   *         - Jika video/file besar melewati batas user-gesture iOS (~5 dtk), tampilkan tombol 1-ketuk instan (0 ms tanpa download ulang).
+   * Tier 2: Desktop (Windows / Mac / Linux) & Android Chrome -> Direct Blob Auto Download (tanpa OS Share popup)
+   * Tier 3: Server Attachment Endpoint Fallback -> /api/public/gallery/:sessionId/download/:fileName?token=...
+   */
+  const universalDownload = async (
+    url: string,
+    filename: string,
+    key?: string,
+    fallbackDownloadUrl?: string
+  ): Promise<boolean> => {
+    setDownloadError(null);
+    if (!url || url === '#') {
+      setDownloadError('Berkas foto atau video belum siap untuk diunduh.');
+      return false;
+    }
+
+    const tier3Url = buildAttachmentFallbackUrl(url, fallbackDownloadUrl);
+
+    if (key) setDownloadingKey(key);
+    let fetchedBlob: Blob | null = null;
+    try {
+      // 1. Prioritas utama: fetch langsung dari Presigned URL R2 (0 beban bandwidth VPS bila CORS R2 aktif)
+      try {
+        const res = await fetch(url, { mode: 'cors' });
+        if (res.ok) {
+          fetchedBlob = await res.blob();
+        } else if (res.status === 404 || res.status === 410) {
+          setDownloadError('Berkas tidak ditemukan atau masa simpan 48 jam telah berakhir.');
+          return false;
+        }
+      } catch {
+        // R2 belum menyetel CORS atau gangguan sementara -> lanjut ke same-origin endpoint VPS
+      }
+
+      // 2. Fallback Same-Origin Fetch (bebas CORS — menjamin iOS tetap mendapat Blob untuk Apple Photos Share Sheet!)
+      if (!fetchedBlob && fallbackDownloadUrl) {
+        try {
+          const sameOriginRes = await fetch(tier3Url);
+          if (sameOriginRes.ok) {
+            fetchedBlob = await sameOriginRes.blob();
+          } else if (sameOriginRes.status === 404 || sameOriginRes.status === 410) {
+            setDownloadError('Berkas tidak ditemukan atau masa simpan 48 jam telah berakhir.');
+            return false;
+          }
+        } catch {
+          // Lanjut ke Tier 3 navigasi attachment langsung
+        }
+      }
+
+      if (fetchedBlob) {
+        // TIER 1: Khusus iOS / iPadOS -> Simpan langsung ke Camera Roll / Photos via Web Share API
+        if (isIos && typeof navigator !== 'undefined' && 'canShare' in navigator) {
+          const mimeType =
+            fetchedBlob.type && fetchedBlob.type !== 'application/octet-stream'
+              ? fetchedBlob.type
+              : filename.endsWith('.mp4')
+                ? 'video/mp4'
+                : filename.endsWith('.mov')
+                  ? 'video/quicktime'
+                  : filename.endsWith('.png')
+                    ? 'image/png'
+                    : filename.endsWith('.webp')
+                      ? 'image/webp'
+                      : 'image/jpeg';
+          const file = new File([fetchedBlob], filename, { type: mimeType });
           if (navigator.canShare({ files: [file] })) {
-            await navigator.share({
-              files: [file],
-              title: 'Minja Photobooth',
-            });
-            return;
+            try {
+              await navigator.share({
+                files: [file],
+                title: branding.boothName || 'Minja Photobooth',
+              });
+              return true;
+            } catch (shareErr: any) {
+              if (shareErr?.name === 'AbortError') {
+                return false;
+              }
+              // NotAllowedError: unduhan file besar (>5 dtk) melewati batas user gesture iOS Safari.
+              // Simpan File yang sudah siap di memori dan munculkan tombol 1-ketuk instan ke Apple Photos!
+              if (shareErr?.name === 'NotAllowedError') {
+                setPendingIosShare({
+                  file,
+                  filename,
+                  fallbackUrl: fallbackDownloadUrl ? tier3Url : undefined,
+                });
+                return false;
+              }
+              // Error share lain -> fallback ke attachment server atau blob
+              if (fallbackDownloadUrl) {
+                window.location.assign(tier3Url);
+              } else {
+                triggerBlobDownload(fetchedBlob, filename);
+              }
+              return true;
+            }
           }
         }
 
-        // TIER 2: Desktop (Windows / Mac / Linux) & Android Chrome -> Direct Auto Download
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 3000);
-        return;
-      }
-    } catch (err: any) {
-      // Jika pengguna membatalkan drawer share iOS/Android (AbortError), hentikan tanpa error tab baru
-      if (err?.name === 'AbortError') {
-        return;
+        // TIER 2: Desktop & Android -> Direct Auto Download tanpa popup Share Sheet
+        triggerBlobDownload(fetchedBlob, filename);
+        return true;
       }
     } finally {
       if (key) setDownloadingKey(null);
     }
 
-    // TIER 3: Fallback darurat jika fetch diblokir (cross-origin / firewall)
+    // TIER 3: Fallback attachment endpoint server langsung (stabil di iOS Safari & Android WebView)
+    if (fallbackDownloadUrl) {
+      if (isIos) {
+        window.location.assign(tier3Url);
+      } else {
+        const a = document.createElement('a');
+        a.href = tier3Url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
+      return true;
+    }
+
     const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
+    a.href = tier3Url;
     a.target = '_blank';
+    a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    return true;
+  };
+
+  const handleConfirmPendingIosShare = async () => {
+    if (!pendingIosShare) return;
+    const { file, filename, fallbackUrl } = pendingIosShare;
+    try {
+      await navigator.share({
+        files: [file],
+        title: branding.boothName || 'Minja Photobooth',
+      });
+      setPendingIosShare(null);
+      setSaveSuccess('Berhasil Disimpan ke Galeri!');
+      setTimeout(() => setSaveSuccess(null), 2000);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return;
+      }
+      setPendingIosShare(null);
+      if (fallbackUrl) {
+        window.location.assign(fallbackUrl);
+      } else {
+        triggerBlobDownload(file, filename);
+      }
+    }
   };
 
   const handleSaveCurrentStrip = async () => {
     const selectedItem = displayFrames[currentStripIndex] || displayFrames[0];
-    const downloadUrl = selectedItem?.url || '#';
-    const filename = `Minja_Foto_Frame_${currentStripIndex + 1}_${sessionId}.jpg`;
-    await universalDownload(downloadUrl, filename, 'strip');
+    if (!selectedItem?.url) {
+      setDownloadError('Belum ada file foto frame cetak yang siap diunduh.');
+      return;
+    }
+    const ext = getFileExtension(selectedItem, '.jpg');
+    const filename = `Minja_Foto_Frame_${currentStripIndex + 1}_${sessionId}${ext}`;
+    const ok = await universalDownload(selectedItem.url, filename, 'strip', selectedItem.downloadUrl);
 
-    setSaveSuccess(`Frame ${currentStripIndex + 1} Berhasil Disimpan!`);
-    setTimeout(() => {
-      setSaveSuccess(null);
-    }, 2000);
+    if (ok) {
+      setSaveSuccess(`Frame ${currentStripIndex + 1} Berhasil Disimpan!`);
+      setTimeout(() => {
+        setSaveSuccess(null);
+      }, 2000);
+    }
   };
 
   const handleSaveSinglePose = async (poseItem: GalleryItem, index: number) => {
-    const filename = `Minja_Pose_Raw_${index + 1}_${sessionId}.jpg`;
-    await universalDownload(poseItem.url, filename, `pose_${index}`);
+    const ext = getFileExtension(poseItem, '.jpg');
+    const filename = `Minja_Pose_Raw_${index + 1}_${sessionId}${ext}`;
+    await universalDownload(poseItem.url, filename, `pose_${index}`, poseItem.downloadUrl);
   };
 
   const handleSaveLiveVideo = async () => {
-    const videoToSave = activeVideo || videoItems[0] || currentItems.find((i) => i.url.endsWith('.mp4'));
+    const videoToSave = activeVideo || videoItems[0];
     if (videoToSave) {
       const name = (videoToSave.fileName || videoToSave.url).toLowerCase();
       const isSlideshow = name.includes('slideshow');
-      const match = name.match(/(?:layout_live|live_frame|live)[-_]?(\d+)/i);
+      const match = name.match(/(?:layout_live(?:_4r)?|live_frame|live)[-_]?(\d+)/i);
       const frameNum = match && match[1] ? match[1] : `${selectedVideoIndex + 1}`;
+      const ext = getFileExtension(videoToSave, '.mp4');
       const customName = isSlideshow
-        ? `Minja_Slideshow_${sessionId}.mp4`
-        : `Minja_Live_Desain_${frameNum}_${sessionId}.mp4`;
-      await universalDownload(videoToSave.url, customName, 'video');
+        ? `Minja_Slideshow_${sessionId}${ext}`
+        : `Minja_Live_Desain_${frameNum}_${sessionId}${ext}`;
+      await universalDownload(videoToSave.url, customName, 'video', videoToSave.downloadUrl);
     }
   };
 
   const handleSaveZoomPhoto = async () => {
     if (!zoomPhotoUrl) return;
-    await universalDownload(zoomPhotoUrl, `Minja_Foto_HD_${sessionId}.jpg`, 'zoom');
+    const matchedItem = currentItems.find((i) => i.url === zoomPhotoUrl);
+    const ext = getFileExtension(matchedItem, '.jpg');
+    await universalDownload(zoomPhotoUrl, `Minja_Foto_HD_${sessionId}${ext}`, 'zoom', matchedItem?.downloadUrl);
   };
 
-  const handleCopyGalleryLink = () => {
-    const shareUrl = typeof window !== 'undefined' ? window.location.href : '';
+  const handleCopyGalleryLink = async () => {
+    const shareUrl = sessionId
+      ? buildGalleryShareUrl(sessionId, token)
+      : typeof window !== 'undefined'
+        ? window.location.href
+        : '';
+    if (!shareUrl) return;
+    let copied = false;
     if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(shareUrl).then(() => {
-        setCopySuccess(true);
-        setTimeout(() => setCopySuccess(false), 2000);
-      }).catch(() => {
-        setCopySuccess(true);
-        setTimeout(() => setCopySuccess(false), 2000);
-      });
-    } else {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = shareUrl;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
       setCopySuccess(true);
       setTimeout(() => setCopySuccess(false), 2000);
     }
   };
 
-  const handleDownloadZip = () => {
-    setIsZipping(true);
-    const zipUrl = `/api/public/gallery/${encodeURIComponent(sessionId)}/download-zip?token=${encodeURIComponent(token)}`;
-    const link = document.createElement('a');
-    link.href = zipUrl;
-    link.download = `Minja_Semua_Foto_${sessionId}.zip`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  // Native Streaming ZIP Download (Anti-OOM RAM di iOS/Android & verifikasi prasyarat server agar tidak false-success)
+  const handleDownloadZip = async () => {
+    if (isZipping || currentItems.length === 0) return;
+    if (!token) {
+      setZipError('Token verifikasi galeri tidak ditemukan. Muat ulang tautan dari QR booth.');
+      return;
+    }
 
-    setTimeout(() => {
-      setIsZipping(false);
+    const estimatedTotalBytes = currentItems.reduce((sum, it) => sum + (it.sizeBytes || 0), 0);
+    if (estimatedTotalBytes > MAX_ZIP_BYTES) {
+      setZipError('Total ukuran berkas melebihi 150 MB. Silakan unduh foto dan video satu per satu.');
+      return;
+    }
+
+    setIsZipping(true);
+    setZipError(null);
+    setZipSuccess(false);
+
+    try {
+      // Validasi status sesi & ketersediaan server sebelum memicu unduhan streaming agar tidak false-success saat offline/expired/disabled
+      const probeRes = await fetch(
+        `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status?token=${encodeURIComponent(token)}`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (!probeRes.ok) {
+        const errJson = await probeRes.json().catch(() => null);
+        if (probeRes.status === 410) {
+          onExpiredRef.current?.();
+          setZipError('Masa simpan galeri 48 jam telah berakhir.');
+        } else {
+          setZipError(errJson?.error?.message || `Gagal memulai unduhan ZIP (HTTP ${probeRes.status}).`);
+        }
+        return;
+      }
+      const probeJson = await probeRes.json().catch(() => null);
+      if (probeJson?.data?.status === 'expired') {
+        onExpiredRef.current?.();
+        setZipError('Masa simpan galeri 48 jam telah berakhir.');
+        return;
+      }
+
+      const zipUrl = `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/download-zip?token=${encodeURIComponent(token)}`;
+      if (isIos) {
+        // Navigasi langsung pada attachment ZIP paling stabil di iOS Safari setelah async fetch (tidak tertahan user-gesture)
+        window.location.assign(zipUrl);
+      } else {
+        const link = document.createElement('a');
+        link.href = zipUrl;
+        link.download = `Minja_Semua_Foto_${sessionId}.zip`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }
+
       setZipSuccess(true);
-      setTimeout(() => setZipSuccess(false), 2500);
-    }, 1200);
+      setTimeout(() => setZipSuccess(false), 3000);
+    } catch {
+      setZipError('Koneksi ke server galeri terputus. Periksa jaringan internet Anda lalu coba lagi.');
+    } finally {
+      setIsZipping(false);
+    }
   };
 
   return (
     <div className="w-full max-w-md mx-auto space-y-3.5 animate-in fade-in duration-300 pb-10">
-      {/* 1. Informasi Subheader: No Resi & Tanggal Sesi */}
+      {/* 1. Informasi Subheader: Lokasi Venue, No Resi & Tanggal Sesi */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-left px-0.5 mt-0.5 mb-1.5">
+        {displayVenue && (
+          <>
+            <span className="text-[11px] font-semibold text-[#1a1b22] truncate max-w-[160px]">
+              {displayVenue}
+            </span>
+            <span className="text-zinc-300 text-[10px] shrink-0">•</span>
+          </>
+        )}
         <span className="text-[11px] font-semibold text-zinc-600 bg-zinc-200/80 px-1.5 py-0.5 rounded font-['JetBrains_Mono'] shrink-0">
           #{sessionCode ? sessionCode.replace(/^#+/, '') : formatSessionDigits(sessionId)}
         </span>
@@ -364,44 +802,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
         </div>
       </div>
 
-      {/* 2. Banner Countdown Mundur Realtime 48 Jam (Tersimpan Aman 48 Jam dengan Detik Live) */}
-      <div className="w-full bg-[#f4f2fd] rounded-2xl p-3.5 border border-zinc-200/80 shadow-xs flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-[#e1e0ff] text-[#4648d4] flex items-center justify-center shrink-0">
-            <span className="material-symbols-outlined text-[20px]">timer</span>
-          </div>
-          <div className="flex flex-col text-left">
-            <span className="text-[10px] uppercase tracking-wider text-[#47464b] font-bold font-['JetBrains_Mono']">
-              Sisa Waktu Unduh
-            </span>
-            <span className="text-[12px] text-[#1a1b22] font-semibold">
-              Tersimpan aman 48 jam
-            </span>
-          </div>
-        </div>
-        <div className="flex items-center gap-1 font-['JetBrains_Mono']">
-          <div className="flex flex-col items-center bg-white px-2 py-1 rounded-lg border border-zinc-200/70 min-w-[36px]">
-            <span className="text-[14px] font-bold text-[#1a1b22] leading-none">
-              {String(countdown.hours).padStart(2, '0')}
-            </span>
-            <span className="text-[8px] text-[#47464b] uppercase mt-0.5 font-medium">Jam</span>
-          </div>
-          <span className="text-[#1a1b22] font-bold text-[14px] pb-3">:</span>
-          <div className="flex flex-col items-center bg-white px-2 py-1 rounded-lg border border-zinc-200/70 min-w-[36px]">
-            <span className="text-[14px] font-bold text-[#1a1b22] leading-none">
-              {String(countdown.minutes).padStart(2, '0')}
-            </span>
-            <span className="text-[8px] text-[#47464b] uppercase mt-0.5 font-medium">Mnt</span>
-          </div>
-          <span className="text-[#1a1b22] font-bold text-[14px] pb-3">:</span>
-          <div className="flex flex-col items-center bg-white px-2 py-1 rounded-lg border border-zinc-200/70 min-w-[36px]">
-            <span className="text-[14px] font-bold text-[#4648d4] leading-none">
-              {String(countdown.seconds).padStart(2, '0')}
-            </span>
-            <span className="text-[8px] text-[#47464b] uppercase mt-0.5 font-medium">Dtk</span>
-          </div>
-        </div>
-      </div>
+      {/* 2. Banner Countdown Mundur Realtime 48 Jam (Terisolasi 1 Hz) */}
+      <GalleryCountdownBanner expiresAt={expiresAt} onExpired={onExpired} />
 
       {/* Segmented Control Navigation Tabs (3 Tabs: Foto Frame, Single Cut, Live) */}
       <div className="w-full mb-3">
@@ -567,8 +969,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                 <button
                   type="button"
                   onClick={handleSaveCurrentStrip}
-                  disabled={downloadingKey === 'strip'}
-                  className={`w-full h-11 rounded-xl border border-zinc-200/80 flex items-center justify-center gap-2 active:scale-[0.98] transition-all duration-150 text-[13px] font-semibold cursor-pointer shadow-sm ${
+                  disabled={downloadingKey === 'strip' || displayFrames.length === 0}
+                  className={`w-full h-11 rounded-xl border border-zinc-200/80 flex items-center justify-center gap-2 active:scale-[0.98] transition-all duration-150 text-[13px] font-semibold cursor-pointer shadow-sm disabled:opacity-60 disabled:cursor-not-allowed ${
                     saveSuccess
                       ? 'bg-emerald-50 text-emerald-600 border-emerald-300'
                       : 'bg-white hover:bg-zinc-50 text-[#1a1b22]'
@@ -616,7 +1018,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                     >
                       <img className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200" alt={`Pose Raw ${pIdx + 1}`} src={photo.url} />
                       <span className="absolute top-1.5 left-1.5 bg-black/70 backdrop-blur px-1.5 py-0.5 rounded text-white font-['JetBrains_Mono'] text-[9px] font-bold">
-                        RAW 0{pIdx + 1}
+                        RAW {String(pIdx + 1).padStart(2, '0')}
                       </span>
                       <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
                         <span className="material-symbols-outlined text-[18px]">zoom_in</span>
@@ -626,7 +1028,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                       type="button"
                       onClick={() => handleSaveSinglePose(photo, pIdx)}
                       disabled={downloadingKey === `pose_${pIdx}`}
-                      className="w-full mt-2 h-9 rounded-lg bg-white hover:bg-zinc-50 border border-zinc-200/80 flex items-center justify-center gap-1 text-[#1a1b22] active:scale-95 transition-transform duration-100 text-[12px] font-semibold cursor-pointer shadow-2xs disabled:opacity-75"
+                      className="w-full mt-2 h-9 rounded-lg bg-white hover:bg-zinc-50 border border-zinc-200/80 flex items-center justify-center gap-1 text-[#1a1b22] active:scale-95 transition-transform duration-100 text-[12px] font-semibold cursor-pointer shadow-sm disabled:opacity-75"
                     >
                       <span className={`material-symbols-outlined text-[15px] ${downloadingKey === `pose_${pIdx}` ? 'animate-spin' : ''}`}>
                         {downloadingKey === `pose_${pIdx}` ? 'progress_activity' : 'download'}
@@ -667,7 +1069,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                             onClick={() => setSelectedVideoIndex(vIdx)}
                             className={`flex-1 py-1.5 px-2.5 rounded-lg text-[12px] font-semibold tracking-tight transition-all duration-150 whitespace-nowrap cursor-pointer flex items-center justify-center gap-1 ${
                               isSelected
-                                ? 'bg-white text-[#1a1b22] shadow-xs'
+                                ? 'bg-white text-[#1a1b22] shadow-sm'
                                 : 'text-[#47464b] hover:text-[#1a1b22]'
                             }`}
                           >
@@ -678,13 +1080,14 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                     </div>
                   )}
 
-                  <div className="relative w-full aspect-[9/16] max-h-[360px] rounded-xl overflow-hidden bg-black mx-auto flex items-center justify-center shadow-inner group">
+                  <div className="relative w-full min-h-[240px] max-h-[420px] rounded-xl overflow-hidden bg-black mx-auto flex items-center justify-center shadow-inner group">
                     <video
                       key={activeVideo.url}
                       src={activeVideo.url}
                       controls
                       playsInline
-                      className="absolute inset-0 w-full h-full object-cover"
+                      preload="metadata"
+                      className="w-full max-h-[420px] object-contain"
                     />
                     <div className="absolute top-3 left-3 flex items-center gap-1 bg-black/60 backdrop-blur px-2 py-0.5 rounded-full text-white pointer-events-none">
                       <span className="material-symbols-outlined text-[12px]">hd</span>
@@ -703,7 +1106,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                       type="button"
                       onClick={handleSaveLiveVideo}
                       disabled={downloadingKey === 'video'}
-                      className="w-full h-11 rounded-xl bg-white hover:bg-zinc-50 border border-zinc-200/80 flex items-center justify-center gap-2 text-[#1a1b22] active:scale-95 transition-transform duration-100 text-[13px] font-semibold cursor-pointer shadow-2xs disabled:opacity-75"
+                      className="w-full h-11 rounded-xl bg-white hover:bg-zinc-50 border border-zinc-200/80 flex items-center justify-center gap-2 text-[#1a1b22] active:scale-95 transition-transform duration-100 text-[13px] font-semibold cursor-pointer shadow-sm disabled:opacity-75"
                     >
                       <span className={`material-symbols-outlined text-[18px] ${downloadingKey === 'video' ? 'animate-spin' : ''}`}>
                         {downloadingKey === 'video' ? 'progress_activity' : 'download'}
@@ -741,12 +1144,18 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
       {/* MASTER ACTION 1: UNDUH SEMUA FOTO & VIDEO (ZIP) */}
       <div className="w-full space-y-2.5">
+        {(downloadError || zipError) && (
+          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
+            <span className="material-symbols-outlined text-[16px] shrink-0">error</span>
+            <span>{zipError || downloadError}</span>
+          </div>
+        )}
         <button
           type="button"
           id="btn-download-all"
           onClick={handleDownloadZip}
-          disabled={isZipping}
-          className="w-full h-12 rounded-xl bg-black text-white flex items-center justify-center gap-2 shadow-md hover:bg-zinc-900 active:scale-[0.98] transition-all duration-150 text-[14px] font-bold cursor-pointer disabled:opacity-80"
+          disabled={isZipping || currentItems.length === 0}
+          className="w-full h-12 rounded-xl bg-black text-white flex items-center justify-center gap-2 shadow-md hover:bg-zinc-900 active:scale-[0.98] transition-all duration-150 text-[14px] font-bold cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
         >
           {isZipping ? (
             <div className="flex items-center gap-2.5">
@@ -766,11 +1175,17 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
           )}
         </button>
 
+        {isIos && (
+          <p className="text-[11px] text-center text-[#47464b] px-2 leading-snug">
+            Tip iPhone/iPad: File ZIP tersimpan di aplikasi <strong>Files → Downloads</strong> (ketuk file untuk mengekstrak), atau gunakan tombol <strong>Simpan</strong> di tiap foto/video untuk langsung masuk ke <strong>Photos</strong>.
+          </p>
+        )}
+
         {/* MASTER ACTION 2: SALIN TAUTAN GALERI (Sesuai Desain Asli Stitch) */}
         <button
           type="button"
           onClick={handleCopyGalleryLink}
-          className="w-full h-11 rounded-xl bg-white border border-zinc-200/90 text-[#1a1b22] flex items-center justify-center gap-2 shadow-xs hover:bg-zinc-50 active:scale-[0.98] transition-all duration-150 text-[13px] font-semibold cursor-pointer"
+          className="w-full h-11 rounded-xl bg-white border border-zinc-200/90 text-[#1a1b22] flex items-center justify-center gap-2 shadow-sm hover:bg-zinc-50 active:scale-[0.98] transition-all duration-150 text-[13px] font-semibold cursor-pointer"
         >
           <span className="material-symbols-outlined text-[18px]">
             {copySuccess ? 'check' : 'link'}
@@ -781,52 +1196,120 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
       {/* LEMBAR INFORMASI & APRESIASI */}
       <div className="w-full flex flex-col items-center gap-3 mt-4 mb-3">
-        <div className="w-full bg-[#f4f2fd] rounded-2xl p-4 border border-zinc-200/60 flex flex-col items-center text-center shadow-xs">
+        <div className="w-full bg-[#f4f2fd] rounded-2xl p-4 border border-zinc-200/60 flex flex-col items-center text-center shadow-sm">
           <div className="flex items-center gap-1.5 mb-1 text-[#4648d4]">
             <span className="material-symbols-outlined text-[16px]">favorite</span>
             <span className="text-[13px] font-bold text-[#1a1b22] tracking-tight">
-              Terima kasih sudah berfoto bersama Minja! ✨
+              Terima kasih sudah berfoto bersama {brandShort}! ✨
             </span>
           </div>
           <p className="text-[11.5px] text-[#47464b] leading-relaxed mb-3 max-w-[340px]">
             Momen bahagiamu tersimpan aman. Follow akun kami dan jangan lupa tag hasil fotomu di Instagram!
           </p>
           <a
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white border border-zinc-200 text-[#1a1b22] text-[11px] font-semibold shadow-2xs hover:bg-zinc-50 active:scale-95 transition-all"
-            href="https://instagram.com/minjabooth"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white border border-zinc-200 text-[#1a1b22] text-[11px] font-semibold shadow-sm hover:bg-zinc-50 active:scale-95 transition-all"
+            href={igUrl}
             target="_blank"
             rel="noopener noreferrer"
           >
             <span className="material-symbols-outlined text-[14px] text-[#4648d4]">photo_camera</span>
-            <span>Follow &amp; Tag @minjabooth</span>
+            <span>Follow &amp; Tag {formattedIgHandle}</span>
           </a>
         </div>
         <div className="text-center pb-2 pt-1">
           <p className="text-[11px] text-[#47464b]/70 font-['JetBrains_Mono']">
-            © 2026 Minja Studio SELF-SERVE PHOTOBOOTH
+            © {currentYear} {brandFooterName} • SELF-SERVE PHOTOBOOTH
           </p>
         </div>
       </div>
 
+      {/* MODAL 1-KETUK SIMPAN KE APPLE PHOTOS (Jika unduhan video/file besar melewati batas user-gesture iOS) */}
+      {pendingIosShare && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Simpan berkas ke Galeri Foto iPhone"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setPendingIosShare(null)}
+        >
+          <div
+            className="w-full max-w-sm bg-white rounded-3xl p-5 shadow-2xl border border-zinc-200 text-center space-y-3.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto">
+              <span className="material-symbols-outlined text-[26px]">ios_share</span>
+            </div>
+            <div>
+              <h3 className="text-[16px] font-bold text-[#1a1b22]">Berkas Siap Disimpan!</h3>
+              <p className="text-[12px] text-[#47464b] mt-1 leading-relaxed">
+                Ketuk tombol di bawah lalu pilih <strong>Simpan Gambar / Simpan Video</strong> agar langsung masuk ke aplikasi <strong>Photos</strong> iPhone Anda.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleConfirmPendingIosShare}
+              className="w-full h-12 rounded-xl bg-black text-white font-bold text-[14px] flex items-center justify-center gap-2 active:scale-[0.98] transition-transform cursor-pointer shadow-md"
+            >
+              <span className="material-symbols-outlined text-[20px]">ios_share</span>
+              <span>Simpan ke Galeri Foto (Photos)</span>
+            </button>
+            <div className="flex items-center gap-2">
+              {pendingIosShare.fallbackUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = pendingIosShare.fallbackUrl!;
+                    setPendingIosShare(null);
+                    window.location.assign(url);
+                  }}
+                  className="flex-1 h-10 rounded-xl bg-zinc-100 text-[#1a1b22] font-semibold text-[12px] hover:bg-zinc-200 cursor-pointer"
+                >
+                  Unduh ke Files
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setPendingIosShare(null)}
+                className="flex-1 h-10 rounded-xl border border-zinc-200 text-zinc-600 font-semibold text-[12px] hover:bg-zinc-50 cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* LIGHTBOX MODAL FULLSCREEN ZOOM PREVIEW */}
       {zoomPhotoUrl && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pratinjau foto resolusi penuh"
           className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
           onClick={() => setZoomPhotoUrl(null)}
         >
           <div className="relative max-w-sm w-full flex flex-col items-center" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
+              aria-label="Tutup pratinjau"
               onClick={() => setZoomPhotoUrl(null)}
               className="absolute -top-12 right-0 w-9 h-9 rounded-full bg-white/20 text-white hover:bg-white/30 flex items-center justify-center cursor-pointer transition-colors"
             >
               <span className="material-symbols-outlined text-[20px]">close</span>
             </button>
-            <img
-              src={zoomPhotoUrl}
-              alt="Pratinjau Foto"
-              className="max-h-[75vh] w-auto rounded-xl shadow-2xl object-contain bg-white"
-            />
+            {zoomImgFailed ? (
+              <div className="w-full py-16 px-6 rounded-xl bg-zinc-900 text-zinc-300 text-center text-xs space-y-2">
+                <span className="material-symbols-outlined text-[32px] text-zinc-500">broken_image</span>
+                <p>Pratinjau gambar gagal dimuat. Anda masih bisa menekan tombol Download di bawah.</p>
+              </div>
+            ) : (
+              <img
+                src={zoomPhotoUrl}
+                alt="Pratinjau Foto"
+                onError={() => setZoomImgFailed(true)}
+                className="max-h-[75vh] w-auto rounded-xl shadow-2xl object-contain bg-white"
+              />
+            )}
             <button
               type="button"
               onClick={handleSaveZoomPhoto}

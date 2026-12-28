@@ -4,10 +4,11 @@
 
 import type { PrismaClient } from '@prisma/client';
 import { formatSessionCode } from '../utils/session.util.js';
-import { calculateWibDateRange } from './partner.service.js';
+import { calculateWibDateRange } from '../utils/date.util.js';
+import { escapeCsvCell } from '../utils/csv.util.js';
 
 export type TransactionCategory =
-  | 'QRIS_MIDTRANS'
+  | 'QRIS'
   | 'CASH_DESK'
   | 'CASH_PASSCODE'
   | 'EXTRA_PRINTS'
@@ -127,297 +128,400 @@ export interface TransactionQueryFilters {
   page?: number;
 }
 
-// Cache data dasar bersama (lintas instance service & lintas tab portal) untuk menekan egress Supabase
-const BASE_DATA_TTL_MS = 15_000;
-let baseDataCache: { expiresAt: number; promise: Promise<{ payments: any[]; auditLogs: any[] }> } | null = null;
+// Cache terindeks per kunci filter (lintas instance service & lintas tab portal) untuk menekan egress Supabase
+const SUMMARY_CACHE_TTL_MS = 60_000;
+const AUDIT_CACHE_TTL_MS = 45_000;
+const MAX_SUMMARY_CACHE_ENTRIES = 60;
+
+const summaryCache = new Map<string, { expiresAt: number; promise: Promise<TransactionSummaryDto> }>();
+const auditCache = new Map<string, { expiresAt: number; promise: Promise<Map<string, any>> }>();
+const cacheInvalidationListeners = new Set<() => void>();
+
+export function registerFinancialCacheInvalidator(listener: () => void): void {
+  cacheInvalidationListeners.add(listener);
+}
 
 export class TransactionEngineService {
   constructor(private prisma: PrismaClient) {}
 
-  /** Paksa refresh cache (dipanggil setelah ada pembayaran baru bila diperlukan) */
+  /** Paksa refresh cache (dipanggil setelah ada pembayaran baru / mutasi finansial) */
   public static invalidateCache(): void {
-    baseDataCache = null;
+    summaryCache.clear();
+    auditCache.clear();
+    for (const listener of cacheInvalidationListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore listener failure
+      }
+    }
   }
 
   /**
-   * Memuat pembayaran komersial + audit log tunai dengan SELECT MINIMAL (hanya kolom yang dipakai mapper).
+   * Menghitung rentang waktu WIB (UTC+7) dari parameter filter tanggal.
    */
-  private loadBaseData(): Promise<{ payments: any[]; auditLogs: any[] }> {
+  private resolveFilterDateBounds(filters?: TransactionQueryFilters): {
+    start?: Date;
+    end?: Date;
+    periodLabel: string;
+  } {
+    const now = new Date();
+    if (filters?.dateMode === 'today' || filters?.isTodayOnly) {
+      const { rangeStart: start, rangeEnd: end } = filters?.selectedDate
+        ? calculateWibDateRange('custom', filters.selectedDate, filters.selectedDate)
+        : calculateWibDateRange('today');
+      const labelDate = filters?.selectedDate ? new Date(`${filters.selectedDate}T12:00:00+07:00`) : now;
+      return {
+        start,
+        end,
+        periodLabel: `Harian (${labelDate.toLocaleDateString('id-ID', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+          timeZone: 'Asia/Jakarta',
+        })})`,
+      };
+    }
+
+    if (filters?.dateMode === 'monthly' || filters?.selectedMonth) {
+      const wibNow = new Date(Date.now() + 7 * 3600 * 1000);
+      const defaultMonth = `${wibNow.getUTCFullYear()}-${String(wibNow.getUTCMonth() + 1).padStart(2, '0')}`;
+      const monthStr = filters?.selectedMonth || defaultMonth;
+      const parts = monthStr.split('-').map(Number);
+      const y = parts[0] ?? wibNow.getUTCFullYear();
+      const m = parts[1] ?? wibNow.getUTCMonth() + 1;
+      const start = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0) - 7 * 3600 * 1000);
+      const end = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999) - 7 * 3600 * 1000);
+      const monthName = start.toLocaleDateString('id-ID', {
+        month: 'long',
+        year: 'numeric',
+        timeZone: 'Asia/Jakarta',
+      });
+      return { start, end, periodLabel: `Bulan ${monthName}` };
+    }
+
+    if (filters?.dateMode === 'custom' || filters?.startDate || filters?.endDate) {
+      let start: Date | undefined;
+      let end: Date | undefined;
+      if (filters?.startDate && filters?.endDate) {
+        const range = calculateWibDateRange('custom', filters.startDate, filters.endDate);
+        start = range.rangeStart;
+        end = range.rangeEnd;
+      } else {
+        if (filters?.startDate) {
+          start = calculateWibDateRange('custom', filters.startDate, filters.startDate).rangeStart;
+        }
+        if (filters?.endDate) {
+          end = calculateWibDateRange('custom', filters.endDate, filters.endDate).rangeEnd;
+        }
+      }
+      const s = filters?.startDate
+        ? new Date(`${filters.startDate}T12:00:00+07:00`).toLocaleDateString('id-ID', {
+            day: 'numeric',
+            month: 'short',
+            timeZone: 'Asia/Jakarta',
+          })
+        : 'Awal';
+      const e = filters?.endDate
+        ? new Date(`${filters.endDate}T12:00:00+07:00`).toLocaleDateString('id-ID', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+            timeZone: 'Asia/Jakarta',
+          })
+        : 'Hari Ini';
+      return { start, end, periodLabel: `Rentang (${s} - ${e})` };
+    }
+
+    return { periodLabel: 'Semua Waktu' };
+  }
+
+  /**
+   * Membangun Prisma WHERE clause komersial langsung di PostgreSQL agar tidak pernah menarik 10.000 baris mentah ke RAM.
+   */
+  private buildCommercialWhere(
+    filters?: TransactionQueryFilters,
+    overrideRange?: { start?: Date; end?: Date; settledOnly?: boolean }
+  ): any {
+    const andClauses: any[] = [
+      { paymentType: { notIn: ['TEST_BYPASS', 'test_bypass', 'BYPASS_PARTNER'] } },
+      { OR: [{ grossAmount: { gt: 0 } }, { paymentType: 'promo_free' }] },
+      { orderId: { not: { startsWith: 'TEST-' } } },
+    ];
+
+    if (overrideRange?.settledOnly) {
+      andClauses.push({ transactionStatus: 'settlement' });
+    } else if (filters?.status && filters.status !== 'ALL') {
+      const normalizedStatus = ['SETTLED', 'LUNAS', 'COMPLETED'].includes(filters.status.toUpperCase())
+        ? 'SETTLEMENT'
+        : filters.status.toUpperCase();
+      if (normalizedStatus === 'SETTLEMENT') {
+        andClauses.push({ transactionStatus: 'settlement' });
+      } else if (normalizedStatus === 'PENDING') {
+        andClauses.push({ transactionStatus: 'pending' });
+      } else if (normalizedStatus === 'EXPIRED') {
+        andClauses.push({ transactionStatus: 'expire' });
+      } else if (normalizedStatus === 'CANCELLED') {
+        andClauses.push({ transactionStatus: { in: ['cancel', 'deny', 'refund'] } });
+      }
+    }
+
+    // Filter Mitra & Booth langsung di relasi SQL
+    const sessionFilter: Record<string, any> = {};
+    if (filters?.kioskId && filters.kioskId !== 'ALL') {
+      sessionFilter.kioskId = filters.kioskId;
+    }
+    if (filters?.partnerId && filters.partnerId !== 'ALL') {
+      sessionFilter.kiosk = { partnerId: filters.partnerId };
+    }
+    if (Object.keys(sessionFilter).length > 0) {
+      andClauses.push({ session: sessionFilter });
+    }
+
+    const start = overrideRange ? overrideRange.start : this.resolveFilterDateBounds(filters).start;
+    const end = overrideRange ? overrideRange.end : this.resolveFilterDateBounds(filters).end;
+    if (start || end) {
+      const timeCond: Record<string, Date> = {};
+      if (start) timeCond.gte = start;
+      if (end) timeCond.lte = end;
+      andClauses.push({
+        OR: [
+          { settlementTime: timeCond },
+          { settlementTime: null, createdAt: timeCond },
+        ],
+      });
+    }
+
+    return { AND: andClauses };
+  }
+
+  private getPaymentSelect() {
+    return {
+      id: true,
+      orderId: true,
+      grossAmount: true,
+      paymentType: true,
+      transactionStatus: true,
+      sessionId: true,
+      createdAt: true,
+      settlementTime: true,
+      session: {
+        select: {
+          basePrice: true,
+          additionalPrints: true,
+          kioskId: true,
+          packageName: true,
+          package: { select: { name: true } },
+          accessCode: { select: { code: true, customerNote: true, cashierName: true } },
+          kiosk: { select: { partnerId: true, code: true, name: true, partner: { select: { name: true } } } },
+        },
+      },
+    } as const;
+  }
+
+  /**
+   * Memuat metadata audit log tunai/voucher secara terikat ke rentang waktu (bukan 2.500 baris all-time).
+   */
+  private loadScopedAuditMap(start?: Date, end?: Date): Promise<Map<string, any>> {
+    const cacheKey = `${start ? start.toISOString().slice(0, 13) : 'all'}|${end ? end.toISOString().slice(0, 13) : 'all'}`;
     const now = Date.now();
-    if (baseDataCache && now < baseDataCache.expiresAt) {
-      return baseDataCache.promise;
+    const cached = auditCache.get(cacheKey);
+    if (cached && now < cached.expiresAt) {
+      return cached.promise;
     }
 
     const promise = (async () => {
-      const payments = await this.prisma.payment.findMany({
-        where: {
-          paymentType: { not: 'TEST_BYPASS' },
-          grossAmount: { gt: 0 },
-          orderId: { not: { startsWith: 'TEST-' } },
+      const where: any = {
+        action: {
+          in: ['CASH_PAYMENT_CONFIRMED', 'ACCESS_CODE_REDEEMED', 'VOUCHER_APPLIED'],
         },
-        orderBy: { createdAt: 'desc' },
-        take: 2500,
-        select: {
-          id: true,
-          orderId: true,
-          grossAmount: true,
-          paymentType: true,
-          transactionStatus: true,
-          sessionId: true,
-          createdAt: true,
-          settlementTime: true,
-          session: {
-            select: {
-              basePrice: true,
-              additionalPrints: true,
-              kioskId: true,
-              package: { select: { name: true } },
-              accessCode: { select: { code: true, customerNote: true, cashierName: true } },
-              kiosk: { select: { partnerId: true, code: true, name: true, partner: { select: { name: true } } } },
-            },
-          },
-        },
-      });
+      };
+      if (start || end) {
+        const createdAt: Record<string, Date> = {};
+        // Beri buffer 1 hari untuk toleransi settlement tertunda
+        if (start) createdAt.gte = new Date(start.getTime() - 24 * 3600 * 1000);
+        if (end) createdAt.lte = new Date(end.getTime() + 24 * 3600 * 1000);
+        where.createdAt = createdAt;
+      }
 
       const auditLogs = await this.prisma.auditLog.findMany({
-        where: {
-          action: {
-            in: ['CASH_PAYMENT_CONFIRMED', 'ACCESS_CODE_REDEEMED', 'VOUCHER_APPLIED'],
-          },
-        },
+        where,
         orderBy: { createdAt: 'desc' },
-        take: 500,
+        take: start || end ? 500 : 1000,
         select: { details: true },
       });
 
-      return { payments, auditLogs };
+      const auditMap = new Map<string, any>();
+      for (const log of auditLogs) {
+        if (log.details && typeof log.details === 'object') {
+          const d = log.details as any;
+          if (d.orderId) auditMap.set(d.orderId, { ...d, ...(auditMap.get(d.orderId) || {}) });
+          if (d.sessionId) auditMap.set(d.sessionId, { ...d, ...(auditMap.get(d.sessionId) || {}) });
+          if (d.code) auditMap.set(d.code, { ...d, ...(auditMap.get(d.code) || {}) });
+        }
+      }
+      return auditMap;
     })();
 
-    baseDataCache = { expiresAt: now + BASE_DATA_TTL_MS, promise };
+    if (auditCache.size >= 24) {
+      const firstKey = auditCache.keys().next().value;
+      if (firstKey !== undefined) auditCache.delete(firstKey);
+    }
+    auditCache.set(cacheKey, { expiresAt: now + AUDIT_CACHE_TTL_MS, promise });
     promise.catch(() => {
-      baseDataCache = null;
+      auditCache.delete(cacheKey);
     });
     return promise;
   }
 
+  private mapPaymentToCategorized(
+    p: any,
+    auditMap: Map<string, any>,
+    todayStart: Date,
+    todayEnd: Date
+  ): CategorizedTransactionItem {
+    const isExtra = p.orderId.includes('-EXT-') || p.orderId.includes('-EXTPASS-');
+    const isPromoFree = p.paymentType === 'promo_free';
+    const isCashCode =
+      !isPromoFree &&
+      (p.paymentType === 'cash_access_code' ||
+        p.paymentType === 'access_code' ||
+        p.orderId.startsWith('CASH-CODE-') ||
+        (Boolean(p.session?.accessCode) && !isExtra && p.paymentType !== 'cash' && p.paymentType !== 'qris'));
+    const isCashDesk = p.paymentType === 'cash' && !isCashCode && !isPromoFree;
+
+    const audit = auditMap.get(p.orderId) || auditMap.get(p.sessionId);
+    const voucherCode: string | null = audit?.voucherCode ? String(audit.voucherCode) : null;
+    let basePrice = p.session?.basePrice || (isPromoFree ? 0 : p.grossAmount);
+    let discountAmount = 0;
+
+    if (!isExtra && audit?.discountAmount) {
+      discountAmount = Number(audit.discountAmount);
+      if (basePrice <= p.grossAmount) {
+        basePrice = p.grossAmount + discountAmount;
+      }
+    } else if (!isExtra && basePrice > p.grossAmount) {
+      discountAmount = basePrice - p.grossAmount;
+    }
+
+    const hasVoucher = discountAmount > 0 || isPromoFree;
+
+    let category: TransactionCategory = 'QRIS';
+    let categoryLabel = 'QRIS (DOKU)';
+    let categoryBadgeColor: 'indigo' | 'emerald' | 'amber' | 'cyan' | 'rose' = 'indigo';
+
+    if (isExtra) {
+      category = 'EXTRA_PRINTS';
+      categoryLabel = 'Cetak Tambahan';
+      categoryBadgeColor = 'cyan';
+    } else if (isPromoFree) {
+      category = 'VOUCHER_PROMO';
+      categoryLabel = 'Voucher Promo 100%';
+      categoryBadgeColor = 'rose';
+    } else if (isCashCode) {
+      category = 'CASH_PASSCODE';
+      categoryLabel = 'Kode Akses (PASS)';
+      categoryBadgeColor = 'amber';
+    } else if (isCashDesk) {
+      category = 'CASH_DESK';
+      categoryLabel = 'Tunai Kasir Desk';
+      categoryBadgeColor = 'emerald';
+    }
+
+    let status: TransactionStatus = 'PENDING';
+    let statusLabel = 'Menunggu Pembayaran';
+    if (p.transactionStatus === 'settlement') {
+      status = 'SETTLEMENT';
+      statusLabel = 'Lunas / Berhasil';
+    } else if (p.transactionStatus === 'expire') {
+      status = 'EXPIRED';
+      statusLabel = 'Kedaluwarsa';
+    } else if (['cancel', 'deny', 'refund'].includes(p.transactionStatus)) {
+      status = 'CANCELLED';
+      statusLabel = 'Dibatalkan';
+    }
+
+    let cashierName = isCashDesk ? audit?.cashierName || audit?.operatorId || 'Petugas Kasir Booth' : undefined;
+    let accessCode = p.session?.accessCode?.code;
+    const customerNote = p.session?.accessCode?.customerNote || audit?.note || undefined;
+
+    if (isCashCode) {
+      accessCode = p.session?.accessCode?.code || (audit?.code ? String(audit.code) : undefined);
+      cashierName = p.session?.accessCode?.cashierName || audit?.cashierName || 'Owner Remote';
+    }
+
+    const pkgName = isExtra
+      ? `Tambahan Cetak (${p.session?.additionalPrints || 1} Lembar)`
+      : p.session?.package?.name || (p.session as any)?.packageName || 'Sesi Foto Booth';
+
+    const effectiveDate = p.settlementTime ? new Date(p.settlementTime) : new Date(p.createdAt);
+    const isToday = effectiveDate >= todayStart && effectiveDate <= todayEnd;
+
+    return {
+      id: p.id,
+      orderId: p.orderId,
+      category,
+      categoryLabel,
+      categoryBadgeColor,
+      grossAmount: p.grossAmount,
+      baseAmount: basePrice,
+      discountAmount,
+      voucherCode,
+      hasVoucher,
+      status,
+      statusLabel,
+      isSettled: status === 'SETTLEMENT',
+      paymentType: p.paymentType,
+      sessionId: p.sessionId,
+      sessionCode: formatSessionCode(p.sessionId),
+      packageName: pkgName,
+      itemType: isExtra ? 'EXTRA_PRINT' : 'PACKAGE',
+      extraPrintsCount: p.session?.additionalPrints || (isExtra ? 1 : 0),
+      cashierName,
+      accessCode,
+      customerNote,
+      partnerId: p.session?.kiosk?.partnerId || null,
+      partnerName: p.session?.kiosk?.partner?.name || (p.session?.kiosk ? 'Minja Pusat' : null),
+      kioskId: p.session?.kioskId || null,
+      kioskCode: p.session?.kiosk?.code || null,
+      kioskName: p.session?.kiosk?.name || null,
+      createdAt: effectiveDate.toISOString(),
+      settlementTime: p.settlementTime ? p.settlementTime.toISOString() : null,
+      isToday,
+    };
+  }
+
   /**
-   * Mengambil daftar transaksi terklasifikasi dengan engine filter multi-kategori dan filter tanggal
+   * Memfilter transaksi terklasifikasi dengan predicate SQL yang ketat (bukan tarik 10.000 baris all-time).
    */
-  async getCategorizedTransactions(filters?: TransactionQueryFilters): Promise<{
-    items: CategorizedTransactionItem[];
-    total: number;
-    limit: number;
-    offset: number;
-    page: number;
-    totalPages: number;
-  }> {
-    const limit = filters?.limit && filters.limit > 0 ? Math.min(200, filters.limit) : 50;
-    const page = filters?.page && filters.page > 0 ? filters.page : 1;
-    const offset = filters?.offset !== undefined && filters.offset >= 0 ? filters.offset : (page - 1) * limit;
+  private async getFilteredCategorized(
+    filters?: TransactionQueryFilters,
+    maxRows = 3000
+  ): Promise<CategorizedTransactionItem[]> {
+    const { start, end } = this.resolveFilterDateBounds(filters);
+    const where = this.buildCommercialWhere(filters, { start, end });
 
-    // Ambil data dasar (pembayaran + audit log) via cache bersama 15 detik.
-    // Sebelumnya: SELURUH pembayaran sepanjang masa + include penuh + 500 audit log diambil di SETIAP panggilan
-    // (list + summary = 2x per polling 8 detik per tab Owner/Partner) → pemborosan egress Supabase.
-    const { payments, auditLogs } = await this.loadBaseData();
+    const [payments, auditMap] = await Promise.all([
+      this.prisma.payment.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: maxRows,
+        select: this.getPaymentSelect(),
+      }),
+      this.loadScopedAuditMap(start, end),
+    ]);
 
-    const auditMap = new Map<string, any>();
-    for (const log of auditLogs) {
-      if (log.details && typeof log.details === 'object') {
-        const d = log.details as any;
-        if (d.orderId) auditMap.set(d.orderId, d);
-        if (d.sessionId) auditMap.set(d.sessionId, d);
-        if (d.code) auditMap.set(d.code, d);
-      }
-    }
+    const { rangeStart: todayStart, rangeEnd: todayEnd } = calculateWibDateRange('today');
+    let filtered = payments.map((p) => this.mapPaymentToCategorized(p, auditMap, todayStart, todayEnd));
 
-    const { rangeStart: todayStart } = calculateWibDateRange('today');
-
-    // Proses klasifikasi setiap record
-    const allCategorized: CategorizedTransactionItem[] = payments.map((p) => {
-      const isExtra = p.orderId.includes('-EXT-');
-      const isCashCode = p.paymentType === 'cash_access_code' || p.orderId.startsWith('CASH-CODE-') || Boolean(p.session?.accessCode);
-      const isCashDesk = p.paymentType === 'cash' && !isCashCode;
-
-      // Hitung diskon voucher
-      let discountAmount = 0;
-      let voucherCode: string | null = null;
-      const basePrice = p.session?.basePrice || p.grossAmount;
-      if (basePrice > p.grossAmount && !isExtra) {
-        discountAmount = basePrice - p.grossAmount;
-      }
-
-      // Cek audit log untuk voucher
-      const audit = auditMap.get(p.orderId) || auditMap.get(p.sessionId);
-      if (audit?.voucherCode) {
-        voucherCode = audit.voucherCode;
-        if (audit.discountAmount) discountAmount = Number(audit.discountAmount);
-      }
-
-      const hasVoucher = discountAmount > 0;
-
-      // Klasifikasi Kategori
-      let category: TransactionCategory = 'QRIS_MIDTRANS';
-      let categoryLabel = 'QRIS Midtrans';
-      let categoryBadgeColor: 'indigo' | 'emerald' | 'amber' | 'cyan' | 'rose' = 'indigo';
-
-      if (isExtra) {
-        category = 'EXTRA_PRINTS';
-        categoryLabel = 'Cetak Tambahan';
-        categoryBadgeColor = 'cyan';
-      } else if (isCashCode) {
-        category = 'CASH_PASSCODE';
-        categoryLabel = 'Kode Akses (PASS)';
-        categoryBadgeColor = 'amber';
-      } else if (isCashDesk) {
-        category = 'CASH_DESK';
-        categoryLabel = 'Tunai Kasir Desk';
-        categoryBadgeColor = 'emerald';
-      } else if (hasVoucher) {
-        // Diskon voucher dapat ditandai
-        category = 'QRIS_MIDTRANS';
-        categoryLabel = 'QRIS Midtrans';
-        categoryBadgeColor = 'indigo';
-      }
-
-      // Klasifikasi Status
-      let status: TransactionStatus = 'PENDING';
-      let statusLabel = 'Menunggu Pembayaran';
-      if (p.transactionStatus === 'settlement') {
-        status = 'SETTLEMENT';
-        statusLabel = 'Lunas / Berhasil';
-      } else if (p.transactionStatus === 'expire') {
-        status = 'EXPIRED';
-        statusLabel = 'Kedaluwarsa';
-      } else if (['cancel', 'deny', 'refund'].includes(p.transactionStatus)) {
-        status = 'CANCELLED';
-        statusLabel = 'Dibatalkan';
-      }
-
-      // Kasir & Operator Context
-      let cashierName = isCashDesk ? (audit?.operatorId || 'Petugas Kasir Booth') : undefined;
-      let accessCode = p.session?.accessCode?.code;
-      let customerNote = p.session?.accessCode?.customerNote || audit?.note || undefined;
-
-      if (isCashCode) {
-        accessCode = p.session?.accessCode?.code || (audit?.code ? String(audit.code) : undefined);
-        cashierName = p.session?.accessCode?.cashierName || audit?.cashierName || 'Owner Remote';
-      }
-
-      const pkgName = isExtra
-        ? `Tambahan Cetak (${p.session?.additionalPrints || 1} Lembar)`
-        : p.session?.package?.name || 'Paket Foto Studio';
-
-      const createdDate = new Date(p.createdAt);
-      const isToday = createdDate >= todayStart;
-
-      return {
-        id: p.id,
-        orderId: p.orderId,
-        category,
-        categoryLabel,
-        categoryBadgeColor,
-        grossAmount: p.grossAmount,
-        baseAmount: basePrice,
-        discountAmount,
-        voucherCode,
-        hasVoucher,
-        status,
-        statusLabel,
-        isSettled: status === 'SETTLEMENT',
-        paymentType: p.paymentType,
-        sessionId: p.sessionId,
-        sessionCode: formatSessionCode(p.sessionId),
-        packageName: pkgName,
-        itemType: isExtra ? 'EXTRA_PRINT' : 'PACKAGE',
-        extraPrintsCount: p.session?.additionalPrints || (isExtra ? 1 : 0),
-        cashierName,
-        accessCode,
-        customerNote,
-        partnerId: p.session?.kiosk?.partnerId || null,
-        partnerName: p.session?.kiosk?.partner?.name || (p.session?.kiosk ? 'Minja Pusat' : null),
-        kioskId: p.session?.kioskId || null,
-        kioskCode: p.session?.kiosk?.code || null,
-        kioskName: p.session?.kiosk?.name || null,
-        createdAt: p.createdAt.toISOString(),
-        settlementTime: p.settlementTime ? p.settlementTime.toISOString() : null,
-        isToday,
-      };
-    });
-
-    // Filtering Engine
-    let filtered = allCategorized;
-
-    // Filter Mitra
-    if (filters?.partnerId && filters.partnerId !== 'ALL') {
-      filtered = filtered.filter((t) => t.partnerId === filters.partnerId);
-    }
-
-    // Filter Booth
-    if (filters?.kioskId && filters.kioskId !== 'ALL') {
-      filtered = filtered.filter((t) => t.kioskId === filters.kioskId);
-    }
-
-    // Filter Kategori
     if (filters?.category && filters.category !== 'ALL') {
       if (filters.category === 'VOUCHER_PROMO') {
-        filtered = filtered.filter((t) => t.hasVoucher);
+        filtered = filtered.filter((t) => t.hasVoucher || t.category === 'VOUCHER_PROMO');
       } else {
         filtered = filtered.filter((t) => t.category === filters.category);
       }
     }
 
-    // Filter Status
-    if (filters?.status && filters.status !== 'ALL') {
-      filtered = filtered.filter((t) => t.status === filters.status);
-    }
-
-    // Filter Tanggal Multi-Mode Presisi WIB (UTC+7): 'today' | 'monthly' | 'custom' | 'all'
-    if (filters?.dateMode === 'today' || filters?.isTodayOnly) {
-      const { rangeStart: start, rangeEnd: end } = filters?.selectedDate
-        ? calculateWibDateRange('custom', filters.selectedDate, filters.selectedDate)
-        : calculateWibDateRange('today');
-      filtered = filtered.filter((t) => {
-        const d = new Date(t.createdAt);
-        return d >= start && d <= end;
-      });
-    } else if (filters?.dateMode === 'monthly' || filters?.selectedMonth) {
-      if (filters?.selectedMonth) {
-        const parts = filters.selectedMonth.split('-').map(Number);
-        const y = parts[0] ?? new Date().getFullYear();
-        const m = parts[1] ?? (new Date().getMonth() + 1);
-        const start = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0) - 7 * 3600 * 1000);
-        const end = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999) - 7 * 3600 * 1000);
-        filtered = filtered.filter((t) => {
-          const d = new Date(t.createdAt);
-          return d >= start && d <= end;
-        });
-      } else {
-        const { rangeStart: start, rangeEnd: end } = calculateWibDateRange('this_month');
-        filtered = filtered.filter((t) => {
-          const d = new Date(t.createdAt);
-          return d >= start && d <= end;
-        });
-      }
-    } else if (filters?.dateMode === 'custom' || filters?.startDate || filters?.endDate) {
-      if (filters?.startDate && filters?.endDate) {
-        const { rangeStart: start, rangeEnd: end } = calculateWibDateRange('custom', filters.startDate, filters.endDate);
-        filtered = filtered.filter((t) => {
-          const d = new Date(t.createdAt);
-          return d >= start && d <= end;
-        });
-      } else {
-        if (filters?.startDate) {
-          const { rangeStart: start } = calculateWibDateRange('custom', filters.startDate, filters.startDate);
-          filtered = filtered.filter((t) => new Date(t.createdAt) >= start);
-        }
-        if (filters?.endDate) {
-          const { rangeEnd: end } = calculateWibDateRange('custom', filters.endDate, filters.endDate);
-          filtered = filtered.filter((t) => new Date(t.createdAt) <= end);
-        }
-      }
-    }
-
-    // Filter Pencarian Teks
     if (filters?.search && filters.search.trim()) {
       const q = filters.search.trim().toLowerCase();
       filtered = filtered.filter((t) => {
@@ -433,6 +537,56 @@ export class TransactionEngineService {
       });
     }
 
+    return filtered;
+  }
+
+  /**
+   * Mengambil daftar transaksi terklasifikasi dengan pagination langsung di PostgreSQL (fast path) untuk menekan egress.
+   */
+  async getCategorizedTransactions(filters?: TransactionQueryFilters): Promise<{
+    items: CategorizedTransactionItem[];
+    total: number;
+    limit: number;
+    offset: number;
+    page: number;
+    totalPages: number;
+  }> {
+    const limit = filters?.limit && filters.limit > 0 ? Math.min(200, filters.limit) : 50;
+    const page = filters?.page && filters.page > 0 ? filters.page : 1;
+    const offset = filters?.offset !== undefined && filters.offset >= 0 ? filters.offset : (page - 1) * limit;
+
+    const needsInMemoryFilter = Boolean(
+      (filters?.category && filters.category !== 'ALL') || (filters?.search && filters.search.trim())
+    );
+
+    // Fast path SQL pagination: hanya tarik tepat `limit` baris (mis. 20–50 baris) dari Supabase!
+    if (!needsInMemoryFilter && typeof this.prisma.payment.count === 'function') {
+      const { start, end } = this.resolveFilterDateBounds(filters);
+      const where = this.buildCommercialWhere(filters, { start, end });
+      const [total, payments, auditMap] = await Promise.all([
+        this.prisma.payment.count({ where }),
+        this.prisma.payment.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          skip: offset,
+          take: limit,
+          select: this.getPaymentSelect(),
+        }),
+        this.loadScopedAuditMap(start, end),
+      ]);
+      const { rangeStart: todayStart, rangeEnd: todayEnd } = calculateWibDateRange('today');
+      const items = payments.map((p) => this.mapPaymentToCategorized(p, auditMap, todayStart, todayEnd));
+      return {
+        items,
+        total,
+        limit,
+        offset,
+        page,
+        totalPages: Math.ceil(total / limit) || 1,
+      };
+    }
+
+    const filtered = await this.getFilteredCategorized(filters, 3000);
     const total = filtered.length;
     const paginated = filtered.slice(offset, offset + limit);
     const totalPages = Math.ceil(total / limit) || 1;
@@ -448,78 +602,117 @@ export class TransactionEngineService {
   }
 
   /**
-   * Menghasilkan ringkasan metrik finansial terinci per kategori dan periode
+   * Menghasilkan ringkasan metrik finansial via SQL aggregate + cache 60 detik per kunci filter (hemat egress ~95%).
    */
   async getTransactionSummary(filters?: TransactionQueryFilters): Promise<TransactionSummaryDto> {
-    const { items: all } = await this.getCategorizedTransactions({ limit: 10000 });
-    const settledAll = all.filter((t) => t.isSettled);
-
-    const totalGrossRevenue = settledAll.reduce((acc, curr) => acc + curr.grossAmount, 0);
-    const totalTransactions = settledAll.length;
-
-    // Hari Ini
-    const todaySettled = settledAll.filter((t) => t.isToday);
-    const todayGrossRevenue = todaySettled.reduce((acc, curr) => acc + curr.grossAmount, 0);
-    const todayTransactionsCount = todaySettled.length;
-
-    // Bulan Ini (Current Month WIB UTC+7)
-    const now = new Date();
-    const { rangeStart: currentMonthStart, rangeEnd: currentMonthEnd } = calculateWibDateRange('this_month');
-    const monthlySettled = settledAll.filter((t) => {
-      const d = new Date(t.createdAt);
-      return d >= currentMonthStart && d <= currentMonthEnd;
+    const cacheKey = JSON.stringify({
+      partnerId: filters?.partnerId || 'ALL',
+      kioskId: filters?.kioskId || 'ALL',
+      dateMode: filters?.dateMode || (filters?.isTodayOnly ? 'today' : 'all'),
+      selectedDate: filters?.selectedDate || '',
+      selectedMonth: filters?.selectedMonth || '',
+      startDate: filters?.startDate || '',
+      endDate: filters?.endDate || '',
     });
-    const monthlyGrossRevenue = monthlySettled.reduce((acc, curr) => acc + curr.grossAmount, 0);
-    const monthlyTransactionsCount = monthlySettled.length;
 
-    // Periode Terpilih Berdasarkan Filter (Harian, Bulanan, Custom, atau Semua)
-    let periodSettled = settledAll;
-    let periodLabel = 'Semua Waktu';
-
-    if (filters?.dateMode === 'today' || filters?.isTodayOnly) {
-      const targetDate = filters?.selectedDate ? new Date(filters.selectedDate) : new Date();
-      const start = new Date(targetDate);
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(targetDate);
-      end.setHours(23, 59, 59, 999);
-      periodSettled = settledAll.filter((t) => {
-        const d = new Date(t.createdAt);
-        return d >= start && d <= end;
-      });
-      periodLabel = `Harian (${targetDate.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })})`;
-    } else if (filters?.dateMode === 'monthly' || filters?.selectedMonth) {
-      const monthStr = filters?.selectedMonth || now.toISOString().slice(0, 7);
-      const parts = monthStr.split('-').map(Number);
-      const y = parts[0] ?? now.getFullYear();
-      const m = parts[1] ?? (now.getMonth() + 1);
-      const start = new Date(y, m - 1, 1, 0, 0, 0, 0);
-      const end = new Date(y, m, 0, 23, 59, 59, 999);
-      periodSettled = settledAll.filter((t) => {
-        const d = new Date(t.createdAt);
-        return d >= start && d <= end;
-      });
-      const monthName = start.toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
-      periodLabel = `Bulan ${monthName}`;
-    } else if (filters?.dateMode === 'custom' || filters?.startDate || filters?.endDate) {
-      if (filters?.startDate) {
-        const start = new Date(filters.startDate);
-        start.setHours(0, 0, 0, 0);
-        periodSettled = periodSettled.filter((t) => new Date(t.createdAt) >= start);
-      }
-      if (filters?.endDate) {
-        const end = new Date(filters.endDate);
-        end.setHours(23, 59, 59, 999);
-        periodSettled = periodSettled.filter((t) => new Date(t.createdAt) <= end);
-      }
-      const s = filters?.startDate ? new Date(filters.startDate).toLocaleDateString('id-ID', { day: 'numeric', month: 'short' }) : 'Awal';
-      const e = filters?.endDate ? new Date(filters.endDate).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Hari Ini';
-      periodLabel = `Rentang (${s} - ${e})`;
+    const now = Date.now();
+    const cached = summaryCache.get(cacheKey);
+    if (cached && now < cached.expiresAt) {
+      return cached.promise;
     }
 
-    const periodGrossRevenue = periodSettled.reduce((acc, curr) => acc + curr.grossAmount, 0);
-    const periodTransactionsCount = periodSettled.length;
+    const promise = this.computeTransactionSummary(filters);
+    if (summaryCache.size >= MAX_SUMMARY_CACHE_ENTRIES) {
+      const oldestKey = summaryCache.keys().next().value;
+      if (oldestKey !== undefined) summaryCache.delete(oldestKey);
+    }
+    summaryCache.set(cacheKey, { expiresAt: now + SUMMARY_CACHE_TTL_MS, promise });
+    promise.catch(() => {
+      summaryCache.delete(cacheKey);
+    });
+    return promise;
+  }
 
-    // Breakdown per kategori dari data periode terpilih
+  private async computeTransactionSummary(filters?: TransactionQueryFilters): Promise<TransactionSummaryDto> {
+    const baseScope: TransactionQueryFilters = {
+      partnerId: filters?.partnerId,
+      kioskId: filters?.kioskId,
+    };
+    const { rangeStart: todayStart, rangeEnd: todayEnd } = calculateWibDateRange('today');
+    const { rangeStart: monthStart, rangeEnd: monthEnd } = calculateWibDateRange('this_month');
+    const { start: periodStart, end: periodEnd, periodLabel } = this.resolveFilterDateBounds(filters);
+
+    const whereAllSettled = this.buildCommercialWhere(baseScope, { settledOnly: true });
+    const whereAllPaid = { AND: [whereAllSettled, { grossAmount: { gt: 0 } }] };
+    const whereTodayPaid = {
+      AND: [this.buildCommercialWhere(baseScope, { start: todayStart, end: todayEnd, settledOnly: true }), { grossAmount: { gt: 0 } }],
+    };
+    const whereMonthPaid = {
+      AND: [this.buildCommercialWhere(baseScope, { start: monthStart, end: monthEnd, settledOnly: true }), { grossAmount: { gt: 0 } }],
+    };
+    const wherePeriodSettled = this.buildCommercialWhere(baseScope, {
+      start: periodStart,
+      end: periodEnd,
+      settledOnly: true,
+    });
+
+    // 1. Hitung total All-Time, Hari Ini, & Bulan Ini via SQL AGGREGATE (~100 bytes alih-alih menarik 10.000 baris!)
+    const [allAgg, todayAgg, monthAgg, periodPaymentsRaw, auditMap] = await Promise.all([
+      this.prisma.payment.aggregate({
+        where: whereAllPaid,
+        _sum: { grossAmount: true },
+        _count: { id: true },
+      }),
+      this.prisma.payment.aggregate({
+        where: whereTodayPaid,
+        _sum: { grossAmount: true },
+        _count: { id: true },
+      }),
+      this.prisma.payment.aggregate({
+        where: whereMonthPaid,
+        _sum: { grossAmount: true },
+        _count: { id: true },
+      }),
+      // 2. Hanya tarik baris minimal untuk periode aktif (hari ini / bulan terpilih / rentang kustom)
+      this.prisma.payment.findMany({
+        where: wherePeriodSettled,
+        orderBy: { createdAt: 'desc' },
+        take: periodStart || periodEnd ? 5000 : 3000,
+        select: {
+          id: true,
+          orderId: true,
+          grossAmount: true,
+          paymentType: true,
+          transactionStatus: true,
+          sessionId: true,
+          createdAt: true,
+          settlementTime: true,
+          session: {
+            select: {
+              basePrice: true,
+              additionalPrints: true,
+              accessCode: { select: { code: true } },
+            },
+          },
+        },
+      }),
+      this.loadScopedAuditMap(periodStart, periodEnd),
+    ]);
+
+    const totalGrossRevenue = Number(allAgg._sum.grossAmount || 0);
+    const totalTransactions = Number(allAgg._count.id || 0);
+    const todayGrossRevenue = Number(todayAgg._sum.grossAmount || 0);
+    const todayTransactionsCount = Number(todayAgg._count.id || 0);
+    const monthlyGrossRevenue = Number(monthAgg._sum.grossAmount || 0);
+    const monthlyTransactionsCount = Number(monthAgg._count.id || 0);
+
+    const periodSettled = periodPaymentsRaw.map((p) =>
+      this.mapPaymentToCategorized(p, auditMap, todayStart, todayEnd)
+    );
+
+    const periodGrossRevenue = periodSettled.reduce((acc, curr) => acc + curr.grossAmount, 0);
+    const periodTransactionsCount = periodSettled.filter((t) => t.grossAmount > 0).length;
+
     let qrisCount = 0;
     let qrisRevenue = 0;
     let cashDeskCount = 0;
@@ -533,7 +726,7 @@ export class TransactionEngineService {
     let totalDiscountGiven = 0;
 
     for (const t of periodSettled) {
-      if (t.category === 'QRIS_MIDTRANS') {
+      if (t.category === 'QRIS') {
         qrisCount++;
         qrisRevenue += t.grossAmount;
       } else if (t.category === 'CASH_DESK') {
@@ -605,7 +798,7 @@ export class TransactionEngineService {
    * Ekspor data transaksi terklasifikasi ke format CSV komprehensif
    */
   async exportTransactionsCsv(filters?: TransactionQueryFilters): Promise<string> {
-    const { items } = await this.getCategorizedTransactions({ ...filters, limit: 10000, offset: 0 });
+    const items = await this.getFilteredCategorized(filters);
 
     const header = [
       'Waktu Transaksi',
@@ -645,11 +838,9 @@ export class TransactionEngineService {
       t.customerNote || '-',
     ]);
 
-    const escapeCsv = (val: any) => `"${String(val).replace(/"/g, '""')}"`;
-
     const csvContent = [
-      header.map(escapeCsv).join(','),
-      ...rows.map((row) => row.map(escapeCsv).join(',')),
+      header.map(escapeCsvCell).join(','),
+      ...rows.map((row) => row.map(escapeCsvCell).join(',')),
     ].join('\r\n');
 
     return csvContent;

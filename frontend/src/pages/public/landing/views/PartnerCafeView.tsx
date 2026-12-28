@@ -17,12 +17,12 @@ export const PartnerCafeView: React.FC<PartnerCafeViewProps> = ({ t, whatsappUrl
       <div className="mb-6 flex items-center justify-between">
         <button
           onClick={onBackToHome}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all cursor-pointer shadow-xs active:scale-95"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all cursor-pointer shadow-sm active:scale-95"
         >
           <span className="material-symbols-outlined text-[18px]">arrow_back</span>
           <span>{t.partner_back_btn}</span>
         </button>
-        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#E5DFD5] shadow-xs text-xs text-[#635F59] font-['JetBrains_Mono']">
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#E5DFD5] shadow-sm text-xs text-[#635F59] font-['JetBrains_Mono']">
           <span className="w-1.5 h-1.5 rounded-full bg-[#3A7D5C] animate-pulse" />
           <span>{t.partner_badge_top}</span>
         </div>
@@ -46,7 +46,7 @@ export const PartnerCafeView: React.FC<PartnerCafeViewProps> = ({ t, whatsappUrl
               {t.partner_hero_desc}
             </p>
 
-            <div className="pt-2 flex flex-wrap items-center gap-4">
+            <div className="pt-2 flex flex-wrap items-center gap-3">
               <a
                 className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-full text-white text-[13px] font-medium bg-[#1F2022] hover:bg-[#162d4c] transition-all shadow-md active:scale-95"
                 href={whatsappUrl}
@@ -56,9 +56,21 @@ export const PartnerCafeView: React.FC<PartnerCafeViewProps> = ({ t, whatsappUrl
                 <span>{t.partner_cta_apply}</span>
                 <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
               </a>
+              <a
+                className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-full bg-white hover:bg-[#F5F3EE] text-[#141312] text-[13px] font-semibold border border-[#E5DFD5] transition-all shadow-sm"
+                href={
+                  typeof window !== 'undefined' &&
+                  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+                    ? '/partner'
+                    : 'https://rich.minja.my.id/partner'
+                }
+              >
+                <span className="material-symbols-outlined text-[17px] text-[#4648D4]">login</span>
+                <span>{t.nav_home === 'Beranda' ? 'Login Portal Mitra' : 'Partner Portal Login'}</span>
+              </a>
               <button
                 onClick={onBackToHome}
-                className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-[13px] font-medium border border-[#E5DFD5] transition-all cursor-pointer"
+                className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-[13px] font-medium border border-[#E5DFD5] transition-all cursor-pointer"
               >
                 <span>{t.partner_cta_learn}</span>
               </button>
@@ -67,7 +79,9 @@ export const PartnerCafeView: React.FC<PartnerCafeViewProps> = ({ t, whatsappUrl
             {/* Quick Stat Pill */}
             <div className="pt-4 grid grid-cols-3 gap-3 border-t border-[#E5DFD5]/80">
               <div className="p-3 rounded-2xl bg-[#F7F5F0]">
-                <span className="font-['JetBrains_Mono'] text-xl font-bold text-[#141312]">38+</span>
+                <span className="font-['JetBrains_Mono'] text-lg sm:text-xl font-bold text-[#141312]">
+                  {t.nav_home === 'Beranda' ? 'Siap Pakai' : 'Turnkey'}
+                </span>
                 <span className="block text-[11px] text-[#635F59] mt-0.5">{t.partner_stat_spots}</span>
               </div>
               <div className="p-3 rounded-2xl bg-[#F7F5F0]">

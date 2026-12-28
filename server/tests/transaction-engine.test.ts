@@ -23,7 +23,10 @@ describe('Dedicated Transaction Engine (Categorized Transactions & Summary)', ()
     const loginRes = await app.inject({
       method: 'POST',
       url: '/api/admin/login',
-      payload: { pin: '123456' },
+      payload: {
+        username: process.env['TEST_ADMIN_USERNAME'] || 'admin',
+        password: process.env['TEST_ADMIN_PASSWORD'] || 'admin123',
+      },
     });
     const loginBody = JSON.parse(loginRes.body);
     adminToken = loginBody.data?.token || '';
@@ -59,14 +62,14 @@ describe('Dedicated Transaction Engine (Categorized Transactions & Summary)', ()
       expect(item).toHaveProperty('status');
       expect(item).toHaveProperty('isSettled');
       expect(item).toHaveProperty('itemType');
-      expect(['QRIS_MIDTRANS', 'CASH_DESK', 'CASH_PASSCODE', 'EXTRA_PRINTS', 'VOUCHER_PROMO']).toContain(item.category);
+      expect(['QRIS', 'CASH_DESK', 'CASH_PASSCODE', 'EXTRA_PRINTS', 'VOUCHER_PROMO']).toContain(item.category);
     }
   });
 
-  it('GET /api/owner/transactions?category=QRIS_MIDTRANS filters only QRIS transactions', async () => {
+  it('GET /api/owner/transactions?category=QRIS filters only QRIS transactions', async () => {
     const res = await app.inject({
       method: 'GET',
-      url: '/api/owner/transactions?category=QRIS_MIDTRANS',
+      url: '/api/owner/transactions?category=QRIS',
       headers: { Authorization: `Bearer ${adminToken}` },
     });
 
@@ -74,7 +77,7 @@ describe('Dedicated Transaction Engine (Categorized Transactions & Summary)', ()
     const body = JSON.parse(res.body);
     expect(body.success).toBe(true);
     for (const item of body.data.items) {
-      expect(item.category).toBe('QRIS_MIDTRANS');
+      expect(item.category).toBe('QRIS');
     }
   });
 

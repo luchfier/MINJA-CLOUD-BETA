@@ -1,18 +1,46 @@
 // src/services/settings.service.ts
-// Service pengelolaan konfigurasi & branding booth
-// Sesuai API_CONTRACT.md §3.2, §3.3
+// Service pengelolaan branding publik (Landing Page & Galeri Cloud) + helper penyimpanan logo fisik VPS
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PrismaClient } from '@prisma/client';
-import type { z } from 'zod';
-import type { updateSettingsSchema } from '../schemas/admin.schema.js';
-import { logAuditEvent } from './audit.service.js';
+import { AppError, ErrorCode } from '../types/common.types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BRANDING_DIR = path.resolve(__dirname, '../../storage/branding');
+const MAX_BRANDING_BYTES = 2 * 1024 * 1024; // Maksimum 2 MB setelah decode base64
+
+function detectSafeRasterImageExt(buffer: Buffer): 'png' | 'jpg' | 'webp' | null {
+  if (buffer.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'jpg';
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
+}
 
 export function ensureBrandingDir(): void {
   if (!fs.existsSync(BRANDING_DIR)) {
@@ -21,8 +49,9 @@ export function ensureBrandingDir(): void {
 }
 
 /**
- * Menyimpan file branding (logo / wallpaper) base64 ke file fisik di disk lokal (server/storage/branding/)
- * Mengurangi ukuran payload database & local storage dari megabytes menjadi URL singkat ~35 bytes
+ * Menyimpan file branding raster (PNG/JPEG/WebP) ke file fisik di disk lokal (server/storage/branding/).
+ * - Menolak SVG (anti Stored XSS same-origin) & memvalidasi magic bytes biner asli.
+ * - DILARANG fallback mengembalikan Base64 ke database Supabase (GEMINI.md Rule 8).
  */
 export async function persistBrandingFile(
   sourceUrl: string | null | undefined,
@@ -34,37 +63,58 @@ export async function persistBrandingFile(
   const trimmed = sourceUrl.trim();
   if (trimmed === '') return '';
 
-  // Jika bukan Data URL Base64 (misal: sudah berupa /storage/branding/... atau http://), pertahankan apa adanya
-  if (!trimmed.startsWith('data:image/')) {
+  const lower = trimmed.toLowerCase();
+
+  // Jika bukan Data URL (misal: sudah berupa /storage/branding/... atau https://...), validasi skema aman
+  if (!lower.startsWith('data:')) {
+    if (lower.startsWith('javascript:') || lower.startsWith('vbscript:')) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Skema URL gambar tidak diizinkan.');
+    }
     return trimmed;
+  }
+
+  const mimeMatch = /^data:image\/(png|jpeg|jpg|webp);base64,/i.exec(trimmed);
+  if (!mimeMatch) {
+    throw new AppError(
+      400,
+      ErrorCode.VALIDATION_ERROR,
+      'Format gambar tidak didukung. Hanya PNG, JPG, dan WebP yang diizinkan (SVG ditolak demi keamanan).'
+    );
+  }
+
+  const base64Data = trimmed.slice(mimeMatch[0].length);
+  const buffer = Buffer.from(base64Data, 'base64');
+
+  if (buffer.length === 0 || buffer.length > MAX_BRANDING_BYTES) {
+    throw new AppError(
+      400,
+      ErrorCode.VALIDATION_ERROR,
+      'Ukuran gambar branding melebihi batas maksimum 2 MB.'
+    );
+  }
+
+  const detectedExt = detectSafeRasterImageExt(buffer);
+  if (!detectedExt) {
+    throw new AppError(
+      400,
+      ErrorCode.VALIDATION_ERROR,
+      'Isi file gambar tidak valid atau korup. Pastikan file benar-benar berformat PNG, JPG, atau WebP.'
+    );
   }
 
   try {
     ensureBrandingDir();
-    const commaIdx = trimmed.indexOf(',');
-    if (commaIdx === -1) return trimmed;
-
-    const mimeMatch = trimmed.match(/^data:image\/([a-zA-Z0-9+]+);base64,/);
-    let ext = 'png';
-    const mime = mimeMatch?.[1]?.toLowerCase();
-    if (mime) {
-      if (mime === 'jpeg' || mime === 'jpg') ext = 'jpg';
-      else if (mime === 'webp') ext = 'webp';
-      else if (mime === 'svg+xml' || mime === 'svg') ext = 'svg';
-      else ext = 'png';
-    }
-
-    const base64Data = trimmed.slice(commaIdx + 1);
-    const buffer = Buffer.from(base64Data, 'base64');
-
-    const fileName = `${type}_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.${ext}`;
+    const fileName = `${type}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${detectedExt}`;
     const filePath = path.join(BRANDING_DIR, fileName);
-
     await fs.promises.writeFile(filePath, buffer);
     return `/storage/branding/${fileName}`;
   } catch (err) {
     console.warn(`[SettingsService] Gagal menyimpan file branding ${type}:`, err);
-    return trimmed;
+    throw new AppError(
+      500,
+      ErrorCode.INTERNAL_ERROR,
+      'Gagal menyimpan file gambar branding ke penyimpanan server. Silakan coba lagi.'
+    );
   }
 }
 
@@ -92,29 +142,6 @@ export async function cleanupOldBrandingFile(
   }
 }
 
-function parseKioskTheme(customCss: string | null | undefined): Record<string, any> {
-  if (!customCss || typeof customCss !== 'string') return {};
-  try {
-    const trimmed = customCss.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      const parsed = JSON.parse(trimmed);
-      // HARD GUARDRAIL: Buang semua aset binary/Base64 dan fitur audio kiosk lokal dari Cloud
-      const sanitized: Record<string, any> = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        if (k.startsWith('welcomeMusic')) continue; // BGM adalah fitur hardware lokal kiosk, BUKAN cloud
-        if (typeof v === 'string') {
-          if (v.startsWith('data:') || v.length > 2000) continue; // Dilarang keras simpan base64/binary di DB
-        }
-        sanitized[k] = v;
-      }
-      return sanitized;
-    }
-  } catch (err) {
-    console.warn('[SettingsService] Gagal parse customCss JSON:', err);
-  }
-  return {};
-}
-
 /**
  * Rekursif membersihkan payload JSON (pageBuilder, eventPackages, dsb.)
  * Menjamin database Supabase PostgreSQL ZERO binary dan zero Base64
@@ -123,7 +150,7 @@ export function sanitizeJsonPayload<T>(input: T): T {
   if (input === null || input === undefined) return input;
 
   if (typeof input === 'string') {
-    if (input.startsWith('data:') || input.length > 20000) {
+    if (input.trim().toLowerCase().startsWith('data:') || input.length > 20000) {
       return '' as unknown as T;
     }
     return input;
@@ -136,7 +163,7 @@ export function sanitizeJsonPayload<T>(input: T): T {
   if (typeof input === 'object') {
     const sanitizedObj: Record<string, any> = {};
     for (const [key, val] of Object.entries(input)) {
-      if (typeof val === 'string' && (val.startsWith('data:') || val.length > 20000)) {
+      if (typeof val === 'string' && (val.trim().toLowerCase().startsWith('data:') || val.length > 20000)) {
         continue;
       }
       sanitizedObj[key] = sanitizeJsonPayload(val);
@@ -147,12 +174,44 @@ export function sanitizeJsonPayload<T>(input: T): T {
   return input;
 }
 
-// In-Memory Cache untuk memangkas Egress Database Supabase (Port 5432)
+// In-Memory Cache untuk memangkas Egress Database Supabase (5 menit; langsung dibersihkan saat updateSettings)
 let cachedPublicSettings: any = null;
 let cachedPublicSettingsExpiry = 0;
-let cachedAllSettings: any = null;
-let cachedAllSettingsExpiry = 0;
-const CACHE_TTL_MS = 30_000; // 30 detik TTL
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+export interface CachedOperationalSettingsMeta {
+  boothName: string;
+  studioAddress: string;
+  galleryEnabled: boolean;
+  emailDeliveryEnabled: boolean;
+  livePhotoEnabled: boolean;
+  retentionHours: number;
+}
+
+let cachedOpMeta: CachedOperationalSettingsMeta | null = null;
+let cachedOpMetaExpiry = 0;
+
+export interface UpdateCloudSettingsInput {
+  boothName?: string;
+  brandTitle?: string;
+  welcomeText?: string;
+  primaryColor?: string;
+  secondaryColor?: string;
+  logoUrl?: string | null;
+  wallpaperUrl?: string | null;
+  whatsappNumber?: string | null;
+  instagramHandle?: string | null;
+  studioAddress?: string | null;
+  promoHeadline?: string | null;
+  promoSubheadline?: string | null;
+  eventPackages?: unknown;
+  pageBuilderLanding?: unknown;
+  pageBuilderGallery?: unknown;
+  customCss?: string | null;
+  emailDeliveryEnabled?: boolean;
+  galleryEnabled?: boolean;
+  livePhotoEnabled?: boolean;
+}
 
 export class SettingsService {
   constructor(private prisma: PrismaClient) {}
@@ -160,8 +219,56 @@ export class SettingsService {
   public static clearCache() {
     cachedPublicSettings = null;
     cachedPublicSettingsExpiry = 0;
-    cachedAllSettings = null;
-    cachedAllSettingsExpiry = 0;
+    cachedOpMeta = null;
+    cachedOpMetaExpiry = 0;
+  }
+
+  /**
+   * Cache ringan (5 menit) khusus metadata operasional (boothName, studioAddress, galleryEnabled, emailDeliveryEnabled)
+   * agar polling galeri / pengiriman email = 0 egress Supabase.
+   */
+  public static async getCachedOperationalMeta(prisma: PrismaClient): Promise<CachedOperationalSettingsMeta> {
+    const now = Date.now();
+    if (cachedOpMeta && now < cachedOpMetaExpiry) {
+      return cachedOpMeta;
+    }
+    try {
+      const row = await (prisma as any)?.settings?.findFirst?.({
+        select: {
+          boothName: true,
+          studioAddress: true,
+          galleryEnabled: true,
+          emailDeliveryEnabled: true,
+          livePhotoEnabled: true,
+          retentionHours: true,
+        },
+      });
+      const rawRetention = Number(row?.retentionHours);
+      const retentionHours =
+        Number.isFinite(rawRetention) && rawRetention >= 1
+          ? Math.min(168, Math.round(rawRetention))
+          : 48;
+      const meta: CachedOperationalSettingsMeta = {
+        boothName: row?.boothName?.trim() || 'Minja Photobooth',
+        studioAddress: row?.studioAddress?.trim() || 'Lokasi Booth Minja Studio',
+        galleryEnabled: row?.galleryEnabled !== false,
+        emailDeliveryEnabled: row?.emailDeliveryEnabled !== false,
+        livePhotoEnabled: row?.livePhotoEnabled !== false,
+        retentionHours,
+      };
+      cachedOpMeta = meta;
+      cachedOpMetaExpiry = now + CACHE_TTL_MS;
+      return meta;
+    } catch {
+      return {
+        boothName: 'Minja Photobooth',
+        studioAddress: 'Lokasi Booth Minja Studio',
+        galleryEnabled: true,
+        emailDeliveryEnabled: true,
+        livePhotoEnabled: true,
+        retentionHours: 48,
+      };
+    }
   }
 
   /**
@@ -205,7 +312,7 @@ export class SettingsService {
   }
 
   /**
-   * Konfigurasi publik untuk tampilan booth / pelanggan
+   * Konfigurasi publik untuk tampilan Landing Page & Galeri Cloud
    * GET /api/settings
    */
   async getPublicSettings() {
@@ -223,13 +330,9 @@ export class SettingsService {
       secondaryColor: true,
       logoUrl: true,
       wallpaperUrl: true,
-      attractVideoUrl: true,
-      maintenanceMode: true,
       emailDeliveryEnabled: true,
       galleryEnabled: true,
       livePhotoEnabled: true,
-      paymentTimeoutSeconds: true,
-      autoResetSeconds: true,
       whatsappNumber: true,
       instagramHandle: true,
       studioAddress: true,
@@ -246,7 +349,6 @@ export class SettingsService {
     });
 
     if (!settings) {
-      // Inisialisasi default jika belum ada
       settings = await this.prisma.settings.create({
         data: {
           boothName: 'MinjaPhotobooth',
@@ -259,9 +361,7 @@ export class SettingsService {
       });
     }
 
-    // Auto-migrasikan jika masih ada Base64 lama
     const activeSettings = await this.migrateLegacyBranding(settings);
-    const kioskTheme = parseKioskTheme(activeSettings.customCss);
 
     const result = {
       boothName: activeSettings.boothName,
@@ -274,13 +374,9 @@ export class SettingsService {
       accentColor: activeSettings.secondaryColor,
       logoUrl: activeSettings.logoUrl,
       wallpaperUrl: activeSettings.wallpaperUrl,
-      attractVideoUrl: activeSettings.attractVideoUrl,
-      maintenanceMode: activeSettings.maintenanceMode,
       emailDeliveryEnabled: activeSettings.emailDeliveryEnabled,
       galleryEnabled: activeSettings.galleryEnabled,
       livePhotoEnabled: activeSettings.livePhotoEnabled,
-      paymentTimeoutSeconds: activeSettings.paymentTimeoutSeconds,
-      autoResetSeconds: activeSettings.autoResetSeconds,
       whatsappNumber: activeSettings.whatsappNumber,
       instagramHandle: activeSettings.instagramHandle,
       studioAddress: activeSettings.studioAddress,
@@ -289,9 +385,9 @@ export class SettingsService {
       eventPackages: activeSettings.eventPackages,
       pageBuilderLanding: activeSettings.pageBuilderLanding,
       pageBuilderGallery: activeSettings.pageBuilderGallery,
-      customCss: activeSettings.customCss || '',
-      // Extended Kiosk Theme Configs
-      ...kioskTheme,
+      customCss: activeSettings.customCss && !activeSettings.customCss.trim().startsWith('{')
+        ? activeSettings.customCss
+        : '',
     };
 
     cachedPublicSettings = result;
@@ -300,229 +396,76 @@ export class SettingsService {
   }
 
   /**
-   * Seluruh konfigurasi sistem untuk Admin
-   * GET /api/admin/settings
+   * Memperbarui pengaturan branding & page builder Cloud oleh Super Admin.
+   * Menjaga aturan Zero-Base64 di PostgreSQL via penyimpanan file fisik /storage/branding/ + sanitasi JSON.
    */
-  async getAllSettings() {
-    const now = Date.now();
-    if (cachedAllSettings && now < cachedAllSettingsExpiry) {
-      return cachedAllSettings;
-    }
-
-    const adminSelect = {
-      id: true,
-      boothName: true,
-      brandTitle: true,
-      welcomeText: true,
-      primaryColor: true,
-      secondaryColor: true,
-      logoUrl: true,
-      wallpaperUrl: true,
-      attractVideoUrl: true,
-      whatsappNumber: true,
-      instagramHandle: true,
-      studioAddress: true,
-      promoHeadline: true,
-      promoSubheadline: true,
-      eventPackages: true,
-      pageBuilderLanding: true,
-      pageBuilderGallery: true,
-      customCss: true,
-      retentionHours: true,
-      maxSessionTimeoutSeconds: true,
-      paymentTimeoutSeconds: true,
-      autoResetSeconds: true,
-      maintenanceMode: true,
-      emailDeliveryEnabled: true,
-      galleryEnabled: true,
-      livePhotoEnabled: true,
-      updatedAt: true,
-    } as const;
-
-    let settings = await this.prisma.settings.findFirst({
-      select: adminSelect,
-    });
-
-    if (!settings) {
-      settings = await this.prisma.settings.create({
-        data: {},
-        select: adminSelect,
+  async updatePublicSettings(input: UpdateCloudSettingsInput) {
+    let existing = await this.prisma.settings.findFirst();
+    if (!existing) {
+      existing = await this.prisma.settings.create({
+        data: {
+          boothName: 'MinjaPhotobooth',
+          brandTitle: 'Minja Photobooth',
+          welcomeText: 'Selamat datang!',
+          primaryColor: '#6C5CE7',
+          secondaryColor: '#A29BFE',
+        },
       });
     }
 
-    // Auto-migrasikan jika masih ada Base64 lama
-    settings = await this.migrateLegacyBranding(settings);
-    const kioskTheme = parseKioskTheme(settings.customCss);
+    const data: Record<string, any> = {};
 
-    const result = {
-      ...settings,
-      tagline: settings.brandTitle,
-      welcomeHeadline: settings.welcomeText,
-      accentColor: settings.secondaryColor,
-      ...kioskTheme,
-    };
+    if (input.boothName !== undefined) data.boothName = input.boothName.trim();
+    if (input.brandTitle !== undefined) data.brandTitle = input.brandTitle.trim();
+    if (input.welcomeText !== undefined) data.welcomeText = input.welcomeText.trim();
+    if (input.primaryColor !== undefined) data.primaryColor = input.primaryColor.trim();
+    if (input.secondaryColor !== undefined) data.secondaryColor = input.secondaryColor.trim();
+    if (input.whatsappNumber !== undefined) data.whatsappNumber = input.whatsappNumber?.trim() || null;
+    if (input.instagramHandle !== undefined) data.instagramHandle = input.instagramHandle?.trim() || null;
+    if (input.studioAddress !== undefined) data.studioAddress = input.studioAddress?.trim() || null;
+    if (input.promoHeadline !== undefined) data.promoHeadline = input.promoHeadline?.trim() || null;
+    if (input.promoSubheadline !== undefined) data.promoSubheadline = input.promoSubheadline?.trim() || null;
+    if (input.emailDeliveryEnabled !== undefined) data.emailDeliveryEnabled = input.emailDeliveryEnabled;
+    if (input.galleryEnabled !== undefined) data.galleryEnabled = input.galleryEnabled;
+    if (input.livePhotoEnabled !== undefined) data.livePhotoEnabled = input.livePhotoEnabled;
 
-    cachedAllSettings = result;
-    cachedAllSettingsExpiry = now + CACHE_TTL_MS;
-    return result;
-  }
+    if (input.logoUrl !== undefined) {
+      const nextLogoUrl = await persistBrandingFile(input.logoUrl, 'logo');
+      data.logoUrl = nextLogoUrl || null;
+      await cleanupOldBrandingFile(existing.logoUrl, data.logoUrl);
+    }
 
-  /**
-   * Memperbarui konfigurasi sistem
-   * PUT /api/admin/settings
-   */
-  async updateSettings(
-    data: z.infer<typeof updateSettingsSchema>,
-    adminId?: string,
-    ipAddress?: string
-  ) {
-    SettingsService.clearCache();
+    if (input.wallpaperUrl !== undefined) {
+      const nextWallpaperUrl = await persistBrandingFile(input.wallpaperUrl, 'wallpaper');
+      data.wallpaperUrl = nextWallpaperUrl || null;
+      await cleanupOldBrandingFile(existing.wallpaperUrl, data.wallpaperUrl);
+    }
 
-    const updatePreSelect = {
-      id: true,
-      logoUrl: true,
-      wallpaperUrl: true,
-      customCss: true,
-    } as const;
+    if (input.eventPackages !== undefined) {
+      data.eventPackages = sanitizeJsonPayload(input.eventPackages);
+    }
 
-    let settings = await this.prisma.settings.findFirst({
-      select: updatePreSelect,
-    });
+    if (input.pageBuilderLanding !== undefined) {
+      data.pageBuilderLanding = sanitizeJsonPayload(input.pageBuilderLanding);
+    }
 
-    if (!settings) {
-      settings = await this.prisma.settings.create({
-        data: {},
-        select: updatePreSelect,
+    if (input.pageBuilderGallery !== undefined) {
+      data.pageBuilderGallery = sanitizeJsonPayload(input.pageBuilderGallery);
+    }
+
+    if (input.customCss !== undefined) {
+      // Custom CSS mentah dinonaktifkan demi mencegah injeksi CSS / eksfiltrasi data pada domain publik
+      data.customCss = '';
+    }
+
+    if (Object.keys(data).length > 0) {
+      await this.prisma.settings.update({
+        where: { id: existing.id },
+        data,
       });
     }
 
-    const sanitizedData: any = { ...data };
-
-    // Normalisasi sinonim field frontend
-    if (sanitizedData.tagline !== undefined && sanitizedData.brandTitle === undefined) {
-      sanitizedData.brandTitle = sanitizedData.tagline;
-    }
-    if (sanitizedData.welcomeHeadline !== undefined && sanitizedData.welcomeText === undefined) {
-      sanitizedData.welcomeText = sanitizedData.welcomeHeadline;
-    }
-    if (sanitizedData.accentColor !== undefined && sanitizedData.secondaryColor === undefined) {
-      sanitizedData.secondaryColor = sanitizedData.accentColor;
-    }
-
-    // HARD GUARDRAIL: Sanitasi payload JSON bertingkat (pageBuilder & eventPackages) dari string Base64 & binary
-    if (sanitizedData.eventPackages !== undefined) {
-      sanitizedData.eventPackages = sanitizeJsonPayload(sanitizedData.eventPackages);
-    }
-    if (sanitizedData.pageBuilderLanding !== undefined) {
-      sanitizedData.pageBuilderLanding = sanitizeJsonPayload(sanitizedData.pageBuilderLanding);
-    }
-    if (sanitizedData.pageBuilderGallery !== undefined) {
-      sanitizedData.pageBuilderGallery = sanitizeJsonPayload(sanitizedData.pageBuilderGallery);
-    }
-
-    // Ekstrak & simpan file logo jika dikirim sebagai Base64
-    if (sanitizedData.logoUrl !== undefined) {
-      const newLogoUrl = await persistBrandingFile(sanitizedData.logoUrl, 'logo');
-      if (settings.logoUrl && settings.logoUrl !== newLogoUrl) {
-        await cleanupOldBrandingFile(settings.logoUrl, newLogoUrl);
-      }
-      sanitizedData.logoUrl = newLogoUrl ?? null;
-    }
-
-    // Ekstrak & simpan file wallpaper jika dikirim sebagai Base64
-    if (sanitizedData.wallpaperUrl !== undefined) {
-      const newWallpaperUrl = await persistBrandingFile(sanitizedData.wallpaperUrl, 'wallpaper');
-      if (settings.wallpaperUrl && settings.wallpaperUrl !== newWallpaperUrl) {
-        await cleanupOldBrandingFile(settings.wallpaperUrl, newWallpaperUrl);
-      }
-      sanitizedData.wallpaperUrl = newWallpaperUrl ?? null;
-    }
-
-    // Kumpulkan seluruh konfigurasi visual/audio kiosk yang diperluas
-    const existingKioskTheme = parseKioskTheme(settings.customCss);
-    const updatedKioskTheme: Record<string, any> = {
-      ...existingKioskTheme,
-      ...(sanitizedData.welcomeSubheadline !== undefined && { welcomeSubheadline: sanitizedData.welcomeSubheadline }),
-      ...(sanitizedData.startSessionButtonText !== undefined && { startSessionButtonText: sanitizedData.startSessionButtonText }),
-      ...(sanitizedData.darkSurfaceColor !== undefined && { darkSurfaceColor: sanitizedData.darkSurfaceColor }),
-      ...(sanitizedData.backgroundBlur !== undefined && { backgroundBlur: sanitizedData.backgroundBlur }),
-      ...(sanitizedData.backgroundOverlayOpacity !== undefined && { backgroundOverlayOpacity: sanitizedData.backgroundOverlayOpacity }),
-      ...(sanitizedData.backgroundFit !== undefined && { backgroundFit: sanitizedData.backgroundFit }),
-      ...(sanitizedData.backgroundOpacity !== undefined && { backgroundOpacity: sanitizedData.backgroundOpacity }),
-      ...(sanitizedData.logoHeight !== undefined && { logoHeight: sanitizedData.logoHeight }),
-      ...(sanitizedData.glassmorphismIntensity !== undefined && { glassmorphismIntensity: sanitizedData.glassmorphismIntensity }),
-      ...(sanitizedData.enableVignette !== undefined && { enableVignette: sanitizedData.enableVignette }),
-    };
-
-    // HARD GUARDRAIL: Pastikan TIDAK ADA string binary/Base64 atau audio kiosk yang masuk ke database Cloud
-    for (const [k, v] of Object.entries(updatedKioskTheme)) {
-      if (k.startsWith('welcomeMusic')) {
-        delete updatedKioskTheme[k];
-        continue;
-      }
-      if (typeof v === 'string' && (v.startsWith('data:') || v.length > 2000)) {
-        delete updatedKioskTheme[k];
-      }
-    }
-
-    // Filter agar HANYA kolom prisma resmi yang dimasukkan ke query prisma.settings.update
-    const validPrismaColumns = new Set([
-      'boothName',
-      'brandTitle',
-      'welcomeText',
-      'primaryColor',
-      'secondaryColor',
-      'logoUrl',
-      'wallpaperUrl',
-      'attractVideoUrl',
-      'whatsappNumber',
-      'instagramHandle',
-      'studioAddress',
-      'promoHeadline',
-      'promoSubheadline',
-      'eventPackages',
-      'pageBuilderLanding',
-      'pageBuilderGallery',
-      'customCss',
-      'retentionHours',
-      'maxSessionTimeoutSeconds',
-      'paymentTimeoutSeconds',
-      'autoResetSeconds',
-      'maintenanceMode',
-      'emailDeliveryEnabled',
-      'galleryEnabled',
-      'livePhotoEnabled',
-    ]);
-
-    const prismaData: Record<string, any> = {};
-    for (const key of Object.keys(sanitizedData)) {
-      if (validPrismaColumns.has(key)) {
-        prismaData[key] = sanitizedData[key];
-      }
-    }
-    // Simpan serialisasi JSON kiosk theme yang sudah bersih dan ringan ke customCss
-    prismaData.customCss = JSON.stringify(updatedKioskTheme);
-
-    const updated = await this.prisma.settings.update({
-      where: { id: settings.id },
-      data: prismaData,
-    });
-
     SettingsService.clearCache();
-
-    await logAuditEvent(this.prisma, {
-      action: 'SETTINGS_UPDATED',
-      adminId,
-      ipAddress,
-      details: { changedFields: Object.keys(data) },
-    });
-
-    return {
-      ...updated,
-      tagline: updated.brandTitle,
-      welcomeHeadline: updated.welcomeText,
-      accentColor: updated.secondaryColor,
-      ...updatedKioskTheme,
-    };
+    return this.getPublicSettings();
   }
 }

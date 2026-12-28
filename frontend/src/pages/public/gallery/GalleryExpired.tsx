@@ -3,6 +3,8 @@
 // Menampilkan Jam Pasir Bertumpuk, Subheader Terstandarisasi (Venue > Resi > Tanggal), Kartu Apresiasi Abadi, Tombol Cari Sesi Lain, dan Instagram
 
 import React, { useMemo } from 'react';
+import { useTheme } from '../../../contexts/ThemeContext';
+import { sanitizeInstagramHandle } from '../../../utils/formatters';
 
 export interface GalleryExpiredProps {
   sessionCode?: string;
@@ -14,15 +16,25 @@ export interface GalleryExpiredProps {
 
 export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
   sessionCode,
+  studioAddress,
   createdAt,
   onBackToInput,
   builderConfig,
 }) => {
-  // Format tanggal sesi (hanya tampilkan tanggal saja, misal: 3 Nov 2026)
+  const { branding } = useTheme();
+  const igInfo = sanitizeInstagramHandle(branding.instagramHandle);
+  const formattedIgHandle = igInfo.displayHandle;
+  const igUrl = igInfo.url;
+  const brandFooterName = branding.boothName || 'Minja Studio';
+  const currentYear = new Date().getFullYear();
+  const displayVenue = studioAddress || branding.studioAddress;
+  // Format tanggal sesi WIB (aman terhadap Invalid Date)
   const formattedDate = useMemo(() => {
     try {
       const d = createdAt ? new Date(createdAt) : new Date();
+      if (Number.isNaN(d.getTime())) return 'Hari ini';
       return d.toLocaleDateString('id-ID', {
+        timeZone: 'Asia/Jakarta',
         day: 'numeric',
         month: 'short',
         year: 'numeric',
@@ -48,18 +60,32 @@ export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
         </div>
 
         <h1 className="text-[20px] text-[#1a1b22] font-bold tracking-tight mb-1.5">
-          {builderConfig?.headline || 'Masa Simpan Foto Berakhir ⏳'}
+          {builderConfig?.headline || builderConfig?.expiredTitle || 'Masa Simpan Foto Berakhir ⏳'}
         </h1>
         <p className="text-[13px] text-[#47464b] max-w-[320px] leading-relaxed mb-3">
-          {builderConfig?.subheadline || 'Foto sesi digital otomatis dihapus setelah 48 jam demi keamanan dan privasi Anda.'}
+          {builderConfig?.subheadline ||
+            builderConfig?.expiredDescription ||
+            'Foto sesi digital otomatis dihapus setelah 48 jam demi keamanan dan privasi Anda.'}
         </p>
 
-        {/* Informasi Subheader: No Resi & Tanggal Sesi */}
+        {/* Informasi Subheader: Lokasi Venue, No Resi & Tanggal Sesi */}
         <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-center px-0.5 mt-0.5 mb-4">
-          <span className="text-[11px] font-semibold text-zinc-600 bg-zinc-200/80 px-1.5 py-0.5 rounded font-['JetBrains_Mono'] shrink-0">
-            #{sessionCode ? sessionCode.replace(/^#+/, '') : '0001'}
-          </span>
-          <span className="text-zinc-300 text-[10px] shrink-0">•</span>
+          {displayVenue && (
+            <>
+              <span className="text-[11px] font-semibold text-[#1a1b22] truncate max-w-[160px]">
+                {displayVenue}
+              </span>
+              <span className="text-zinc-300 text-[10px] shrink-0">•</span>
+            </>
+          )}
+          {sessionCode && (
+            <>
+              <span className="text-[11px] font-semibold text-zinc-600 bg-zinc-200/80 px-1.5 py-0.5 rounded font-['JetBrains_Mono'] shrink-0">
+                #{sessionCode.replace(/^#+/, '')}
+              </span>
+              <span className="text-zinc-300 text-[10px] shrink-0">•</span>
+            </>
+          )}
           <div className="flex items-center gap-1 text-[#47464b] shrink-0">
             <span className="material-symbols-outlined text-[13px] shrink-0">calendar_today</span>
             <span className="text-[11px] text-[#47464b] font-medium font-['JetBrains_Mono']">
@@ -95,13 +121,13 @@ export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
           )}
 
           <a
-            className="w-full h-11 rounded-xl bg-white text-[#1a1b22] hover:bg-zinc-50 border border-zinc-200/90 flex items-center justify-center gap-2 text-[13px] font-semibold active:scale-[0.98] transition-all duration-150 shadow-xs"
-            href="https://instagram.com/minjabooth"
+            className="w-full h-11 rounded-xl bg-white text-[#1a1b22] hover:bg-zinc-50 border border-zinc-200/90 flex items-center justify-center gap-2 text-[13px] font-semibold active:scale-[0.98] transition-all duration-150 shadow-sm"
+            href={igUrl}
             target="_blank"
             rel="noopener noreferrer"
           >
             <span className="material-symbols-outlined text-[17px] text-[#4648d4]">photo_camera</span>
-            <span>Follow &amp; Tag @minjabooth</span>
+            <span>Follow &amp; Tag {formattedIgHandle}</span>
           </a>
 
           <p className="text-[11.5px] text-[#47464b] mt-1.5 leading-relaxed max-w-[320px]">
@@ -112,7 +138,7 @@ export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
         {/* Footer Minimalis */}
         <footer className="w-full pt-6 mt-4 text-center border-t border-zinc-200/80">
           <p className="text-[11px] text-[#47464b]/70 tracking-wide font-['JetBrains_Mono']">
-            © 2026 Minja Studio SELF-SERVE PHOTOBOOTH
+            © {currentYear} {brandFooterName} • SELF-SERVE PHOTOBOOTH
           </p>
         </footer>
       </div>

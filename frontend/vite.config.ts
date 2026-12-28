@@ -6,14 +6,14 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 5174,
-    host: '0.0.0.0',
+    host: true,
     proxy: {
       '/api': {
-        target: 'http://localhost:4000',
+        target: 'http://localhost:3000',
         changeOrigin: true,
       },
       '/storage': {
-        target: 'http://localhost:4000',
+        target: 'http://localhost:3000',
         changeOrigin: true,
       },
     },

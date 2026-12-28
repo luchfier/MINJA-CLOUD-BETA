@@ -87,6 +87,37 @@ export async function requireSuperAdminAuth(
 
 export const requireOwnerAuth = requireSuperAdminAuth;
 
+// Cache singkat status aktif Partner & Operator (TTL 60 detik) untuk memangkas query auth berulang ke Supabase
+const USER_AUTH_CACHE_TTL_MS = 60_000;
+const MAX_USER_AUTH_CACHE_SIZE = 500;
+const partnerAuthCache = new Map<string, { isActive: boolean; expiresAt: number }>();
+const operatorAuthCache = new Map<
+  string,
+  { isActive: boolean; partnerActive: boolean; partnerId: string; kioskId: string | null; expiresAt: number }
+>();
+
+export function invalidatePartnerAuthCache(partnerId?: string | null): void {
+  if (!partnerId) {
+    partnerAuthCache.clear();
+    operatorAuthCache.clear();
+    return;
+  }
+  partnerAuthCache.delete(partnerId);
+  for (const [opId, entry] of operatorAuthCache.entries()) {
+    if (entry.partnerId === partnerId) {
+      operatorAuthCache.delete(opId);
+    }
+  }
+}
+
+export function invalidateOperatorAuthCache(operatorId?: string | null): void {
+  if (!operatorId) {
+    operatorAuthCache.clear();
+    return;
+  }
+  operatorAuthCache.delete(operatorId);
+}
+
 /**
  * Middleware untuk Partner (Mitra Franchise / Pemilik Lokasi)
  */
@@ -102,8 +133,40 @@ export async function requirePartnerAuth(
       'Akses ditolak: Memerlukan hak akses Partner / Mitra'
     );
   }
+  const partnerId = payload.partnerId || payload.sub;
+  if (payload.role === 'partner') {
+    const prisma = (request.server as any).prisma;
+    if (typeof prisma?.partner?.findUnique === 'function') {
+      const now = Date.now();
+      const cached = partnerAuthCache.get(partnerId);
+      let isActive: boolean | null = null;
+
+      if (cached && cached.expiresAt > now) {
+        isActive = cached.isActive;
+      } else {
+        const partner = await prisma.partner.findUnique({
+          where: { id: partnerId },
+          select: { id: true, isActive: true },
+        });
+        isActive = Boolean(partner && partner.isActive);
+        if (partnerAuthCache.size >= MAX_USER_AUTH_CACHE_SIZE) {
+          const oldest = partnerAuthCache.keys().next().value;
+          if (oldest !== undefined) partnerAuthCache.delete(oldest);
+        }
+        partnerAuthCache.set(partnerId, { isActive, expiresAt: now + USER_AUTH_CACHE_TTL_MS });
+      }
+
+      if (!isActive) {
+        throw new AppError(
+          401,
+          ErrorCode.UNAUTHORIZED,
+          'Akses ditolak: Akun mitra tidak ditemukan atau telah dinonaktifkan.'
+        );
+      }
+    }
+  }
   request.admin = payload;
-  request.partnerId = payload.partnerId || payload.sub;
+  request.partnerId = partnerId;
 }
 
 /**
@@ -121,16 +184,126 @@ export async function requireOperatorAuth(
       'Akses ditolak: Memerlukan hak akses Operator Kasir'
     );
   }
+  if (payload.role === 'operator') {
+    const prisma = (request.server as any).prisma;
+    if (typeof prisma?.operator?.findUnique === 'function') {
+      const now = Date.now();
+      const cached = operatorAuthCache.get(payload.sub);
+      let opState: { isActive: boolean; partnerActive: boolean; kioskId: string | null } | null = null;
+
+      if (cached && cached.expiresAt > now) {
+        opState = cached;
+      } else {
+        const operator = await prisma.operator.findUnique({
+          where: { id: payload.sub },
+          select: {
+            id: true,
+            isActive: true,
+            partnerId: true,
+            kioskId: true,
+            partner: { select: { isActive: true } },
+          },
+        });
+        if (operator) {
+          const entry = {
+            isActive: operator.isActive,
+            partnerActive: operator.partner ? operator.partner.isActive : true,
+            partnerId: operator.partnerId,
+            kioskId: operator.kioskId || null,
+            expiresAt: now + USER_AUTH_CACHE_TTL_MS,
+          };
+          if (operatorAuthCache.size >= MAX_USER_AUTH_CACHE_SIZE) {
+            const oldest = operatorAuthCache.keys().next().value;
+            if (oldest !== undefined) operatorAuthCache.delete(oldest);
+          }
+          operatorAuthCache.set(payload.sub, entry);
+          opState = entry;
+        }
+      }
+
+      if (!opState || !opState.isActive || !opState.partnerActive) {
+        throw new AppError(
+          401,
+          ErrorCode.UNAUTHORIZED,
+          'Akses ditolak: Akun kasir tidak ditemukan atau telah dinonaktifkan.'
+        );
+      }
+      request.kioskId = opState.kioskId || undefined;
+    } else if (payload.kioskId) {
+      request.kioskId = payload.kioskId;
+    }
+  } else if (payload.kioskId) {
+    request.kioskId = payload.kioskId;
+  }
   request.admin = payload;
   request.operatorId = payload.sub;
-  if (payload.kioskId) {
-    request.kioskId = payload.kioskId;
+}
+
+interface CachedBoothAuthEntry {
+  kiosk: {
+    id: string;
+    code: string;
+    name: string;
+    partnerId: string | null;
+    isLocked: boolean;
+  };
+  expiresAt: number;
+}
+
+const BOOTH_AUTH_CACHE_TTL_MS = 60_000;
+const MAX_BOOTH_AUTH_CACHE_SIZE = 500;
+const boothAuthCache = new Map<string, CachedBoothAuthEntry>();
+const boothCacheInvalidators = new Set<
+  (filter?: { apiKey?: string | null; kioskId?: string | null; partnerId?: string | null }) => void
+>();
+
+export function registerBoothCacheInvalidator(
+  fn: (filter?: { apiKey?: string | null; kioskId?: string | null; partnerId?: string | null }) => void
+): void {
+  boothCacheInvalidators.add(fn);
+}
+
+/**
+ * Menghapus entri cache otentikasi booth (serta cache heartbeat berlangganan) secara instan saat booth dikunci,
+ * di-update, dipindahkan mitra, dirotasi API Key-nya, atau dihapus (tanpa menunggu TTL).
+ */
+export function invalidateBoothAuthCache(filter?: {
+  apiKey?: string | null;
+  kioskId?: string | null;
+  partnerId?: string | null;
+}): void {
+  if (!filter) {
+    boothAuthCache.clear();
+  } else {
+    if (filter.apiKey && filter.apiKey.trim()) {
+      boothAuthCache.delete(filter.apiKey.trim());
+    }
+
+    if (filter.kioskId || filter.partnerId) {
+      for (const [key, entry] of boothAuthCache.entries()) {
+        if (
+          (filter.kioskId && entry.kiosk.id === filter.kioskId) ||
+          (filter.partnerId && entry.kiosk.partnerId === filter.partnerId)
+        ) {
+          boothAuthCache.delete(key);
+        }
+      }
+    }
+  }
+
+  for (const invalidator of boothCacheInvalidators) {
+    try {
+      invalidator(filter);
+    } catch {
+      // ignore
+    }
   }
 }
 
 /**
  * Middleware untuk memverifikasi X-Booth-Key dari Desktop Client
  * Mengotentikasi mesin booth fisik & memetakan identitas unik Kiosk (kioskId & partnerId)
+ * Dilengkapi in-memory TTL cache 60 detik agar polling QRIS DOKU = 0 egress Supabase.
  */
 export async function requireBoothAuth(
   request: FastifyRequest,
@@ -144,7 +317,27 @@ export async function requireBoothAuth(
   if (typeof boothKey === 'string' && boothKey.trim().length > 0) {
     const rawKey = boothKey.trim();
 
-    // A. Cari mesin Kiosk spesifik berdasarkan API Key
+    // A. Cek RAM cache terlebih dahulu (0 query Supabase selama TTL 60 detik)
+    const now = Date.now();
+    const cached = boothAuthCache.get(rawKey);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        if (cached.kiosk.isLocked) {
+          throw new AppError(
+            403,
+            ErrorCode.FORBIDDEN,
+            'Akses ditolak: Mesin booth ini sedang dikunci dari jarak jauh oleh administrator.'
+          );
+        }
+        request.kiosk = cached.kiosk;
+        request.kioskId = cached.kiosk.id;
+        if (cached.kiosk.partnerId) request.partnerId = cached.kiosk.partnerId;
+        return;
+      }
+      boothAuthCache.delete(rawKey);
+    }
+
+    // B. Cache miss -> cari mesin Kiosk spesifik berdasarkan API Key di PostgreSQL
     if (prisma) {
       const kiosk = await prisma.kiosk.findUnique({
         where: { apiKey: rawKey },
@@ -158,6 +351,20 @@ export async function requireBoothAuth(
       });
 
       if (kiosk) {
+        if (boothAuthCache.size >= MAX_BOOTH_AUTH_CACHE_SIZE) {
+          for (const [k, v] of boothAuthCache.entries()) {
+            if (v.expiresAt <= now) boothAuthCache.delete(k);
+          }
+          if (boothAuthCache.size >= MAX_BOOTH_AUTH_CACHE_SIZE) {
+            const oldestKey = boothAuthCache.keys().next().value;
+            if (oldestKey !== undefined) boothAuthCache.delete(oldestKey);
+          }
+        }
+        boothAuthCache.set(rawKey, {
+          kiosk,
+          expiresAt: now + BOOTH_AUTH_CACHE_TTL_MS,
+        });
+
         if (kiosk.isLocked) {
           throw new AppError(
             403,
@@ -172,11 +379,11 @@ export async function requireBoothAuth(
       }
     }
 
-    // B. Key testing khusus untuk automated test suite
-    if (rawKey === 'test-booth-key') {
+    // B. Key testing khusus hanya aktif di environment automated test (NODE_ENV=test)
+    if (env.NODE_ENV === 'test' && rawKey === 'test-booth-key') {
       if (prisma) {
         const defaultKiosk = await prisma.kiosk.findFirst({
-          where: { code: env.KIOSK_CODE || 'MJA-01' },
+          where: { code: 'MJA-01' },
           select: { id: true, code: true, name: true, partnerId: true, isLocked: true },
         });
         if (defaultKiosk) {
@@ -196,8 +403,8 @@ export async function requireBoothAuth(
     );
   }
 
-  // 2. Dalam mode development (Vite dev server lokal), izinkan akses tanpa header
-  if (env.NODE_ENV === 'development') {
+  // 2. Dalam mode development lokal, HANYA izinkan akses tanpa header bila opt-in eksplisit ALLOW_DEV_BOOTH_BYPASS=true
+  if (env.NODE_ENV === 'development' && process.env['ALLOW_DEV_BOOTH_BYPASS'] === 'true') {
     if (prisma) {
       const fallbackKiosk = await prisma.kiosk.findFirst({
         select: { id: true, code: true, name: true, partnerId: true, isLocked: true },

@@ -1,53 +1,25 @@
 // src/services/admin-auth.service.ts
-// Service autentikasi admin: login, PIN change, lockout protection
-// Sesuai SECURITY.md §2.2, §2.3 & API_CONTRACT.md §3.1
+// Service autentikasi Super Admin Portal: login, ubah password, proteksi lockout bertahap
 
 import type { PrismaClient } from '@prisma/client';
 import { AppError, ErrorCode } from '../types/common.types.js';
 import { hashPin, verifyPin, signAdminToken, calculateGraduatedLockout } from '../utils/auth.util.js';
 import { logAuditEvent } from './audit.service.js';
 
-const BRUTE_FORCE_CONFIG = {
-  maxAttempts: 5,
-  lockoutMinutes: 10,
-};
-
 export class AdminAuthService {
   constructor(private prisma: PrismaClient) {}
 
   /**
-   * Login Admin dengan validasi Username/Email + Password & proteksi lockout
+   * Login Super Admin dengan validasi Username/Email + Password & proteksi lockout bertahap
    */
   async login(
-    input: { username?: string; password?: string; pin?: string } | string,
-    passwordOrIp?: string,
-    maybeIp?: string,
-    maybeUserAgent?: string
+    input: { username: string; password: string },
+    ipAddress?: string,
+    userAgent?: string
   ) {
-    let username = 'admin';
-    let password = '';
-    let ipAddress: string | undefined;
-    let userAgent: string | undefined;
+    const normalizedUsername = input.username.trim().toLowerCase();
+    const password = input.password.trim();
 
-    if (typeof input === 'object') {
-      username = (input.username || 'admin').trim();
-      password = (input.password || input.pin || '').trim();
-      ipAddress = passwordOrIp;
-      userAgent = maybeIp;
-    } else if (passwordOrIp && (maybeIp !== undefined || passwordOrIp.length < 20)) {
-      username = input.trim();
-      password = passwordOrIp.trim();
-      ipAddress = maybeIp;
-      userAgent = maybeUserAgent;
-    } else {
-      // Legacy fallback: login(pin, ip, ua)
-      username = 'admin';
-      password = input.trim();
-      ipAddress = passwordOrIp;
-      userAgent = maybeIp;
-    }
-
-    const normalizedUsername = username.toLowerCase();
     const admin = await this.prisma.admin.findFirst({
       where: {
         OR: [
@@ -134,7 +106,7 @@ export class AdminAuthService {
 
       throw new AppError(
         401,
-        ErrorCode.INVALID_PIN,
+        ErrorCode.UNAUTHORIZED,
         `Password salah. Sisa percobaan: ${remainingAttempts} kali sebelum dikunci.`,
         { remainingAttempts }
       );
@@ -172,87 +144,7 @@ export class AdminAuthService {
   }
 
   /**
-   * Verifikasi PIN Admin untuk aksi sensitif (Maintenance Mode, dll)
-   */
-  async verifyAdminPin(pin: string, ipAddress?: string, userAgent?: string): Promise<boolean> {
-    const admin = await this.prisma.admin.findFirst();
-
-    if (!admin) {
-      throw new AppError(
-        500,
-        ErrorCode.ADMIN_NOT_INITIALIZED,
-        'Akun admin belum diinisialisasi di database.'
-      );
-    }
-
-    const now = new Date();
-    if (admin.lockedUntil && admin.lockedUntil > now) {
-      const remainingMinutes = Math.ceil(
-        (admin.lockedUntil.getTime() - now.getTime()) / (60 * 1000)
-      );
-      throw new AppError(
-        423,
-        ErrorCode.ADMIN_LOCKED_OUT,
-        `Akun admin terkunci karena terlalu banyak percobaan salah. Coba lagi dalam ${remainingMinutes} menit.`,
-        { lockedUntil: admin.lockedUntil.toISOString(), remainingMinutes }
-      );
-    }
-
-    const isValid = await verifyPin(pin, admin.passwordHash);
-
-    if (!isValid) {
-      const newAttempts = admin.failedAttempts + 1;
-      const lockoutTier = calculateGraduatedLockout(newAttempts);
-      const lockedUntil = lockoutTier ? lockoutTier.lockedUntil : null;
-
-      await this.prisma.admin.update({
-        where: { id: admin.id },
-        data: {
-          failedAttempts: newAttempts,
-          lockedUntil,
-        },
-      });
-
-      if (lockoutTier && lockedUntil) {
-        await logAuditEvent(this.prisma, {
-          action: 'ADMIN_LOCKED_OUT',
-          adminId: admin.id,
-          ipAddress,
-          userAgent,
-          details: { failedAttempts: newAttempts, lockedUntil: lockedUntil.toISOString(), minutes: lockoutTier.minutes },
-        });
-
-        throw new AppError(
-          423,
-          ErrorCode.ADMIN_LOCKED_OUT,
-          `PIN salah ${newAttempts} kali berturut-turut. Akun dikunci sementara selama ${lockoutTier.minutes} menit demi keamanan.`,
-          { lockedUntil: lockedUntil.toISOString(), remainingMinutes: lockoutTier.minutes }
-        );
-      }
-
-      const remainingAttempts = Math.max(1, 3 - newAttempts);
-      throw new AppError(
-        401,
-        ErrorCode.INVALID_PIN,
-        `PIN tidak valid. Sisa percobaan: ${remainingAttempts} kali sebelum dikunci.`,
-        { remainingAttempts }
-      );
-    }
-
-    // Reset failed attempts on success
-    await this.prisma.admin.update({
-      where: { id: admin.id },
-      data: {
-        failedAttempts: 0,
-        lockedUntil: null,
-      },
-    });
-
-    return true;
-  }
-
-  /**
-   * Mengubah Password Admin
+   * Mengubah Password Super Admin
    */
   async changePassword(adminId: string, currentPassword: string, newPassword: string, ipAddress?: string) {
     const admin = await this.prisma.admin.findUnique({
@@ -267,7 +159,7 @@ export class AdminAuthService {
     if (!isCurrentValid) {
       throw new AppError(
         400,
-        ErrorCode.INVALID_PIN,
+        ErrorCode.UNAUTHORIZED,
         'Password saat ini tidak valid. Verifikasi gagal.'
       );
     }
@@ -301,11 +193,6 @@ export class AdminAuthService {
     return { message: 'Password Super Admin berhasil diperbarui' };
   }
 
-  // Alias untuk kompatibilitas ke belakang
-  async changePin(adminId: string, currentPin: string, newPin: string, ipAddress?: string) {
-    return this.changePassword(adminId, currentPin, newPin, ipAddress);
-  }
-
   /**
    * Dapatkan profil admin saat ini
    */
@@ -327,5 +214,95 @@ export class AdminAuthService {
     }
 
     return admin;
+  }
+
+  /**
+   * Memperbarui username / email login Super Admin dengan verifikasi password saat ini
+   */
+  async updateProfile(
+    adminId: string,
+    input: { username?: string; email?: string | null; currentPassword: string },
+    ipAddress?: string
+  ) {
+    const admin = await this.prisma.admin.findUnique({ where: { id: adminId } });
+    if (!admin) {
+      throw new AppError(404, ErrorCode.NOT_FOUND, 'Admin tidak ditemukan');
+    }
+
+    const isPasswordValid = await verifyPin(input.currentPassword, admin.passwordHash);
+    if (!isPasswordValid) {
+      throw new AppError(
+        401,
+        ErrorCode.UNAUTHORIZED,
+        'Password saat ini tidak valid. Verifikasi perubahan kredensial gagal.'
+      );
+    }
+
+    const data: Record<string, any> = {};
+    if (input.username !== undefined) {
+      const nextUsername = input.username.trim().toLowerCase();
+      if (nextUsername.length < 3) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Username minimal 3 karakter.');
+      }
+      if (nextUsername !== admin.username) {
+        const conflict = await this.prisma.admin.findFirst({
+          where: { username: nextUsername, NOT: { id: admin.id } },
+        });
+        if (conflict) {
+          throw new AppError(409, ErrorCode.CONFLICT, 'Username sudah digunakan akun lain.');
+        }
+        data.username = nextUsername;
+      }
+    }
+
+    if (input.email !== undefined) {
+      const nextEmail = input.email ? input.email.trim().toLowerCase() : null;
+      if (nextEmail !== admin.email) {
+        if (nextEmail) {
+          const emailConflict = await this.prisma.admin.findFirst({
+            where: { email: nextEmail, NOT: { id: admin.id } },
+          });
+          if (emailConflict) {
+            throw new AppError(409, ErrorCode.CONFLICT, 'Email sudah digunakan akun lain.');
+          }
+        }
+        data.email = nextEmail;
+      }
+    }
+
+    const updated =
+      Object.keys(data).length > 0
+        ? await this.prisma.admin.update({
+            where: { id: admin.id },
+            data,
+            select: {
+              id: true,
+              username: true,
+              email: true,
+              lastLoginAt: true,
+              createdAt: true,
+              updatedAt: true,
+            },
+          })
+        : {
+            id: admin.id,
+            username: admin.username,
+            email: admin.email,
+            lastLoginAt: admin.lastLoginAt,
+            createdAt: admin.createdAt,
+            updatedAt: admin.updatedAt,
+          };
+
+    await logAuditEvent(this.prisma, {
+      action: 'ADMIN_PROFILE_UPDATED',
+      adminId: admin.id,
+      ipAddress,
+      details: {
+        usernameChanged: Boolean(data.username),
+        emailChanged: data.email !== undefined,
+      },
+    });
+
+    return updated;
   }
 }

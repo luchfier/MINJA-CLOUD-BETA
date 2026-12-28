@@ -5,15 +5,6 @@ export interface PublicBrandingConfig {
   wallpaperUrl: string;
   primaryColor: string;
   accentColor: string;
-  darkSurfaceColor: string;
-  // Advanced visual editing options
-  backgroundBlur?: number; // 0 - 40px (default 8)
-  backgroundOverlayOpacity?: number; // 0 - 95% (default 50)
-  backgroundFit?: 'cover' | 'contain' | 'repeat'; // default 'cover'
-  backgroundOpacity?: number; // 10 - 100% (default 100)
-  logoHeight?: number; // 32 - 96px (default 64)
-  glassmorphismIntensity?: 'light' | 'medium' | 'heavy'; // default 'medium'
-  enableVignette?: boolean; // default true
   // Studio & Web Promosi Contact Info
   whatsappNumber?: string;
   instagramHandle?: string;
@@ -24,4 +15,7 @@ export interface PublicBrandingConfig {
   pageBuilderLanding?: import('./pageBuilder').PageBuilderLandingConfig;
   pageBuilderGallery?: import('./pageBuilder').PageBuilderGalleryConfig;
   customCss?: string;
+  galleryEnabled?: boolean;
+  emailDeliveryEnabled?: boolean;
+  livePhotoEnabled?: boolean;
 }

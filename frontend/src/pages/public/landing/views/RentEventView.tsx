@@ -18,12 +18,12 @@ export const RentEventView: React.FC<RentEventViewProps> = ({ t, whatsappUrl, ge
       <div className="mb-6 flex items-center justify-between">
         <button
           onClick={onBackToHome}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all cursor-pointer shadow-xs active:scale-95"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all cursor-pointer shadow-sm active:scale-95"
         >
           <span className="material-symbols-outlined text-[18px]">arrow_back</span>
           <span>{t.rent_back_btn}</span>
         </button>
-        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#E5DFD5] shadow-xs text-xs text-[#635F59] font-['JetBrains_Mono']">
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#E5DFD5] shadow-sm text-xs text-[#635F59] font-['JetBrains_Mono']">
           <span className="w-1.5 h-1.5 rounded-full bg-[#3A7D5C] animate-pulse" />
           <span>{t.rent_badge_top}</span>
         </div>
@@ -46,28 +46,28 @@ export const RentEventView: React.FC<RentEventViewProps> = ({ t, whatsappUrl, ge
 
       {/* 4 Keunggulan Sewa Minja */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-16">
-        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-xs flex flex-col items-center text-center">
+        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-sm flex flex-col items-center text-center">
           <div className="w-10 h-10 rounded-full bg-[#F5F3EE] flex items-center justify-center text-[#141312] mb-3">
             <span className="material-symbols-outlined text-[20px]">print</span>
           </div>
           <h3 className="text-sm font-semibold text-[#141312]">{t.rent_f1_title}</h3>
           <p className="text-[11px] text-[#635F59] mt-0.5">{t.rent_f1_sub}</p>
         </div>
-        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-xs flex flex-col items-center text-center">
+        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-sm flex flex-col items-center text-center">
           <div className="w-10 h-10 rounded-full bg-[#F5F3EE] flex items-center justify-center text-[#141312] mb-3">
             <span className="material-symbols-outlined text-[20px]">photo_library</span>
           </div>
           <h3 className="text-sm font-semibold text-[#141312]">{t.rent_f2_title}</h3>
           <p className="text-[11px] text-[#635F59] mt-0.5">{t.rent_f2_sub}</p>
         </div>
-        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-xs flex flex-col items-center text-center">
+        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-sm flex flex-col items-center text-center">
           <div className="w-10 h-10 rounded-full bg-[#F5F3EE] flex items-center justify-center text-[#141312] mb-3">
             <span className="material-symbols-outlined text-[20px]">qr_code_scanner</span>
           </div>
           <h3 className="text-sm font-semibold text-[#141312]">{t.rent_f3_title}</h3>
           <p className="text-[11px] text-[#635F59] mt-0.5">{t.rent_f3_sub}</p>
         </div>
-        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-xs flex flex-col items-center text-center">
+        <div className="p-4 rounded-2xl bg-white border border-[#E5DFD5] shadow-sm flex flex-col items-center text-center">
           <div className="w-10 h-10 rounded-full bg-[#F5F3EE] flex items-center justify-center text-[#141312] mb-3">
             <span className="material-symbols-outlined text-[20px]">support_agent</span>
           </div>
@@ -132,7 +132,7 @@ export const RentEventView: React.FC<RentEventViewProps> = ({ t, whatsappUrl, ge
                 href={getRentWhatsappUrl ? getRentWhatsappUrl(t.rent_p1_name) : whatsappUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all shadow-xs"
+                className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all shadow-sm"
               >
                 <span>{t.rent_p1_cta}</span>
                 <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
@@ -230,7 +230,7 @@ export const RentEventView: React.FC<RentEventViewProps> = ({ t, whatsappUrl, ge
                 href={getRentWhatsappUrl ? getRentWhatsappUrl(t.rent_p3_name) : whatsappUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all shadow-xs"
+                className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all shadow-sm"
               >
                 <span>{t.rent_p3_cta}</span>
                 <span className="material-symbols-outlined text-[16px]">arrow_forward</span>

@@ -23,11 +23,6 @@ describe('SessionService & SessionNameEngine Integration', () => {
     const pkg = await prisma.package.findFirst({ where: { isActive: true } });
     if (!pkg) return;
 
-    // Pastikan maintenance mode off
-    await prisma.settings.updateMany({
-      data: { maintenanceMode: false },
-    });
-
     const session = await sessionService.createSession({
       packageId: pkg.id,
     });

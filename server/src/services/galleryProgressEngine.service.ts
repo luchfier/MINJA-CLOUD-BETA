@@ -34,8 +34,10 @@ export class GalleryProgressEngine {
    */
   public async computeSessionProgress(
     sessionId: string,
-    sessionCreatedAt?: Date | string | null
+    sessionCreatedAt?: Date | string | null,
+    options?: { expectLiveVideo?: boolean }
   ): Promise<GalleryProgressReport> {
+    const expectLiveVideo = options?.expectLiveVideo !== false;
     const items = await this.storageService.listSessionGalleryItems(sessionId);
 
     const rawPhotos = items.filter((it) => it.fileType === 'raw_photo');
@@ -51,8 +53,8 @@ export class GalleryProgressEngine {
       ? Math.max(0, Date.now() - new Date(sessionCreatedAt).getTime())
       : 0;
 
-    // Grace period video & rendering: 45 detik (memberi waktu aman bagi booth untuk transcode & upload)
-    const isVideoGracePeriodPassed = sessionAgeMs >= 45000;
+    // Grace period video & rendering: 45 detik (bila Live Video dinonaktifkan, langsung selesai tanpa menunggu!)
+    const isVideoGracePeriodPassed = !expectLiveVideo || sessionAgeMs >= 45000;
 
     // Skenario 1: Belum ada file yang terunggah sama sekali
     if (items.length === 0) {
@@ -117,10 +119,12 @@ export class GalleryProgressEngine {
 
     // Skenario 3: Bingkai sudah ada, sedang menunggu video transcode (dalam batas grace period 45 detik)
     if (hasFrames && !hasVideos && !isVideoGracePeriodPassed) {
+      // Sub-progres dinamis 78% -> 94% mengikuti progres grace period agar indikator tidak terlihat beku
+      const graceBonus = Math.min(16, Math.floor((sessionAgeMs / 45000) * 16));
       return {
         sessionId,
         status: 'processing',
-        progressPercent: 78,
+        progressPercent: 78 + graceBonus,
         totalFilesReceived: items.length,
         currentPhaseLabel: 'Tahap Akhir',
         message: 'Foto dan bingkai siap! Sedang merender klip video momen seru...',

@@ -11,13 +11,46 @@ import type {
   UpdateVoucherInput,
 } from '../schemas/voucher.schema.js';
 
+export interface VoucherCallerContext {
+  id?: string;
+  code?: string;
+  name?: string;
+  partnerId?: string | null;
+}
+
 export class VoucherService {
   constructor(private prisma: PrismaClient) {}
+
+  private checkBoothEligibility(
+    voucher: { kioskId?: string | null; partnerId?: string | null },
+    callerKiosk?: VoucherCallerContext,
+    fallbackKioskId?: string
+  ): { errorCode: string; message: string } | null {
+    const effectiveKioskId = callerKiosk?.id || fallbackKioskId;
+    if (voucher.kioskId && (!effectiveKioskId || voucher.kioskId !== effectiveKioskId)) {
+      return {
+        errorCode: 'VOUCHER_BOOTH_INELIGIBLE',
+        message: 'Kode voucher ini hanya berlaku di unit booth tertentu.',
+      };
+    }
+
+    if (voucher.partnerId && (!callerKiosk?.partnerId || voucher.partnerId !== callerKiosk.partnerId)) {
+      return {
+        errorCode: 'VOUCHER_PARTNER_INELIGIBLE',
+        message: 'Kode voucher ini hanya berlaku di jaringan gerai mitra penerbit.',
+      };
+    }
+
+    return null;
+  }
 
   /**
    * Validasi kode voucher dan kalkulasi nominal potongan harga
    */
-  async validateVoucher(input: ValidateVoucherInput): Promise<{
+  async validateVoucher(
+    input: ValidateVoucherInput,
+    callerKiosk?: VoucherCallerContext
+  ): Promise<{
     isValid: boolean;
     valid: boolean;
     discountAmount: number;
@@ -100,16 +133,17 @@ export class VoucherService {
       };
     }
 
-    // Validasi booth target (jika voucher dibatasi ke booth tertentu)
-    if (voucher.kioskId && input.kioskId && voucher.kioskId !== input.kioskId) {
+    // Validasi isolasi booth & mitra penerbit (multi-tenant isolation)
+    const scopeError = this.checkBoothEligibility(voucher, callerKiosk, input.kioskId);
+    if (scopeError) {
       return {
         isValid: false,
         valid: false,
         discountAmount: 0,
         finalPrice: input.subtotal,
-        message: 'Kode voucher ini hanya berlaku di unit booth tertentu.',
-        errorCode: 'VOUCHER_BOOTH_INELIGIBLE',
-        errorMessage: 'Kode voucher ini hanya berlaku di unit booth tertentu.',
+        message: scopeError.message,
+        errorCode: scopeError.errorCode,
+        errorMessage: scopeError.message,
       };
     }
 
@@ -126,13 +160,15 @@ export class VoucherService {
       };
     }
 
-    // Kalkulasi diskon
+    // Kalkulasi diskon (selalu dibatasi maksimal sebesar subtotal)
     let discountAmount = 0;
     if (voucher.discountType === 'percentage') {
-      discountAmount = Math.round((input.subtotal * voucher.discountValue) / 100);
+      const clampedPct = Math.max(0, Math.min(100, voucher.discountValue));
+      discountAmount = Math.round((input.subtotal * clampedPct) / 100);
       if (voucher.maxDiscount && voucher.maxDiscount > 0) {
         discountAmount = Math.min(discountAmount, voucher.maxDiscount);
       }
+      discountAmount = Math.min(input.subtotal, discountAmount);
     } else {
       discountAmount = Math.min(input.subtotal, voucher.discountValue);
     }
@@ -156,9 +192,13 @@ export class VoucherService {
   }
 
   /**
-   * Mencatat penggunaan voucher dan memotong kuota secara atomic di PostgreSQL Supabase
+   * Mencatat penggunaan voucher dan memotong kuota secara atomic (row-locked conditional UPDATE) di PostgreSQL Supabase
    */
-  async recordVoucherUsage(code: string, sessionId?: string): Promise<{ success: boolean; usedCount: number; remainingQuota: number }> {
+  async recordVoucherUsage(
+    code: string,
+    sessionId?: string,
+    callerKiosk?: VoucherCallerContext
+  ): Promise<{ success: boolean; usedCount: number; remainingQuota: number }> {
     const cleanCode = code.trim().toUpperCase();
     return this.prisma.$transaction(async (tx) => {
       const voucher = await tx.voucher.findUnique({
@@ -173,59 +213,61 @@ export class VoucherService {
         throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Voucher '${cleanCode}' sedang dinonaktifkan.`);
       }
 
+      const scopeError = this.checkBoothEligibility(voucher, callerKiosk);
+      if (scopeError) {
+        throw new AppError(403, ErrorCode.FORBIDDEN, scopeError.message);
+      }
+
+      const now = new Date();
+      if (voucher.validFrom && now < voucher.validFrom) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Voucher '${cleanCode}' belum memasuki periode aktif.`);
+      }
+
+      if (now > voucher.validUntil) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Masa berlaku voucher '${cleanCode}' telah berakhir.`);
+      }
+
       if (voucher.usedCount >= voucher.usageLimit) {
         throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Kuota pemakaian voucher '${cleanCode}' telah habis.`);
       }
 
-      const updated = await tx.voucher.update({
-        where: { id: voucher.id },
+      // Atomic conditional increment: dijamin row-locked oleh PostgreSQL agar 2 request paralel tidak menembus usageLimit
+      const claimed = await tx.voucher.updateMany({
+        where: {
+          id: voucher.id,
+          isActive: true,
+          usedCount: { lt: voucher.usageLimit },
+          validFrom: { lte: now },
+          validUntil: { gte: now },
+        },
         data: {
           usedCount: { increment: 1 },
         },
       });
 
-      humanLogger.success('VOUCHER', `Voucher [${cleanCode}] terpakai untuk sesi ${sessionId || '-'} (${updated.usedCount}/${updated.usageLimit})`);
+      if (claimed.count !== 1) {
+        throw new AppError(
+          409,
+          ErrorCode.CONFLICT,
+          `Kuota pemakaian voucher '${cleanCode}' sudah habis atau tidak lagi berlaku.`
+        );
+      }
+
+      const refreshed = await tx.voucher.findUnique({
+        where: { id: voucher.id },
+        select: { usedCount: true, usageLimit: true },
+      });
+      const finalUsed = refreshed?.usedCount ?? voucher.usedCount + 1;
+      const finalLimit = refreshed?.usageLimit ?? voucher.usageLimit;
+
+      humanLogger.success('VOUCHER', `Voucher [${cleanCode}] terpakai untuk sesi ${sessionId || '-'} (${finalUsed}/${finalLimit})`);
 
       return {
         success: true,
-        usedCount: updated.usedCount,
-        remainingQuota: Math.max(0, updated.usageLimit - updated.usedCount),
+        usedCount: finalUsed,
+        remainingQuota: Math.max(0, finalLimit - finalUsed),
       };
     });
-  }
-
-  /**
-   * Mengambil semua daftar voucher untuk admin
-   */
-  async listVouchers(): Promise<any[]> {
-    const list = await this.prisma.voucher.findMany({
-      orderBy: { createdAt: 'desc' },
-      include: {
-        kiosk: { select: { id: true, code: true, name: true } },
-        partner: { select: { id: true, name: true } },
-      },
-    });
-
-    return list.map((v) => ({
-      id: v.id,
-      code: v.code,
-      name: v.name || v.code,
-      type: v.discountType,
-      discountValue: v.discountValue,
-      maxDiscount: v.maxDiscount || undefined,
-      minTransaction: v.minSpend,
-      quota: v.usageLimit,
-      usedCount: v.usedCount,
-      validFrom: v.validFrom.toISOString(),
-      validUntil: v.validUntil.toISOString(),
-      isActive: v.isActive,
-      partnerId: v.partnerId,
-      partnerName: v.partner?.name,
-      kioskId: v.kioskId,
-      kioskCode: v.kiosk?.code,
-      kioskName: v.kiosk?.name,
-      createdAt: v.createdAt.toISOString(),
-    }));
   }
 
   /**
@@ -264,6 +306,16 @@ export class VoucherService {
    * Membuat voucher baru (admin atau partner)
    */
   async createVoucher(input: CreateVoucherInput): Promise<any> {
+    if (input.kioskId && input.partnerId) {
+      const ownedKiosk = await this.prisma.kiosk.findFirst({
+        where: { id: input.kioskId, partnerId: input.partnerId },
+        select: { id: true },
+      });
+      if (!ownedKiosk) {
+        throw new AppError(403, ErrorCode.FORBIDDEN, 'Booth tujuan tidak ditemukan di akun mitra Anda.');
+      }
+    }
+
     const existing = await this.prisma.voucher.findUnique({
       where: { code: input.code },
     });
@@ -345,10 +397,46 @@ export class VoucherService {
   /**
    * Memperbarui voucher
    */
-  async updateVoucher(id: string, input: UpdateVoucherInput): Promise<any> {
+  async updateVoucher(id: string, input: UpdateVoucherInput, partnerId?: string): Promise<any> {
+    const existing = await this.prisma.voucher.findUnique({
+      where: { id },
+    });
+
+    if (!existing) {
+      throw new AppError(404, ErrorCode.NOT_FOUND, 'Voucher tidak ditemukan.');
+    }
+
+    if (partnerId && existing.partnerId !== partnerId) {
+      throw new AppError(403, ErrorCode.FORBIDDEN, 'Anda tidak memiliki hak akses untuk voucher ini.');
+    }
+
+    if (input.code && input.code !== existing.code) {
+      const duplicate = await this.prisma.voucher.findUnique({
+        where: { code: input.code },
+      });
+      if (duplicate) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Voucher dengan kode '${input.code}' sudah terdaftar.`);
+      }
+    }
+
+    if (partnerId && input.kioskId) {
+      const ownedKiosk = await this.prisma.kiosk.findFirst({
+        where: { id: input.kioskId, partnerId },
+      });
+      if (!ownedKiosk) {
+        throw new AppError(403, ErrorCode.FORBIDDEN, 'Booth target tidak terdaftar di akun mitra Anda.');
+      }
+    }
+
+    const effectiveType = input.discountType ?? existing.discountType;
+    const effectiveValue = input.discountValue ?? existing.discountValue;
+    if (effectiveType === 'percentage' && effectiveValue > 100) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Diskon persentase tidak boleh melebihi 100%.');
+    }
+
     const data: any = {};
     if (input.code) data.code = input.code;
-    if (input.name) data.name = input.name;
+    if (input.name !== undefined) data.name = input.name || input.code || existing.code;
     if (input.discountType) data.discountType = input.discountType;
     if (input.discountValue !== undefined) data.discountValue = input.discountValue;
     if (input.minSpend !== undefined) data.minSpend = input.minSpend;

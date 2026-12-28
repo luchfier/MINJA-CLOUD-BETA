@@ -2,7 +2,7 @@
 // MODAL & CETAK RESMI: LAPORAN RINGKASAN EKSEKUTIF FINANSIAL & BAGI HASIL
 // Mendukung Cetak / Simpan PDF (A4 Clean Print) dan Ekspor Spreadsheet Excel (.xls)
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   X,
   Printer,
@@ -10,6 +10,7 @@ import {
   Percent,
   FileText,
 } from 'lucide-react';
+import { getWibDateString } from '../../utils/formatters';
 
 export interface ExecutiveKioskPerformance {
   code: string;
@@ -57,6 +58,19 @@ export const ExecutiveSummaryModal: React.FC<ExecutiveSummaryProps> = ({
   const [operationalDeduction, setOperationalDeduction] = useState<number>(0);
   const reportRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  useEffect(() => {
+    setPartnerPercent(defaultPartnerSharePercent);
+  }, [defaultPartnerSharePercent, isOpen]);
+
   if (!isOpen) return null;
 
   // Perhitungan Bagi Hasil
@@ -78,13 +92,90 @@ export const ExecutiveSummaryModal: React.FC<ExecutiveSummaryProps> = ({
     minute: '2-digit',
   });
 
-  // Handler: Cetak / Simpan PDF via Browser Print Engine
+  // Handler: Cetak / Simpan PDF terisolasi via hidden iframe agar sidebar/portal tidak ikut tercetak
   const handlePrintPdf = () => {
-    window.print();
+    const sheetEl = reportRef.current;
+    if (!sheetEl) return;
+
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    iframe.style.opacity = '0';
+    iframe.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(iframe);
+
+    const doc = iframe.contentWindow?.document;
+    if (!doc || !iframe.contentWindow) {
+      iframe.remove();
+      return;
+    }
+
+    const styleTags = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))
+      .map((el) => el.outerHTML)
+      .join('\n');
+
+    doc.open();
+    doc.write(`<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ringkasan Eksekutif - ${reportNumber}</title>
+    ${styleTags}
+    <style>
+      @page { size: A4 portrait; margin: 12mm; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: #ffffff !important;
+        color: #0f172a !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+    </style>
+  </head>
+  <body>
+    <div style="width: 100%; max-width: 100%; background: #ffffff; color: #0f172a;">
+      ${sheetEl.outerHTML}
+    </div>
+  </body>
+</html>`);
+    doc.close();
+
+    const win = iframe.contentWindow;
+    const cleanup = () => setTimeout(() => iframe.remove(), 500);
+    win.addEventListener('afterprint', cleanup, { once: true });
+    setTimeout(() => {
+      win.focus();
+      win.print();
+      setTimeout(() => iframe.remove(), 60_000);
+    }, 150);
   };
 
-  // Handler: Ekspor Format Excel Spreadsheet (.xls berformat HTML table)
+  // Handler: Ekspor Format Excel Spreadsheet (.xls berformat HTML table aman dari HTML & Formula Injection)
   const handleExportExcel = () => {
+    const escapeHtmlAndFormula = (val: string | number | null | undefined): string => {
+      let s = String(val ?? '').replace(/\r\n/g, ' ').replace(/[\r\n]/g, ' ');
+      if (s !== '-' && /^[=+\-@\t\r]/.test(s)) {
+        s = `'${s}`;
+      }
+      return s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    };
+
+    const safeReportNumber = escapeHtmlAndFormula(reportNumber);
+    const safePrintedDate = escapeHtmlAndFormula(printedDate);
+    const safePeriodLabel = escapeHtmlAndFormula(periodLabel);
+    const safePartnerName = escapeHtmlAndFormula(partnerName);
+    const safeKioskName = escapeHtmlAndFormula(kioskName);
+
     const tableHtml = `
       <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
       <head>
@@ -115,19 +206,19 @@ export const ExecutiveSummaryModal: React.FC<ExecutiveSummaryProps> = ({
       <body>
         <table>
           <tr><td colspan="4" class="header">MINJA PHOTOBOOTH ENTERPRISE</td></tr>
-          <tr><td colspan="4" class="sub">LAPORAN RINGKASAN EKSEKUTIF & BAGI HASIL</td></tr>
-          <tr><td colspan="4" style="text-align:center;">No. Laporan: ${reportNumber} | Tanggal Cetak: ${printedDate}</td></tr>
+          <tr><td colspan="4" class="sub">LAPORAN RINGKASAN EKSEKUTIF &amp; BAGI HASIL</td></tr>
+          <tr><td colspan="4" style="text-align:center;">No. Laporan: ${safeReportNumber} | Tanggal Cetak: ${safePrintedDate}</td></tr>
           <tr><td colspan="4">&nbsp;</td></tr>
           
           <tr class="title"><td colspan="4">PARAMETER LAPORAN</td></tr>
-          <tr><td colspan="2">Periode Transaksi</td><td colspan="2"><b>${periodLabel}</b></td></tr>
-          <tr><td colspan="2">Mitra / Jaringan</td><td colspan="2"><b>${partnerName}</b></td></tr>
-          <tr><td colspan="2">Booth / Lokasi</td><td colspan="2"><b>${kioskName}</b></td></tr>
+          <tr><td colspan="2">Periode Transaksi</td><td colspan="2"><b>${safePeriodLabel}</b></td></tr>
+          <tr><td colspan="2">Mitra / Jaringan</td><td colspan="2"><b>${safePartnerName}</b></td></tr>
+          <tr><td colspan="2">Booth / Lokasi</td><td colspan="2"><b>${safeKioskName}</b></td></tr>
           <tr><td colspan="4">&nbsp;</td></tr>
 
           <tr class="title"><td colspan="4">RINGKASAN FINANSIAL UTAMA</td></tr>
           <tr><td colspan="2">Total Omzet Kotor (Gross Revenue)</td><td colspan="2" class="num">${grossRevenue}</td></tr>
-          <tr><td colspan="2">Diskon Promo & Voucher</td><td colspan="2" class="num" style="color:red;">-${totalDiscount}</td></tr>
+          <tr><td colspan="2">Diskon Promo &amp; Voucher</td><td colspan="2" class="num" style="color:red;">-${totalDiscount}</td></tr>
           <tr class="highlight"><td colspan="2">Total Omzet Bersih Diterima</td><td colspan="2" class="num">${netRevenue}</td></tr>
           <tr><td colspan="2">Total Sesi Foto Sukses</td><td colspan="2" class="num">${totalSessions} sesi</td></tr>
           <tr><td colspan="2">Rata-rata Nilai Transaksi (AOV)</td><td colspan="2" class="num">${aov}</td></tr>
@@ -168,8 +259,8 @@ export const ExecutiveSummaryModal: React.FC<ExecutiveSummaryProps> = ({
             .map(
               (k) => `
             <tr>
-              <td>${k.code}</td>
-              <td>${k.name}</td>
+              <td>${escapeHtmlAndFormula(k.code)}</td>
+              <td>${escapeHtmlAndFormula(k.name)}</td>
               <td class="num">${k.sessions}</td>
               <td class="num">${k.revenue}</td>
             </tr>
@@ -188,17 +279,26 @@ export const ExecutiveSummaryModal: React.FC<ExecutiveSummaryProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Ringkasan_Eksekutif_Minja_${new Date().toISOString().slice(0, 10)}.xls`;
+    a.download = `Ringkasan_Eksekutif_Minja_${getWibDateString()}.xls`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Ringkasan Eksekutif Finansial"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto"
+    >
       {/* Container Dialog */}
-      <div className="relative w-full max-w-4xl max-h-[92vh] flex flex-col bg-slate-900 border border-slate-800 rounded-3xl shadow-2xl text-slate-100 overflow-hidden my-auto">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="relative w-full max-w-4xl max-h-[92vh] flex flex-col bg-slate-900 border border-slate-800 rounded-3xl shadow-2xl text-slate-100 overflow-hidden my-auto"
+      >
         {/* Top Control Bar (Tidak tampil saat print) */}
         <div className="flex items-center justify-between px-6 py-4 bg-slate-950/80 border-b border-slate-800 print:hidden">
           <div className="flex items-center gap-3">

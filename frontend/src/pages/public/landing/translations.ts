@@ -200,7 +200,7 @@ export const TRANSLATIONS: Record<Language, LandingTranslations> = {
     nav_rent: 'Sewa Buat Acara',
     nav_partner: 'Jadi Mitra Minja',
     admin_status: 'Layanan Konsultasi Online',
-    chat_admin_btn: 'Buka Gallery kamu',
+    chat_admin_btn: 'Buka Galeri Kamu',
     hero_badge: 'FOTO SERU BARENG MINJA • SIMPAN KENANGAN MANIS',
     hero_title: 'Momen Bahagia Bareng Sahabat, Sayang Banget Kalau Cuma Lewat.',
     hero_title_highlight: 'Sayang Banget Kalau Cuma Lewat.',
@@ -304,7 +304,7 @@ export const TRANSLATIONS: Record<Language, LandingTranslations> = {
     about_cta_consult: 'Konsultasi Momen Acara',
     about_cta_explore: 'Jelajahi Beranda',
     about_quote_heart:
-      '"Kamera boleh canggih, tapi rasa haru saat memegang cetakan strip basah yang baru keluar dari bilik... itu keajaiban yang tak tergantikan."',
+      '"Kamera boleh canggih, tapi rasa haru saat memegang cetakan strip hangat yang baru keluar dari bilik... itu keajaiban yang tak tergantikan."',
     about_photo_badge_1: 'BILIK BUNGA MATAHARI #01',
     about_photo_badge_2: 'ORIGINAL STRIP MINJA',
     about_story_tag: 'TITIK MULA PERJALANAN',

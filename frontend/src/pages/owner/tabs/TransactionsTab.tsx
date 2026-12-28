@@ -112,16 +112,18 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
       {transactionSummary && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-3">
           <div className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-slate-900 border border-slate-800">
-            <span className="text-[10px] uppercase font-bold text-slate-400 block">Total Omzet Transaksi</span>
+            <span className="text-[10px] uppercase font-bold text-slate-400 block truncate">
+              Omzet {transactionSummary.periodLabel || 'Periode Terpilih'}
+            </span>
             <span className="text-sm sm:text-lg font-black text-white font-mono mt-0.5 block truncate">
-              Rp {transactionSummary.totalGrossRevenue.toLocaleString('id-ID')}
+              Rp {(transactionSummary.periodGrossRevenue ?? transactionSummary.totalGrossRevenue).toLocaleString('id-ID')}
             </span>
             <span className="text-[10px] text-slate-400 mt-0.5 block truncate">
-              {transactionSummary.totalTransactions} Transaksi Terdata
+              {transactionSummary.periodTransactionsCount ?? transactionSummary.totalTransactions} Transaksi Terdata
             </span>
           </div>
           <div className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-indigo-500/10 border border-indigo-500/20">
-            <span className="text-[10px] uppercase font-bold text-indigo-400 block">QRIS Midtrans</span>
+            <span className="text-[10px] uppercase font-bold text-indigo-400 block">QRIS (DOKU)</span>
             <span className="text-sm sm:text-lg font-black text-indigo-300 font-mono mt-0.5 block truncate">
               Rp {(transactionSummary.breakdown?.qris?.totalRevenue || 0).toLocaleString('id-ID')}
             </span>
@@ -161,7 +163,10 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
           {/* Filter Date Mode */}
           <select
             value={txDateMode}
-            onChange={(e) => setTxDateMode(e.target.value as any)}
+            onChange={(e) => {
+              setTxDateMode(e.target.value as any);
+              setTxPage(1);
+            }}
             className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
           >
             <option value="today">Hari Ini</option>
@@ -174,7 +179,10 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
             <input
               type="date"
               value={txSelectedDate}
-              onChange={(e) => setTxSelectedDate(e.target.value)}
+              onChange={(e) => {
+                setTxSelectedDate(e.target.value);
+                setTxPage(1);
+              }}
               className="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-white"
             />
           )}
@@ -183,7 +191,10 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
             <input
               type="month"
               value={txSelectedMonth}
-              onChange={(e) => setTxSelectedMonth(e.target.value)}
+              onChange={(e) => {
+                setTxSelectedMonth(e.target.value);
+                setTxPage(1);
+              }}
               className="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-white"
             />
           )}
@@ -193,14 +204,20 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
               <input
                 type="date"
                 value={txStartDate}
-                onChange={(e) => setTxStartDate(e.target.value)}
+                onChange={(e) => {
+                  setTxStartDate(e.target.value);
+                  setTxPage(1);
+                }}
                 className="bg-slate-950 border border-slate-800 rounded-xl px-2 py-1.5 text-xs text-white"
               />
               <span className="text-xs text-slate-500">s/d</span>
               <input
                 type="date"
                 value={txEndDate}
-                onChange={(e) => setTxEndDate(e.target.value)}
+                onChange={(e) => {
+                  setTxEndDate(e.target.value);
+                  setTxPage(1);
+                }}
                 className="bg-slate-950 border border-slate-800 rounded-xl px-2 py-1.5 text-xs text-white"
               />
             </div>
@@ -209,11 +226,14 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
           {/* Filter Kategori */}
           <select
             value={txCategoryFilter}
-            onChange={(e) => setTxCategoryFilter(e.target.value as any)}
+            onChange={(e) => {
+              setTxCategoryFilter(e.target.value as any);
+              setTxPage(1);
+            }}
             className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
           >
             <option value="ALL">Semua Kategori</option>
-            <option value="QRIS_MIDTRANS">QRIS Midtrans</option>
+            <option value="QRIS">QRIS (DOKU)</option>
             <option value="CASH_DESK">Tunai Kasir</option>
             <option value="CASH_PASSCODE">Kode Akses PASS</option>
             <option value="EXTRA_PRINTS">Cetak Tambahan</option>
@@ -223,11 +243,14 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
           {/* Filter Status */}
           <select
             value={txStatusFilter}
-            onChange={(e) => setTxStatusFilter(e.target.value as any)}
+            onChange={(e) => {
+              setTxStatusFilter(e.target.value as any);
+              setTxPage(1);
+            }}
             className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
           >
             <option value="ALL">Semua Status</option>
-            <option value="SETTLED">Lunas (SETTLED)</option>
+            <option value="SETTLEMENT">Lunas (SETTLEMENT)</option>
             <option value="PENDING">Menunggu (PENDING)</option>
             <option value="EXPIRED">Kedaluwarsa (EXPIRED)</option>
             <option value="CANCELLED">Dibatalkan (CANCELLED)</option>
@@ -238,7 +261,10 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
             type="text"
             placeholder="Cari order ID / kasir..."
             value={txSearchQuery}
-            onChange={(e) => setTxSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setTxSearchQuery(e.target.value);
+              setTxPage(1);
+            }}
             className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 flex-1 min-w-[150px]"
           />
         </div>

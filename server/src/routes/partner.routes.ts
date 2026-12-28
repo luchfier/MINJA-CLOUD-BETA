@@ -4,9 +4,11 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { PartnerService } from '../services/partner.service.js';
+import { formatWibDateYmd, parseSafeInt } from '../utils/date.util.js';
 import { VoucherService } from '../services/voucher.service.js';
-import { createVoucherSchema } from '../schemas/voucher.schema.js';
+import { createVoucherSchema, updateVoucherSchema } from '../schemas/voucher.schema.js';
 import { requireAdminAuth, requirePartnerAuth } from '../middleware/auth.middleware.js';
+import { createRateLimiter } from '../middleware/rateLimit.middleware.js';
 import { sendSuccess, sendError, ErrorCode } from '../middleware/error.middleware.js';
 
 const partnerLoginSchema = z.object({
@@ -17,7 +19,7 @@ const partnerLoginSchema = z.object({
 const createPartnerSchema = z.object({
   name: z.string().min(2, 'Nama mitra minimal 2 karakter'),
   email: z.string().email('Format email tidak valid'),
-  password: z.string().min(4, 'Kata sandi minimal 4 karakter'),
+  password: z.string().min(6, 'Kata sandi minimal 6 karakter'),
   phone: z.string().optional(),
   revenueSharePct: z.number().int().min(0).max(100).optional(),
 });
@@ -34,8 +36,21 @@ const updatePartnerSchema = z.object({
   receiptSocial: z.string().nullable().optional(),
   receiptPolicy: z.string().nullable().optional(),
   receiptPaperWidth: z.number().int().nullable().optional(),
-  receiptConfig: z.any().optional(),
+  receiptConfig: z.record(z.string(), z.unknown()).nullable().optional(),
   isActive: z.boolean().optional(),
+});
+
+// Whitelist ketat profil mandiri Mitra (DILARANG menyertakan revenueSharePct, isActive, password, email)
+const updateOwnPartnerProfileSchema = z.object({
+  name: z.string().min(2).max(120).optional(),
+  phone: z.string().max(40).nullable().optional(),
+  receiptHeader: z.string().max(300).nullable().optional(),
+  receiptFooter: z.string().max(400).nullable().optional(),
+  receiptAddress: z.string().max(300).nullable().optional(),
+  receiptSocial: z.string().max(120).nullable().optional(),
+  receiptPolicy: z.string().max(500).nullable().optional(),
+  receiptPaperWidth: z.number().int().min(48).max(100).nullable().optional(),
+  receiptConfig: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 const createPartnerPassSchema = z.object({
@@ -55,29 +70,6 @@ const extendPartnerPassSchema = z.object({
 
 const revokePartnerPassSchema = z.object({
   reason: z.string().max(200).optional(),
-});
-
-const createPartnerPackageSchema = z.object({
-  name: z.string().min(2, 'Nama paket minimal 2 karakter'),
-  description: z.string().optional(),
-  price: z.number().int().min(0, 'Harga tidak boleh negatif'),
-  durationSeconds: z.number().int().min(30).default(300),
-  maxShots: z.number().int().min(1).default(8),
-  maxSelections: z.number().int().min(1).default(4),
-  defaultPrints: z.number().int().min(1).default(2),
-  additionalPrintPrice: z.number().int().min(0).default(10000),
-});
-
-const updatePartnerPackageSchema = z.object({
-  name: z.string().min(2).optional(),
-  description: z.string().optional(),
-  price: z.number().int().min(0).optional(),
-  durationSeconds: z.number().int().min(30).optional(),
-  maxShots: z.number().int().min(1).optional(),
-  maxSelections: z.number().int().min(1).optional(),
-  defaultPrints: z.number().int().min(1).optional(),
-  additionalPrintPrice: z.number().int().min(0).optional(),
-  isActive: z.boolean().optional(),
 });
 
 const assignKioskSchema = z.object({
@@ -101,6 +93,12 @@ const updateOperatorSchema = z.object({
 export async function partnerRoutes(app: FastifyInstance): Promise<void> {
   const partnerService = new PartnerService(app.prisma);
   const voucherService = new VoucherService(app.prisma);
+  const partnerLoginRateLimiter = createRateLimiter({
+    max: 15,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'partner-login',
+    message: 'Terlalu banyak percobaan login Mitra. Silakan tunggu 1 menit.',
+  });
 
   /**
    * POST /api/partner/login & /api/partner/auth/login
@@ -111,8 +109,8 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
     const result = await partnerService.partnerLogin(body.email, body.password);
     sendSuccess(reply, result);
   };
-  app.post('/api/partner/login', handlePartnerLogin);
-  app.post('/api/partner/auth/login', handlePartnerLogin);
+  app.post('/api/partner/login', { preHandler: [partnerLoginRateLimiter] }, handlePartnerLogin);
+  app.post('/api/partner/auth/login', { preHandler: [partnerLoginRateLimiter] }, handlePartnerLogin);
 
   /**
    * POST /api/partner/auth/change-password
@@ -257,8 +255,8 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
       period: query.period,
       status: query.status,
       search: query.search,
-      page: query.page ? parseInt(query.page, 10) : 1,
-      limit: query.limit ? parseInt(query.limit, 10) : 20,
+      page: parseSafeInt(query.page, 1, { min: 1, max: 10000 }),
+      limit: parseSafeInt(query.limit, 20, { min: 1, max: 100 }),
     });
     sendSuccess(reply, result);
   });
@@ -279,7 +277,7 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
     };
 
     const csvData = await partnerService.exportPartnerTransactionsCsv(partnerId, query);
-    const dateStr = new Date().toISOString().slice(0, 10);
+    const dateStr = formatWibDateYmd();
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="transaksi-mitra-${dateStr}.csv"`);
     return reply.send(csvData);
@@ -305,65 +303,25 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
       startDate: query.startDate,
       endDate: query.endDate,
       search: query.search,
-      page: query.page ? parseInt(query.page, 10) : 1,
-      limit: query.limit ? parseInt(query.limit, 10) : 20,
+      page: parseSafeInt(query.page, 1, { min: 1, max: 10000 }),
+      limit: parseSafeInt(query.limit, 20, { min: 1, max: 100 }),
     });
     sendSuccess(reply, result);
   });
 
   /**
-   * GET /api/partner/packages
-   * Daftar paket dan status aktif/nonaktif per booth mitra
+   * POST /api/partner/sessions/:id/resend-email
+   * Mengirim ulang link galeri 48 jam ke email pelanggan (khusus sesi milik booth mitra)
    */
-  app.get('/api/partner/packages', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
-    const partnerId = request.partnerId!;
-    const result = await partnerService.getPartnerPackages(partnerId);
-    sendSuccess(reply, result);
-  });
-
-  /**
-   * POST /api/partner/packages
-   * Mitra: Membuat paket sesi custom baru
-   */
-  app.post('/api/partner/packages', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
-    const partnerId = request.partnerId!;
-    const body = createPartnerPackageSchema.parse(request.body);
-    const created = await partnerService.createPartnerPackage(partnerId, body);
-    sendSuccess(reply, created, 201);
-  });
-
-  /**
-   * PATCH /api/partner/packages/:id
-   * Mitra: Memperbarui paket sesi custom
-   */
-  app.patch('/api/partner/packages/:id', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
+  app.post('/api/partner/sessions/:id/resend-email', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
     const partnerId = request.partnerId!;
     const params = request.params as { id: string };
-    const body = updatePartnerPackageSchema.parse(request.body);
-    const updated = await partnerService.updatePartnerPackage(partnerId, params.id, body);
-    sendSuccess(reply, updated);
-  });
-
-  /**
-   * DELETE /api/partner/packages/:id
-   * Mitra: Menghapus paket sesi custom
-   */
-  app.delete('/api/partner/packages/:id', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
-    const partnerId = request.partnerId!;
-    const params = request.params as { id: string };
-    const result = await partnerService.deletePartnerPackage(partnerId, params.id);
-    sendSuccess(reply, result);
-  });
-
-  /**
-   * PATCH /api/partner/kiosks/:id/packages
-   * Mengatur paket aktif/nonaktif pada booth tertentu
-   */
-  app.patch('/api/partner/kiosks/:id/packages', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
-    const partnerId = request.partnerId!;
-    const params = request.params as { id: string };
-    const body = z.object({ disabledPackageIds: z.array(z.string()) }).parse(request.body);
-    const result = await partnerService.updateKioskPackages(partnerId, params.id, body.disabledPackageIds);
+    const body = z
+      .object({
+        targetEmail: z.string().trim().email('Format email tidak valid').optional(),
+      })
+      .parse(request.body || {});
+    const result = await partnerService.resendSessionEmail(partnerId, params.id, body.targetEmail);
     sendSuccess(reply, result);
   });
 
@@ -435,6 +393,18 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   /**
+   * PATCH /api/partner/vouchers/:id
+   * Memperbarui detail voucher milik mitra
+   */
+  app.patch('/api/partner/vouchers/:id', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
+    const partnerId = request.partnerId!;
+    const params = request.params as { id: string };
+    const body = updateVoucherSchema.parse(request.body);
+    const updated = await voucherService.updateVoucher(params.id, { ...body, partnerId: undefined }, partnerId);
+    sendSuccess(reply, updated);
+  });
+
+  /**
    * PATCH /api/partner/vouchers/:id/toggle
    * Mengaktifkan/menonaktifkan voucher mitra
    */
@@ -458,12 +428,12 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
 
   /**
    * PATCH /api/partner/profile
-   * Mitra: Memperbarui profil sendiri (nama, kontak, template struk thermal)
+   * Mitra: Memperbarui profil sendiri (nama, kontak, template struk thermal — dilarang ubah bagi hasil/status/password)
    */
   app.patch('/api/partner/profile', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
     const partnerId = request.partnerId!;
-    const body = updatePartnerSchema.parse(request.body);
-    const updated = await partnerService.updatePartner(partnerId, body);
+    const body = updateOwnPartnerProfileSchema.parse(request.body);
+    const updated = await partnerService.updatePartner(partnerId, body, { allowAdminFields: false });
     sendSuccess(reply, updated);
   });
 
@@ -474,7 +444,7 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/partner/passes', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
     const partnerId = request.partnerId!;
     const query = request.query as { limit?: string };
-    const limit = query.limit ? parseInt(query.limit, 10) : 100;
+    const limit = parseSafeInt(query.limit, 100, { min: 1, max: 500 });
     const passes = await partnerService.getPartnerPasses(partnerId, limit);
     sendSuccess(reply, passes);
   });
@@ -544,15 +514,14 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
 
   /**
    * PATCH /api/partner/kiosks/:id
-   * Mitra: Mengedit nama, lokasi, kode booth miliknya
+   * Mitra: Mengedit nama, lokasi, dan kapasitas kertas booth miliknya (kode booth dikunci Super Admin)
    */
   app.patch('/api/partner/kiosks/:id', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
     const partnerId = request.partnerId!;
     const params = request.params as { id: string };
     const body = z.object({
-      name: z.string().min(2).optional(),
-      location: z.string().min(2).optional(),
-      code: z.string().optional(),
+      name: z.string().min(2).max(120).optional(),
+      location: z.string().min(2).max(200).optional(),
       paperRollCapacity: z.number().int().min(50).max(2000).optional(),
     }).parse(request.body);
     const result = await partnerService.updatePartnerKiosk(partnerId, params.id, body);
@@ -591,7 +560,10 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
    */
   const handleCreatePartner = async (request: any, reply: any) => {
     const body = createPartnerSchema.parse(request.body);
-    const created = await partnerService.createPartner(body);
+    const created = await partnerService.createPartner(body, {
+      adminId: request.admin?.sub ?? null,
+      ipAddress: request.ip,
+    });
     sendSuccess(reply, created, 201);
   };
   app.post('/api/admin/partners', { preHandler: [requireAdminAuth] }, handleCreatePartner);
@@ -604,7 +576,7 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
   const handleUpdatePartner = async (request: any, reply: any) => {
     const params = request.params as { id: string };
     const body = updatePartnerSchema.parse(request.body);
-    const updated = await partnerService.updatePartner(params.id, body);
+    const updated = await partnerService.updatePartner(params.id, body, { allowAdminFields: true });
     sendSuccess(reply, updated);
   };
   app.patch('/api/admin/partners/:id', { preHandler: [requireAdminAuth] }, handleUpdatePartner);
@@ -616,7 +588,10 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
    */
   const handleDeletePartner = async (request: any, reply: any) => {
     const params = request.params as { id: string };
-    const result = await partnerService.deletePartner(params.id);
+    const result = await partnerService.deletePartner(params.id, {
+      adminId: request.admin?.sub ?? null,
+      ipAddress: request.ip,
+    });
     sendSuccess(reply, result);
   };
   app.delete('/api/admin/partners/:id', { preHandler: [requireAdminAuth] }, handleDeletePartner);

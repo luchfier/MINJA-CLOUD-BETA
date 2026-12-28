@@ -15,13 +15,14 @@ import {
   PartnerFinancialAnalyticsResponse,
   PartnerTransactionItem,
   PartnerSessionItem,
-  PartnerPackageItem,
-  CreatePartnerPackageRequest,
   PartnerVoucherItem,
   CreatePartnerVoucherRequest,
   RecentSessionItem,
+  AdminProfileDto,
+  OwnerAuditLogItem,
+  SystemHealthDto,
+  OwnerCloudSettingsDto,
 } from '../types/api';
-import { PackageItem } from '../types/package';
 import { PublicBrandingConfig } from '../types/theme';
 
 export function getApiBaseUrl(): string {
@@ -30,11 +31,11 @@ export function getApiBaseUrl(): string {
   if (typeof window !== 'undefined') {
     const { hostname, port, protocol } = window.location;
     if (port === '5174' || port === '5173') {
-      return `${protocol}//${hostname}:4000/api`;
+      return `${protocol}//${hostname}:3000/api`;
     }
     return `${window.location.origin}/api`;
   }
-  return 'http://localhost:4000/api';
+  return 'http://localhost:3000/api';
 }
 
 const API_BASE = getApiBaseUrl();
@@ -66,11 +67,39 @@ function notifyUnauthorized(url?: string): void {
   }
 }
 
-async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const res = await fetch(input, init);
-  if (res.status === 401) {
+interface ApiFetchOptions extends RequestInit {
+  /** Jangan memicu event global logout saat HTTP 401 (khusus endpoint login / konfirmasi sandi) */
+  suppressUnauthorizedEvent?: boolean;
+  /** Endpoint verifikasi password: hanya logout jika 401 benar-benar karena token/sesi kadaluarsa */
+  isPasswordCheck?: boolean;
+}
+
+async function apiFetch(input: RequestInfo | URL, init?: ApiFetchOptions): Promise<Response> {
+  const { suppressUnauthorizedEvent, isPasswordCheck, ...fetchInit } = init || {};
+  const res = await fetch(input, fetchInit);
+  if (res.status === 401 && !suppressUnauthorizedEvent) {
     const urlStr = typeof input === 'string' ? input : (input as any)?.url || '';
-    notifyUnauthorized(urlStr);
+    // Endpoint login tidak pernah boleh memicu logout global
+    const isLoginEndpoint = /\/(admin|partner|operator)\/login(\?|$)/i.test(urlStr);
+    if (!isLoginEndpoint) {
+      if (isPasswordCheck) {
+        // Bedakan 401 karena salah currentPassword vs 401 karena JWT kadaluarsa
+        const clonedBody = await res.clone().json().catch(() => null);
+        const errCode = String(clonedBody?.error?.code || '').toUpperCase();
+        const errMsg = String(clonedBody?.error?.message || '').toLowerCase();
+        const looksLikeWrongPassword =
+          errCode === 'INVALID_CREDENTIALS' ||
+          errCode === 'INVALID_PASSWORD' ||
+          errMsg.includes('password') ||
+          errMsg.includes('sandi') ||
+          errMsg.includes('pin');
+        if (!looksLikeWrongPassword) {
+          notifyUnauthorized(urlStr);
+        }
+      } else {
+        notifyUnauthorized(urlStr);
+      }
+    }
   }
   return res;
 }
@@ -90,20 +119,13 @@ const DEFAULT_PUBLIC_BRANDING: PublicBrandingConfig = {
   wallpaperUrl: '',
   primaryColor: '#F59E0B',
   accentColor: '#38BDF8',
-  darkSurfaceColor: '#0E131F',
-  backgroundBlur: 8,
-  backgroundOverlayOpacity: 50,
-  backgroundFit: 'cover',
-  backgroundOpacity: 100,
-  logoHeight: 64,
-  glassmorphismIntensity: 'medium',
-  enableVignette: true,
   whatsappNumber: '6281321699090',
   instagramHandle: '@minjabooth',
   studioAddress: 'Lokasi Booth Minja Studio',
   promoHeadline: 'Sewa Photobooth Profesional untuk Wedding & Acara Spesial',
   promoSubheadline:
     'Hadirkan keseruan tanpa batas di pesta Anda dengan cetak foto lab studio 10×15 cm unlimited, desain frame kustom nama pengantin / logo acara, properti foto, dan crew ramah yang siap memeriahkan pesta Anda.',
+  eventPackages: [],
 };
 
 export class CloudApi {
@@ -124,14 +146,6 @@ export class CloudApi {
             wallpaperUrl: d.wallpaperUrl || '',
             primaryColor: d.primaryColor || DEFAULT_PUBLIC_BRANDING.primaryColor,
             accentColor: d.secondaryColor || d.accentColor || DEFAULT_PUBLIC_BRANDING.accentColor,
-            darkSurfaceColor: d.darkSurfaceColor || DEFAULT_PUBLIC_BRANDING.darkSurfaceColor,
-            backgroundBlur: d.backgroundBlur ?? DEFAULT_PUBLIC_BRANDING.backgroundBlur ?? 8,
-            backgroundOverlayOpacity: d.backgroundOverlayOpacity ?? DEFAULT_PUBLIC_BRANDING.backgroundOverlayOpacity ?? 50,
-            backgroundFit: d.backgroundFit || DEFAULT_PUBLIC_BRANDING.backgroundFit || 'cover',
-            backgroundOpacity: d.backgroundOpacity ?? DEFAULT_PUBLIC_BRANDING.backgroundOpacity ?? 100,
-            logoHeight: d.logoHeight ?? DEFAULT_PUBLIC_BRANDING.logoHeight ?? 64,
-            glassmorphismIntensity: d.glassmorphismIntensity || DEFAULT_PUBLIC_BRANDING.glassmorphismIntensity || 'medium',
-            enableVignette: d.enableVignette !== undefined ? d.enableVignette : true,
             whatsappNumber: d.whatsappNumber || DEFAULT_PUBLIC_BRANDING.whatsappNumber,
             instagramHandle: d.instagramHandle || DEFAULT_PUBLIC_BRANDING.instagramHandle,
             studioAddress: d.studioAddress || DEFAULT_PUBLIC_BRANDING.studioAddress,
@@ -151,57 +165,19 @@ export class CloudApi {
     return { success: true, data: DEFAULT_PUBLIC_BRANDING, timestamp: new Date().toISOString() };
   }
 
-  async getPackages(kioskId?: string): Promise<ApiResponse<PackageItem[]>> {
-    try {
-      const url = kioskId ? `${API_BASE}/packages?kioskId=${encodeURIComponent(kioskId)}` : `${API_BASE}/packages`;
-      const res = await apiFetch(url);
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success && Array.isArray(json.data)) {
-          const mapped: PackageItem[] = json.data.map((p: any, idx: number) => {
-            const b = p.badge?.trim() || p.badgeText?.trim() || (idx === 1 ? 'Paling Populer' : undefined);
-            return {
-              id: p.id,
-              name: p.name,
-              badge: b,
-              badgeText: b,
-              description: p.description || '',
-              price: p.price,
-              durationSeconds: p.durationSeconds || 180,
-              printCopies: p.defaultPrints ?? p.printCopies ?? 1,
-              additionalPrintPrice: p.additionalPrintPrice ?? 15000,
-              maxPhotos: p.maxShots || p.maxPhotos || 6,
-              colorGradient: p.colorGradient || (idx === 1 ? 'from-amber-500 to-amber-600' : 'from-sky-500 to-sky-600'),
-              isActive: p.isActive ?? true,
-              sortOrder: p.sortOrder ?? idx,
-            };
-          });
-          return { success: true, data: mapped, timestamp: json.timestamp || new Date().toISOString() };
-        }
-      }
-      return errResponse('FETCH_ERROR', 'Gagal memuat daftar paket');
-    } catch (e: any) {
-      console.warn('[CloudApi] Gagal memuat paket dari backend:', e);
-      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi ke backend gagal');
-    }
-  }
-
   // ==========================================
   // 2. Super Admin / Owner Portal (/owner)
   // ==========================================
   async loginAdmin(
-    usernameOrPin: string,
-    password?: string
+    username: string,
+    password: string
   ): Promise<ApiResponse<{ token: string; expiresAt?: string; expiresIn?: number; admin?: { id: string; username: string; email?: string | null } }>> {
     try {
-      const payload = password !== undefined
-        ? { username: usernameOrPin, password }
-        : { pin: usernameOrPin };
-
       const res = await apiFetch(`${API_BASE}/admin/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ username, password }),
+        suppressUnauthorizedEvent: true,
       });
       const json = await res.json().catch(() => null);
       if (res.ok && json?.success) {
@@ -223,6 +199,7 @@ export class CloudApi {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ currentPassword: currentPass, newPassword: newPass }),
+        isPasswordCheck: true,
       });
       const json = await res.json().catch(() => null);
       if (res.ok && json?.success) {
@@ -235,8 +212,122 @@ export class CloudApi {
     }
   }
 
-  async changePin(token: string, currentPin: string, newPin: string): Promise<ApiResponse<{ message: string }>> {
-    return this.changePassword(token, currentPin, newPin);
+  async logoutAdmin(token?: string): Promise<void> {
+    if (!token) return;
+    try {
+      await fetch(`${API_BASE}/admin/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      // Abaikan error jaringan saat logout
+    }
+  }
+
+  async getAdminProfile(token: string): Promise<ApiResponse<AdminProfileDto>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/admin/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse(err?.error?.code || 'FETCH_FAILED', err?.error?.message || 'Gagal memuat profil admin');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi backend gagal');
+    }
+  }
+
+  async updateAdminProfile(
+    token: string,
+    data: { username?: string; email?: string | null; currentPassword: string }
+  ): Promise<ApiResponse<AdminProfileDto>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/admin/profile`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(data),
+        isPasswordCheck: true,
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) return json;
+      return errResponse(
+        json?.error?.code || 'UPDATE_FAILED',
+        json?.error?.message || 'Gagal memperbarui profil admin'
+      );
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi backend gagal');
+    }
+  }
+
+  async getOwnerSettings(token: string): Promise<ApiResponse<OwnerCloudSettingsDto>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/owner/settings`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse(err?.error?.code || 'FETCH_FAILED', err?.error?.message || 'Gagal memuat pengaturan sistem');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi backend gagal');
+    }
+  }
+
+  async updateOwnerSettings(
+    token: string,
+    data: Partial<OwnerCloudSettingsDto>
+  ): Promise<ApiResponse<OwnerCloudSettingsDto>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/owner/settings`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(data),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) return json;
+      return errResponse(
+        json?.error?.code || 'UPDATE_FAILED',
+        json?.error?.message || 'Gagal menyimpan pengaturan branding'
+      );
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi backend gagal');
+    }
+  }
+
+  async getOwnerAuditLogs(
+    token: string,
+    params?: { action?: string; search?: string; page?: number; limit?: number }
+  ): Promise<ApiResponse<{ items: OwnerAuditLogItem[]; total: number; page: number; limit: number; totalPages: number }>> {
+    try {
+      const q = new URLSearchParams();
+      if (params?.action && params.action !== 'ALL') q.append('action', params.action);
+      if (params?.search) q.append('search', params.search);
+      if (params?.page) q.append('page', String(params.page));
+      if (params?.limit) q.append('limit', String(params.limit));
+      const res = await apiFetch(`${API_BASE}/owner/audit-logs?${q.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse(err?.error?.code || 'FETCH_FAILED', err?.error?.message || 'Gagal memuat audit log');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi backend gagal');
+    }
+  }
+
+  async getSystemHealth(): Promise<ApiResponse<SystemHealthDto>> {
+    try {
+      const res = await fetch(`${API_BASE}/system/health`);
+      if (res.ok) return await res.json();
+      return errResponse('HEALTH_FAILED', 'Gagal memeriksa status sistem');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Server tidak terjangkau');
+    }
   }
 
   async ownerResendEmail(sessionId: string, targetEmail?: string, token?: string): Promise<ApiResponse<{ sent: boolean; message: string }>> {
@@ -275,9 +366,10 @@ export class CloudApi {
         return await res.json();
       }
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
+      const err = await res.json().catch(() => ({}));
+      return errResponse(err?.error?.code || 'UPDATE_FAILED', err?.error?.message || 'Gagal mengubah status voucher');
     } catch (e) {
       console.warn('[CloudApi] Gagal toggleOwnerVoucher via backend:', e);
     }
@@ -295,9 +387,10 @@ export class CloudApi {
         return await res.json();
       }
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
+      const err = await res.json().catch(() => ({}));
+      return errResponse(err?.error?.code || 'DELETE_FAILED', err?.error?.message || 'Gagal menghapus voucher');
     } catch (e) {
       console.warn('[CloudApi] Gagal deleteOwnerVoucher via backend:', e);
     }
@@ -348,7 +441,6 @@ export class CloudApi {
         return await res.json();
       }
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
     } catch (e) {
@@ -389,7 +481,6 @@ export class CloudApi {
         return await res.json();
       }
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
     } catch (e) {
@@ -413,7 +504,7 @@ export class CloudApi {
       search?: string;
     },
     token?: string
-  ): Promise<string> {
+  ): Promise<string | null> {
     try {
       const queryParams = new URLSearchParams();
       if (filters?.category && filters.category !== 'ALL') queryParams.append('category', filters.category);
@@ -435,10 +526,11 @@ export class CloudApi {
       if (res.ok) {
         return await res.text();
       }
+      return null;
     } catch (e) {
       console.warn('[CloudApi] Gagal mengekspor CSV dari backend:', e);
+      return null;
     }
-    return 'ORDER_ID,SESSION_CODE,PAKET,KATEGORI,STATUS,GROSS_AMOUNT,WAKTU\n';
   }
 
   async getNetworkFinancialAnalytics(
@@ -465,7 +557,6 @@ export class CloudApi {
       });
       if (res.ok) return await res.json();
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
     } catch (e) {
@@ -485,7 +576,6 @@ export class CloudApi {
       });
       if (res.ok) return await res.json();
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
     } catch (e) {
@@ -520,7 +610,6 @@ export class CloudApi {
       });
       if (res.ok) return await res.json();
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
     } catch (e) {
@@ -546,11 +635,10 @@ export class CloudApi {
       });
       if (res.ok) return await res.json();
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
       const err = await res.json().catch(() => ({}));
-      return errResponse(err.code || 'RESET_PIN_FAILED', err.message || 'Gagal mereset PIN operator');
+      return errResponse(err?.error?.code || err?.code || 'RESET_PIN_FAILED', err?.error?.message || err?.message || 'Gagal mereset PIN operator');
     } catch (e) {
       console.warn('[CloudApi] Gagal resetOperatorPin:', e);
       return errResponse('NETWORK_ERROR', 'Gagal terhubung ke server');
@@ -572,41 +660,12 @@ export class CloudApi {
       });
       if (res.ok) return await res.json();
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
       const err = await res.json().catch(() => ({}));
-      return errResponse(err.code || 'RESET_FAILED', err.message || 'Gagal mereset sesi booth');
+      return errResponse(err?.error?.code || err?.code || 'RESET_FAILED', err?.error?.message || err?.message || 'Gagal mereset sesi booth');
     } catch (e) {
       console.warn('[CloudApi] Gagal remoteResetKioskSession:', e);
-      return errResponse('NETWORK_ERROR', 'Gagal terhubung ke server');
-    }
-  }
-
-  async updateKioskPackages(
-    kioskId: string,
-    disabledPackageIds: string[],
-    token?: string
-  ): Promise<ApiResponse<{ success: boolean; disabledPackageIds: string[]; message: string }>> {
-    try {
-      const url = `${API_BASE}/owner/kiosks/${kioskId}/packages`;
-      const res = await apiFetch(url, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ disabledPackageIds }),
-      });
-      if (res.ok) return await res.json();
-      if (res.status === 401) {
-        notifyUnauthorized(url);
-        return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
-      }
-      const err = await res.json().catch(() => ({}));
-      return errResponse(err.code || 'UPDATE_FAILED', err.message || 'Gagal menyimpan konfigurasi paket');
-    } catch (e) {
-      console.warn('[CloudApi] Gagal updateKioskPackages:', e);
       return errResponse('NETWORK_ERROR', 'Gagal terhubung ke server');
     }
   }
@@ -619,7 +678,6 @@ export class CloudApi {
       });
       if (res.ok) return await res.json();
       if (res.status === 401) {
-        notifyUnauthorized(url);
         return errResponse('UNAUTHORIZED', 'Sesi login kedaluwarsa');
       }
     } catch (e) {
@@ -630,7 +688,15 @@ export class CloudApi {
 
   async createOwnerKiosk(
     token: string | undefined,
-    data: { name: string; location: string; code?: string; paperRollCapacity?: number }
+    data: {
+      name: string;
+      location: string;
+      code?: string;
+      paperRollCapacity?: number;
+      partnerId?: string | null;
+      isLocked?: boolean;
+      lockReason?: string;
+    }
   ): Promise<ApiResponse<KioskItem>> {
     const url = `${API_BASE}/owner/kiosks`;
     try {
@@ -645,6 +711,29 @@ export class CloudApi {
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
       return errResponse('CREATE_FAILED', err?.error?.message || 'Gagal mendaftarkan mesin booth');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi ke backend gagal');
+    }
+  }
+
+  async updateOwnerKiosk(
+    token: string | undefined,
+    id: string,
+    data: { name?: string; location?: string; paperRollCapacity?: number; partnerId?: string | null }
+  ): Promise<ApiResponse<KioskItem>> {
+    const url = `${API_BASE}/owner/kiosks/${encodeURIComponent(id)}`;
+    try {
+      const res = await apiFetch(url, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(data),
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse('UPDATE_FAILED', err?.error?.message || 'Gagal memperbarui data booth');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi ke backend gagal');
     }
@@ -782,7 +871,7 @@ export class CloudApi {
   async updateAdminPartner(
     token: string | undefined,
     id: string,
-    data: { name?: string; email?: string; password?: string; phone?: string; revenueSharePct?: number; receiptHeader?: string; receiptFooter?: string; isActive?: boolean }
+    data: { name?: string; email?: string; password?: string; phone?: string | null; revenueSharePct?: number; receiptHeader?: string | null; receiptFooter?: string | null; isActive?: boolean }
   ): Promise<ApiResponse<PartnerItem>> {
     try {
       const res = await apiFetch(`${API_BASE}/admin/partners/${encodeURIComponent(id)}`, {
@@ -826,12 +915,28 @@ export class CloudApi {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password: pass }),
+        suppressUnauthorizedEvent: true,
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
       return errResponse('LOGIN_FAILED', err?.error?.message || 'Email atau kata sandi mitra salah.');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Gagal menghubungi server.');
+    }
+  }
+
+  async getPartnerProfile(
+    token?: string
+  ): Promise<ApiResponse<Omit<PartnerItem, 'kiosksCount' | 'operatorsCount'>>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/partner/me`, {
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse('FETCH_FAILED', err?.error?.message || 'Gagal memuat profil mitra.');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }
   }
 
@@ -879,6 +984,7 @@ export class CloudApi {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ currentPassword, newPassword }),
+        isPasswordCheck: true,
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
@@ -1190,91 +1296,23 @@ export class CloudApi {
     }
   }
 
-  async getPartnerPackages(token: string | undefined): Promise<ApiResponse<{ packages: PartnerPackageItem[]; kiosks: { id: string; code: string; name: string; disabledPackageIds: string[] }[] }>> {
-    try {
-      const res = await apiFetch(`${API_BASE}/partner/packages`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      });
-      if (res.ok) return await res.json();
-      return errResponse('FETCH_FAILED', 'Gagal memuat paket foto');
-    } catch (e: any) {
-      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
-    }
-  }
-
-  async createPartnerPackage(
+  async partnerResendSessionEmail(
     token: string | undefined,
-    data: CreatePartnerPackageRequest
-  ): Promise<ApiResponse<PartnerPackageItem>> {
+    sessionId: string,
+    targetEmail?: string
+  ): Promise<ApiResponse<{ sent: boolean; recipientEmail: string; message: string }>> {
     try {
-      const res = await apiFetch(`${API_BASE}/partner/packages`, {
+      const res = await apiFetch(`${API_BASE}/partner/sessions/${encodeURIComponent(sessionId)}/resend-email`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify(data),
+        body: JSON.stringify(targetEmail?.trim() ? { targetEmail: targetEmail.trim() } : {}),
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
-      return errResponse('CREATE_PACKAGE_FAILED', err?.error?.message || 'Gagal membuat paket');
-    } catch (e: any) {
-      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
-    }
-  }
-
-  async updatePartnerPackage(
-    token: string | undefined,
-    packageId: string,
-    data: Partial<CreatePartnerPackageRequest> & { isActive?: boolean }
-  ): Promise<ApiResponse<PartnerPackageItem>> {
-    try {
-      const res = await apiFetch(`${API_BASE}/partner/packages/${encodeURIComponent(packageId)}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify(data),
-      });
-      if (res.ok) return await res.json();
-      const err = await res.json().catch(() => ({}));
-      return errResponse('UPDATE_PACKAGE_FAILED', err?.error?.message || 'Gagal memperbarui paket');
-    } catch (e: any) {
-      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
-    }
-  }
-
-  async deletePartnerPackage(
-    token: string | undefined,
-    packageId: string
-  ): Promise<ApiResponse<{ success: boolean; message?: string }>> {
-    try {
-      const res = await apiFetch(`${API_BASE}/partner/packages/${encodeURIComponent(packageId)}`, {
-        method: 'DELETE',
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      });
-      if (res.ok) return await res.json();
-      const err = await res.json().catch(() => ({}));
-      return errResponse('DELETE_PACKAGE_FAILED', err?.error?.message || 'Gagal menghapus paket');
-    } catch (e: any) {
-      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
-    }
-  }
-
-  async updatePartnerKioskPackages(token: string | undefined, kioskId: string, disabledPackageIds: string[]): Promise<ApiResponse<any>> {
-    try {
-      const res = await apiFetch(`${API_BASE}/partner/kiosks/${encodeURIComponent(kioskId)}/packages`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ disabledPackageIds }),
-      });
-      if (res.ok) return await res.json();
-      const err = await res.json().catch(() => ({}));
-      return errResponse('UPDATE_FAILED', err?.error?.message || 'Gagal memperbarui paket booth.');
+      return errResponse('RESEND_EMAIL_FAILED', err?.error?.message || 'Gagal mengirim ulang email galeri.');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }
@@ -1356,6 +1394,28 @@ export class CloudApi {
     }
   }
 
+  async updatePartnerVoucher(
+    token: string | undefined,
+    id: string,
+    data: Partial<CreatePartnerVoucherRequest>
+  ): Promise<ApiResponse<PartnerVoucherItem>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/partner/vouchers/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(data),
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse('UPDATE_FAILED', err?.error?.message || 'Gagal memperbarui voucher.');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
+    }
+  }
+
   async togglePartnerVoucher(token: string | undefined, id: string): Promise<ApiResponse<{ id: string; code: string; isActive: boolean }>> {
     try {
       const res = await apiFetch(`${API_BASE}/partner/vouchers/${encodeURIComponent(id)}/toggle`, {
@@ -1393,6 +1453,7 @@ export class CloudApi {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, pin }),
+        suppressUnauthorizedEvent: true,
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
@@ -1402,13 +1463,15 @@ export class CloudApi {
     }
   }
 
-  async getOperatorKioskStatus(token?: string): Promise<ApiResponse<any>> {
+  async getOperatorKioskStatus(token?: string, kioskId?: string): Promise<ApiResponse<any>> {
     try {
-      const res = await apiFetch(`${API_BASE}/operator/kiosk-status`, {
+      const qs = kioskId ? `?kioskId=${encodeURIComponent(kioskId)}` : '';
+      const res = await apiFetch(`${API_BASE}/operator/kiosk-status${qs}`, {
         headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
       if (res.ok) return await res.json();
-      return errResponse('FETCH_FAILED', 'Gagal memeriksa status booth');
+      const err = await res.json().catch(() => ({}));
+      return errResponse('FETCH_FAILED', err?.error?.message || 'Gagal memeriksa status booth');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }
@@ -1416,7 +1479,15 @@ export class CloudApi {
 
   async operatorGeneratePass(
     token: string | undefined,
-    data: { packageId?: string; amount?: number; type?: 'SESSION' | 'EXTRA_PRINT'; extraPrints?: number; customerNote?: string }
+    data: {
+      packageId?: string;
+      amount?: number;
+      type?: 'SESSION' | 'EXTRA_PRINT';
+      extraPrints?: number;
+      customerNote?: string;
+      expiresInMinutes?: number;
+      kioskId?: string;
+    }
   ): Promise<ApiResponse<any>> {
     try {
       const res = await apiFetch(`${API_BASE}/operator/generate-pass`, {
@@ -1441,13 +1512,18 @@ export class CloudApi {
         headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
       if (res.ok) return await res.json();
-      return errResponse('FETCH_FAILED', 'Gagal memuat riwayat pass');
+      const err = await res.json().catch(() => ({}));
+      return errResponse('FETCH_FAILED', err?.error?.message || 'Gagal memuat riwayat pass');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }
   }
 
-  async updateOperatorPaper(token: string | undefined, paperRemaining: number): Promise<ApiResponse<any>> {
+  async updateOperatorPaper(
+    token: string | undefined,
+    paperRemaining: number,
+    kioskId?: string
+  ): Promise<ApiResponse<any>> {
     try {
       const res = await apiFetch(`${API_BASE}/operator/update-paper`, {
         method: 'POST',
@@ -1455,7 +1531,7 @@ export class CloudApi {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ paperRemaining }),
+        body: JSON.stringify(kioskId ? { paperRemaining, kioskId } : { paperRemaining }),
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
@@ -1465,13 +1541,20 @@ export class CloudApi {
     }
   }
 
-  async getOperatorRecentSessions(token?: string, limit = 10): Promise<ApiResponse<RecentSessionItem[]>> {
+  async getOperatorRecentSessions(
+    token?: string,
+    limit = 10,
+    kioskId?: string
+  ): Promise<ApiResponse<RecentSessionItem[]>> {
     try {
-      const res = await apiFetch(`${API_BASE}/operator/recent-sessions?limit=${limit}`, {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (kioskId) params.set('kioskId', kioskId);
+      const res = await apiFetch(`${API_BASE}/operator/recent-sessions?${params.toString()}`, {
         headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
       if (res.ok) return await res.json();
-      return errResponse('FETCH_FAILED', 'Gagal memuat sesi terakhir');
+      const err = await res.json().catch(() => ({}));
+      return errResponse('FETCH_FAILED', err?.error?.message || 'Gagal memuat sesi terakhir');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }
@@ -1506,43 +1589,106 @@ export class CloudApi {
         headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
       if (res.ok) return await res.json();
-      return errResponse('FETCH_FAILED', 'Gagal memuat ringkasan shift');
+      const err = await res.json().catch(() => ({}));
+      return errResponse('FETCH_FAILED', err?.error?.message || 'Gagal memuat ringkasan shift');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }
   }
 
-  async getOperatorPackages(token?: string): Promise<ApiResponse<PackageItem[]>> {
+  async operatorRevokePass(
+    token: string | undefined,
+    passId: string,
+    reason: string
+  ): Promise<ApiResponse<{ id: string; code: string; status: string; amount: number; reason: string }>> {
     try {
-      const res = await apiFetch(`${API_BASE}/operator/packages`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      const res = await apiFetch(`${API_BASE}/operator/passes/${encodeURIComponent(passId)}/revoke`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ reason }),
       });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success && Array.isArray(json.data)) {
-          const mapped: PackageItem[] = json.data.map((p: any, idx: number) => {
-            const b = p.badge?.trim() || p.badgeText?.trim() || (idx === 1 ? 'Paling Populer' : undefined);
-            return {
-              id: p.id,
-              name: p.name,
-              badge: b,
-              badgeText: b,
-              description: p.description || '',
-              price: p.price,
-              durationSeconds: p.durationSeconds || 180,
-              printCopies: p.defaultPrints ?? p.printCopies ?? 1,
-              additionalPrintPrice: p.additionalPrintPrice ?? 15000,
-              maxPhotos: p.maxShots || p.maxPhotos || 6,
-              colorGradient: p.colorGradient || (idx === 1 ? 'from-amber-500 to-amber-600' : 'from-sky-500 to-sky-600'),
-              isActive: p.isActive ?? true,
-              sortOrder: p.sortOrder ?? idx,
-            };
-          });
-          return { success: true, data: mapped, timestamp: json.timestamp || new Date().toISOString() };
-        }
-        return json;
-      }
-      return errResponse('FETCH_FAILED', 'Gagal memuat katalog paket operator');
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse('REVOKE_FAILED', err?.error?.message || 'Gagal membatalkan kode PASS.');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
+    }
+  }
+
+  async operatorResendSessionEmail(
+    token: string | undefined,
+    sessionId: string,
+    targetEmail?: string
+  ): Promise<ApiResponse<{ sent: boolean; recipientEmail: string; message: string }>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/operator/sessions/${encodeURIComponent(sessionId)}/resend-email`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(targetEmail?.trim() ? { targetEmail: targetEmail.trim() } : {}),
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse('RESEND_EMAIL_FAILED', err?.error?.message || 'Gagal mengirim ulang email galeri.');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
+    }
+  }
+
+  async getOwnerDokuStatus(
+    token?: string
+  ): Promise<
+    ApiResponse<{
+      configured: boolean;
+      isProduction: boolean;
+      environment: 'production' | 'sandbox';
+      baseUrl: string;
+      hasClientId: boolean;
+      hasSecretKey: boolean;
+      hasPrivateKey: boolean;
+      hasMerchantId: boolean;
+      terminalId: string;
+      webhookUrl: string;
+      missingFields: string[];
+    }>
+  > {
+    try {
+      const res = await apiFetch(`${API_BASE}/owner/doku/status`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse('FETCH_FAILED', err?.error?.message || 'Gagal memuat status DOKU.');
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
+    }
+  }
+
+  async testOwnerDokuConnection(
+    token?: string
+  ): Promise<
+    ApiResponse<{
+      success: boolean;
+      message: string;
+      isProduction: boolean;
+      environment: 'production' | 'sandbox';
+      tokenExpiresInSec?: number;
+      missingFields?: string[];
+    }>
+  > {
+    try {
+      const res = await apiFetch(`${API_BASE}/owner/doku/test`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (res.ok) return await res.json();
+      const err = await res.json().catch(() => ({}));
+      return errResponse('TEST_FAILED', err?.error?.message || 'Gagal menguji koneksi DOKU.');
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }

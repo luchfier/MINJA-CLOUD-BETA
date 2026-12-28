@@ -4,8 +4,17 @@
 import nodemailer, { type Transporter } from 'nodemailer';
 import { getEnv } from '../config/env.js';
 import { AppError, ErrorCode } from '../types/common.types.js';
-import { formatSessionCode } from '../utils/session.util.js';
+import { formatSessionCode, formatSessionDigits } from '../utils/session.util.js';
 import { humanLogger } from '../utils/humanLogger.js';
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export interface EmailSendResult {
   sent: boolean;
@@ -39,6 +48,9 @@ export class EmailService {
           host: env.SMTP_HOST || 'smtp.gmail.com',
           port: env.SMTP_PORT || 587,
           secure: env.SMTP_SECURE || false,
+          connectionTimeout: 10_000,
+          greetingTimeout: 10_000,
+          socketTimeout: 15_000,
           auth: {
             user: env.SMTP_USER,
             pass: env.SMTP_PASS,
@@ -89,8 +101,25 @@ export class EmailService {
     this.tryInit();
     const recipientEmail = this.sanitizeEmail(rawEmail);
     const sessionCode = sessionCodeOrId ? formatSessionCode(sessionCodeOrId) : '';
+    const sessionDigits = sessionCodeOrId ? formatSessionDigits(sessionCodeOrId) : '';
+    let galleryPin = '';
+    try {
+      const parsedUrl = new URL(galleryUrl);
+      const rawTok = parsedUrl.searchParams.get('token') || '';
+      if (rawTok) {
+        galleryPin = rawTok.includes('-') ? rawTok.split('-')[0] : rawTok.slice(0, 4);
+      }
+    } catch {
+      // Abaikan jika URL bukan format absolut
+    }
 
     const emailSubject = `📸 Soft File Foto Anda dari ${boothName} Siap Diunduh!`;
+    const safeBoothName = escapeHtml(boothName);
+    const safeSubject = escapeHtml(emailSubject);
+    const safeGalleryUrl = escapeHtml(galleryUrl);
+    const safeSessionCode = escapeHtml(sessionCode);
+    const safeSessionDigits = escapeHtml(sessionDigits);
+    const safePin = escapeHtml(galleryPin);
 
     const htmlContent = `
 <!DOCTYPE html>
@@ -98,7 +127,7 @@ export class EmailService {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${emailSubject}</title>
+  <title>${safeSubject}</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #0b0f19; color: #f8fafc; margin: 0; padding: 24px; }
     .card { max-width: 540px; margin: 0 auto; background: linear-gradient(145deg, #13192b, #0f1422); border: 1px solid rgba(255,255,255,0.12); border-radius: 20px; overflow: hidden; box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
@@ -110,34 +139,35 @@ export class EmailService {
     .desc { font-size: 14px; line-height: 1.6; color: #94a3b8; margin-bottom: 24px; }
     .btn-container { text-align: center; margin: 28px 0; }
     .btn { display: inline-block; background: linear-gradient(135deg, #f59e0b, #eab308); color: #0f172a; text-decoration: none; padding: 14px 32px; border-radius: 12px; font-weight: 800; font-size: 15px; box-shadow: 0 4px 15px rgba(245, 158, 11, 0.4); }
-    .info-box { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 14px 16px; font-size: 12px; color: #94a3b8; line-height: 1.5; margin-top: 20px; }
+    .info-box { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 14px 16px; font-size: 12px; color: #94a3b8; line-height: 1.6; margin-top: 20px; }
     .footer { text-align: center; padding: 16px 24px 24px; font-size: 11px; color: #64748b; border-top: 1px solid rgba(255,255,255,0.05); }
   </style>
 </head>
 <body>
   <div class="card">
     <div class="header">
-      <h1>✨ ${boothName} ✨</h1>
+      <h1>✨ ${safeBoothName} ✨</h1>
       <p>Kualitas Studio Foto Mandiri</p>
     </div>
     <div class="content">
       <div class="greeting">Halo Pelanggan Terkasih! 👋</div>
       <div class="desc">
-        Terima kasih sudah mengabadikan senyuman dan momen berharga Anda bersama <strong>${boothName}</strong>!
+        Terima kasih sudah mengabadikan senyuman dan momen berharga Anda bersama <strong>${safeBoothName}</strong>!
         <br><br>
         Seluruh soft file foto berkualitas tinggi (Layout 10×15 cm dan Video Live Motion) Anda telah selesai diproses dan siap disimpan ke perangkat Anda.
       </div>
       <div class="btn-container">
-        <a href="${galleryUrl}" class="btn" target="_blank">📥 Buka & Unduh Galeri Foto</a>
+        <a href="${safeGalleryUrl}" class="btn" target="_blank">📥 Buka & Unduh Galeri Foto</a>
       </div>
       <div class="info-box">
         ⏱️ <strong>Masa Berlaku Tautan:</strong> Galeri privat ini dapat diakses selama <strong>48 jam</strong> ke depan. Pastikan untuk segera mengunduh foto Anda.<br>
-        ${sessionCode ? `🔖 <strong>Kode Sesi:</strong> ${sessionCode}` : ''}
+        ${safeSessionCode ? `🔖 <strong>Kode Sesi:</strong> ${safeSessionCode}<br>` : ''}
+        ${safeSessionDigits && safePin ? `🔑 <strong>Akses Manual (gallery.minja.my.id):</strong> Nomor Sesi <strong>${safeSessionDigits}</strong> • PIN <strong>${safePin}</strong>` : ''}
       </div>
     </div>
     <div class="footer">
-      Email ini dibuat secara otomatis oleh sistem ${boothName}.<br>
-      © ${new Date().getFullYear()} ${boothName}. Hak Cipta Dilindungi.
+      Email ini dibuat secara otomatis oleh sistem ${safeBoothName}.<br>
+      © ${new Date().getFullYear()} ${safeBoothName}. Hak Cipta Dilindungi.
     </div>
   </div>
 </body>
@@ -159,6 +189,7 @@ export class EmailService {
             subject: emailSubject,
             html: htmlContent,
           }),
+          signal: AbortSignal.timeout(15_000),
         });
 
         const resData = (await response.json()) as any;

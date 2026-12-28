@@ -1,0 +1,33 @@
+{
+  "name": "Minja Owner",
+  "short_name": "Minja Owner",
+  "description": "Super Admin Command Center MinjaPhotobooth — Analitik Jaringan, Armada Booth, Mitra & Sistem.",
+  "start_url": "/owner",
+  "id": "/owner",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#020617",
+  "orientation": "any",
+  "categories": ["business", "finance", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/minja-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/minja-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/minja-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -6,7 +6,6 @@ import { SessionService } from '../services/session.service.js';
 import {
   createSessionSchema,
   completeSessionSchema,
-  cancelSessionSchema,
 } from '../schemas/session.schema.js';
 import { requireBoothAuth } from '../middleware/auth.middleware.js';
 import { sendSuccess } from '../middleware/error.middleware.js';
@@ -16,7 +15,7 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
 
   /**
    * POST /api/sessions
-   * Membuat sesi baru dari Booth Kiosk
+   * Registrasi sesi baru saat penukaran kode PASS / sync booth
    */
   app.post(
     '/api/sessions',
@@ -30,7 +29,7 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
 
   /**
    * POST /api/sessions/:id/complete
-   * Menyelesaikan sesi foto & mencatat jumlah cetak dari Booth Kiosk
+   * Menyelesaikan sesi foto & menyinkronkan data transaksi/cetak dari Booth Kiosk
    */
   app.post(
     '/api/sessions/:id/complete',
@@ -40,21 +39,6 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
       const body = completeSessionSchema.parse(request.body);
       const completed = await sessionService.completeSession(id, body, request.kioskId);
       sendSuccess(reply, completed);
-    }
-  );
-
-  /**
-   * POST /api/sessions/:id/cancel
-   * Membatalkan sesi foto dari Booth Kiosk
-   */
-  app.post(
-    '/api/sessions/:id/cancel',
-    { preHandler: [requireBoothAuth] },
-    async (request, reply) => {
-      const { id } = request.params as { id: string };
-      const body = cancelSessionSchema.parse(request.body);
-      const cancelled = await sessionService.cancelSession(id, body.reason);
-      sendSuccess(reply, cancelled);
     }
   );
 }

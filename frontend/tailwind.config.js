@@ -36,18 +36,10 @@ export default {
       boxShadow: {
         'glow-primary': '0 0 24px -4px var(--color-primary-glow, rgba(217, 119, 6, 0.35))',
         'glow-accent': '0 0 24px -4px rgba(56, 189, 248, 0.35)',
-        'touch-active': '0 0 0 4px var(--color-primary-glow, rgba(217, 119, 6, 0.4))',
         'glass': '0 8px 32px 0 rgba(0, 0, 0, 0.37)',
       },
       backdropBlur: {
         'xs': '2px',
-        'touch': '16px',
-      },
-      minHeight: {
-        'touch-target': '56px',
-      },
-      minWidth: {
-        'touch-target': '56px',
       },
     },
   },

@@ -2,6 +2,8 @@
 // Halaman Input Galeri Mobile: Desain Simpel, Bersih, dan Minimalis (Nomor Sesi & PIN)
 
 import React, { useState, useRef, useEffect } from 'react';
+import { useTheme } from '../../../contexts/ThemeContext';
+import { sanitizeInstagramHandle } from '../../../utils/formatters';
 
 export interface GallerySessionInputProps {
   onSubmit: (sessionNumber: string, pin: string) => void;
@@ -14,6 +16,13 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
   isLoading = false,
   error = null,
 }) => {
+  const { branding } = useTheme();
+  const brandName = branding.boothName || 'Minja Studio';
+  const igInfo = sanitizeInstagramHandle(branding.instagramHandle);
+  const formattedIgHandle = igInfo.displayHandle;
+  const igUrl = igInfo.url;
+  const currentYear = new Date().getFullYear();
+
   const [sessionNumber, setSessionNumber] = useState('');
   const [pin, setPin] = useState('');
   const sessionInputRef = useRef<HTMLInputElement>(null);
@@ -69,6 +78,12 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
         )}
 
         {/* 2 Input Sederhana: Nomor Sesi & PIN */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitForm();
+          }}
+        >
         <div className="space-y-4 mb-4">
           <div>
             <label
@@ -81,23 +96,33 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
               id="session-number"
               ref={sessionInputRef}
               type="text"
-              inputMode="numeric"
-              placeholder="Contoh: 0018"
+              inputMode="text"
+              autoComplete="off"
+              placeholder="Contoh: 0018 atau MJA-20261124-0018"
               value={sessionNumber}
               onChange={(e) => {
-                const val = e.target.value.replace(/\D/g, '').slice(0, 8);
-                setSessionNumber(val);
-                if (val.length === 4) {
+                const raw = e.target.value.trim();
+                // Dukung paste kode sesi lengkap (mis. MJA-20261124-0018 atau #0018) tanpa memotong 4 digit akhir
+                const fullCodeMatch = raw.match(/^[A-Za-z0-9]+-\d{6,8}-(\d{1,8})$/);
+                if (fullCodeMatch) {
+                  setSessionNumber(fullCodeMatch[1]);
+                  pinInputRef.current?.focus();
+                  return;
+                }
+                const prevLen = sessionNumber.length;
+                const clean = raw.replace(/^#+/, '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 28);
+                setSessionNumber(clean);
+                if (prevLen === 3 && /^\d{4}$/.test(clean)) {
                   pinInputRef.current?.focus();
                 }
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  if (pin) submitForm();
-                  else pinInputRef.current?.focus();
+                if (e.key === 'Enter' && !pin) {
+                  e.preventDefault();
+                  pinInputRef.current?.focus();
                 }
               }}
-              className="w-full h-12 px-4 rounded-xl bg-[#F8F7FC] border border-zinc-200/80 text-zinc-900 font-mono text-base font-semibold placeholder:text-zinc-400 focus:bg-white focus:border-black focus:ring-1 focus:ring-black outline-none transition-all shadow-xs"
+              className="w-full h-12 px-4 rounded-xl bg-[#F8F7FC] border border-zinc-200/80 text-zinc-900 font-mono text-base font-semibold placeholder:text-zinc-400 focus:bg-white focus:border-black focus:ring-1 focus:ring-black outline-none transition-all shadow-sm"
             />
           </div>
 
@@ -113,14 +138,14 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
               ref={pinInputRef}
               type="text"
               inputMode="numeric"
+              autoComplete="one-time-code"
               placeholder="Contoh: 7821"
               value={pin}
               onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') submitForm();
-                else if (e.key === 'Backspace' && !pin) sessionInputRef.current?.focus();
+                if (e.key === 'Backspace' && !pin) sessionInputRef.current?.focus();
               }}
-              className="w-full h-12 px-4 rounded-xl bg-[#F8F7FC] border border-zinc-200/80 text-zinc-900 font-mono text-base font-semibold placeholder:text-zinc-400 focus:bg-white focus:border-black focus:ring-1 focus:ring-black outline-none transition-all shadow-xs"
+              className="w-full h-12 px-4 rounded-xl bg-[#F8F7FC] border border-zinc-200/80 text-zinc-900 font-mono text-base font-semibold placeholder:text-zinc-400 focus:bg-white focus:border-black focus:ring-1 focus:ring-black outline-none transition-all shadow-sm"
             />
           </div>
         </div>
@@ -128,8 +153,7 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
         {/* Tombol Aksi */}
         <button
           id="btn-submit"
-          type="button"
-          onClick={submitForm}
+          type="submit"
           disabled={isLoading}
           className="w-full h-12 bg-black hover:bg-zinc-900 text-white rounded-xl font-bold text-[14px] flex items-center justify-center gap-2 shadow-[0_4px_16px_rgba(0,0,0,0.18)] active:scale-[0.98] transition-all cursor-pointer disabled:opacity-80"
         >
@@ -145,37 +169,38 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
             </span>
           )}
         </button>
+        </form>
 
         {/* Notifikasi Loading Minimalis */}
         {isLoading && (
           <div className="mt-3 p-3 rounded-xl bg-[#EEEDF7] border border-purple-100 flex items-center gap-2 text-zinc-900 font-bold text-[13px] animate-in fade-in">
             <span className="material-symbols-outlined text-[16px] text-emerald-600 animate-spin shrink-0">sync</span>
-            <span className="text-xs text-zinc-700 font-medium">Menghubungkan ke arsip foto Minja...</span>
+            <span className="text-xs text-zinc-700 font-medium">Menghubungkan ke arsip foto {brandName}...</span>
           </div>
         )}
       </section>
 
       {/* Kartu Apresiasi Ringkas & Bersih */}
       <section className="bg-white rounded-3xl p-6 border border-zinc-200/80 shadow-[0_2px_12px_rgba(0,0,0,0.02)] mb-5 text-center flex flex-col items-center">
-        <div className="w-11 h-11 rounded-full bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-500 mb-3 shadow-xs">
+        <div className="w-11 h-11 rounded-full bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-500 mb-3 shadow-sm">
           <span className="material-symbols-outlined text-[22px]" style={{ fontVariationSettings: "'FILL' 1" }}>
             favorite
           </span>
         </div>
         <h3 className="text-[15px] font-bold text-zinc-900 mb-1">
-          Makasih Udah Foto bareng Minja! ✨
+          Makasih Udah Foto bareng {brandName}! ✨
         </h3>
         <p className="text-[12.5px] text-zinc-500 leading-relaxed max-w-xs mb-3.5">
           Simpan dan bagikan foto serumu bareng teman-teman ya!
         </p>
         <a
           className="w-full py-2.5 px-4 rounded-xl bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 text-zinc-800 font-semibold text-xs flex items-center justify-center gap-2 transition-colors active:scale-[0.99]"
-          href="https://instagram.com/minjabooth"
+          href={igUrl}
           rel="noopener noreferrer"
           target="_blank"
         >
           <span className="material-symbols-outlined text-[16px] text-zinc-600">photo_library</span>
-          <span>@minjabooth di Instagram</span>
+          <span>{formattedIgHandle} di Instagram</span>
           <span className="material-symbols-outlined text-[14px] text-zinc-400">arrow_forward</span>
         </a>
       </section>
@@ -183,7 +208,7 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
       {/* Footer Trademark Minimalis */}
       <footer className="mt-auto pt-2 pb-6 flex flex-col items-center justify-center text-center">
         <p className="text-[11px] font-medium tracking-wider text-zinc-400 uppercase font-mono">
-          © 2026 Minja Studio
+          © {currentYear} {brandName}
         </p>
       </footer>
     </div>

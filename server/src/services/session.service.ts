@@ -4,20 +4,19 @@
 
 import type { PrismaClient, SessionState } from '@prisma/client';
 import { AppError, ErrorCode } from '../types/common.types.js';
-import { getEnv } from '../config/env.js';
 import { formatSessionCode } from '../utils/session.util.js';
 import { humanLogger } from '../utils/humanLogger.js';
 import { TransactionEngineService } from './transactionEngine.service.js';
+import { extractPaperEpoch } from '../utils/kioskConfig.util.js';
 import type {
   CreateSessionInput,
-  UpdateSessionStateInput,
   CompleteSessionInput,
 } from '../schemas/session.schema.js';
 
 export interface SessionDto {
   id: string;
   sessionCode: string;
-  packageId: string;
+  packageId: string | null;
   packageName: string;
   state: SessionState;
   basePrice: number;
@@ -57,8 +56,8 @@ export class SessionService {
     return {
       id: session.id,
       sessionCode: formatSessionCode(session.id),
-      packageId: session.packageId,
-      packageName: session.package?.name || 'Paket Foto',
+      packageId: session.packageId || null,
+      packageName: session.package?.name || session.packageName || 'Sesi Foto Booth',
       state: session.state,
       basePrice: session.basePrice,
       additionalPrints: session.additionalPrints,
@@ -92,36 +91,24 @@ export class SessionService {
   }
 
   /**
-   * Membuat sesi baru berdasarkan paket yang dipilih pelanggan
+   * Registrasi sesi baru untuk sinkronisasi kode akses PASS / Cloud sync
    */
   async createSession(input: CreateSessionInput, callerKioskId?: string): Promise<SessionDto> {
-    const settings = await this.prisma.settings.findFirst({ select: { maintenanceMode: true } });
-    if (settings?.maintenanceMode) {
-      throw new AppError(
-        503,
-        ErrorCode.KIOSK_IN_MAINTENANCE,
-        'Kiosk sedang dalam mode pemeliharaan / pengisian kertas. Sesi baru tidak dapat dimulai saat ini.'
-      );
-    }
+    const pkg = input.packageId
+      ? await this.prisma.package.findUnique({ where: { id: input.packageId } }).catch(() => null)
+      : null;
 
-    const pkg = await this.prisma.package.findUnique({
-      where: { id: input.packageId },
-    });
-
-    if (!pkg) {
-      throw new AppError(404, ErrorCode.PACKAGE_NOT_FOUND, 'Paket foto tidak ditemukan');
-    }
-
-    if (!pkg.isActive) {
+    if (pkg && !pkg.isActive) {
       throw new AppError(400, ErrorCode.PACKAGE_INACTIVE, 'Paket foto sedang tidak aktif');
     }
 
     const additionalPrints = input.additionalPrints || 0;
-    const additionalPrintCost = additionalPrints * pkg.additionalPrintPrice;
-    const totalPrice = pkg.price + additionalPrintCost;
+    const additionalPrintCost = pkg ? additionalPrints * pkg.additionalPrintPrice : 0;
+    const totalPrice = (pkg?.price ?? 0) + additionalPrintCost;
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 menit
+    const resolvedPackageName = input.packageName?.trim() || pkg?.name || 'Sesi Foto Booth';
 
-    // Gunakan ID sesi dari Kiosk jika dikirim (Opsi 2 Local-First), atau hasilkan via SessionNameEngine
+    // Gunakan ID sesi dari Kiosk jika dikirim (Local-First), atau hasilkan via SessionNameEngine
     let sessionId = input.id ? input.id.trim().replace(/[^a-zA-Z0-9_-]/g, '_') : '';
     if (sessionId) {
       const existingSession = await this.prisma.session.findUnique({
@@ -132,51 +119,33 @@ export class SessionService {
         },
       });
       if (existingSession) {
+        if (callerKioskId && existingSession.kioskId && existingSession.kioskId !== callerKioskId) {
+          throw new AppError(403, ErrorCode.FORBIDDEN, 'Akses ditolak: sesi ini dimiliki oleh unit booth lain.');
+        }
         return this.mapToDto(existingSession);
       }
     } else {
-      let sessionPrefix = 'MJA';
-      try {
-        const code = (getEnv().KIOSK_CODE || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-        if (code.length > 0) {
-          sessionPrefix = code;
-        }
-      } catch {
-        // fallback to MJA
-      }
-      sessionId = await this.sessionNameEngine.generateNextSessionId({ prefix: sessionPrefix });
+      sessionId = await this.sessionNameEngine.generateNextSessionId({ prefix: 'MJA' });
     }
 
-    // Temukan Kiosk ID jika diberikan oleh route / auth middleware atau jika booth memiliki API key terdaftar
-    let matchedKioskId: string | null = callerKioskId || null;
-    if (!matchedKioskId) {
-      try {
-        const apiKey = getEnv().BOOTH_API_KEY;
-        if (apiKey && apiKey !== 'dev-booth-key-for-testing') {
-          const kiosk = await this.prisma.kiosk.findUnique({ where: { apiKey } });
-          if (kiosk) matchedKioskId = kiosk.id;
-        }
-      } catch {}
-    }
-    if (!matchedKioskId) {
-      const firstKiosk = await this.prisma.kiosk.findFirst({ select: { id: true } }).catch(() => null);
-      if (firstKiosk) matchedKioskId = firstKiosk.id;
-    }
+    // Isolasi multi-tenant murni: hanya kaitkan ke Kiosk pengirim (jangan tebak dari env/kiosk acak)
+    const matchedKioskId: string | null = callerKioskId || null;
 
     const session = await this.prisma.session.create({
       data: {
         id: sessionId,
-        packageId: pkg.id,
+        packageId: pkg?.id ?? null,
+        packageName: resolvedPackageName,
         kioskId: matchedKioskId,
         state: 'AWAITING_PAYMENT',
-        basePrice: pkg.price,
+        basePrice: pkg?.price ?? 0,
         additionalPrints,
         additionalPrintCost,
         totalPrice,
-        maxShots: pkg.maxShots,
-        maxSelections: pkg.maxSelections,
-        totalPrints: pkg.defaultPrints + additionalPrints,
-        durationSeconds: pkg.durationSeconds,
+        maxShots: pkg?.maxShots ?? 6,
+        maxSelections: pkg?.maxSelections ?? 3,
+        totalPrints: (pkg?.defaultPrints ?? 1) + additionalPrints,
+        durationSeconds: pkg?.durationSeconds ?? 180,
         expiresAt,
       },
       include: {
@@ -185,121 +154,130 @@ export class SessionService {
       },
     });
 
-    humanLogger.session(`Sesi baru dimulai: ${formatSessionCode(session.id)} - Paket "${pkg.name}" (Rp ${totalPrice.toLocaleString('id-ID')})`);
+    humanLogger.session(`Sesi baru dimulai: ${formatSessionCode(session.id)} - Paket "${resolvedPackageName}" (Rp ${totalPrice.toLocaleString('id-ID')})`);
 
     return this.mapToDto(session);
   }
 
-  /**
-   * Mengambil detail sesi berdasarkan ID
-   */
-  async getSession(id: string): Promise<SessionDto> {
-    const session = await this.prisma.session.findUnique({
-      where: { id },
-      include: {
-        package: true,
-        payments: true,
-        template: true,
-      },
-    });
-
-    if (!session) {
-      throw new AppError(404, ErrorCode.SESSION_NOT_FOUND, 'Sesi tidak ditemukan');
-    }
-
-    return this.mapToDto(session);
-  }
-
-  /**
-   * Mengambil sesi aktif saat ini di booth
-   */
-  async getActiveSession(): Promise<SessionDto | null> {
-    const session = await this.prisma.session.findFirst({
-      where: {
-        state: {
-          notIn: ['COMPLETED', 'CANCELLED', 'EXPIRED'],
-        },
-        expiresAt: {
-          gt: new Date(),
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-      include: {
-        package: true,
-        payments: true,
-      },
-    });
-
-    return session ? this.mapToDto(session) : null;
-  }
-
-  /**
-   * Update state lifecycle sesi
-   */
-  async updateSessionState(id: string, input: UpdateSessionStateInput): Promise<SessionDto> {
-    const existing = await this.prisma.session.findUnique({ where: { id } });
-    if (!existing) {
-      throw new AppError(404, ErrorCode.SESSION_NOT_FOUND, 'Sesi tidak ditemukan');
-    }
-
-    const updated = await this.prisma.session.update({
-      where: { id },
-      data: {
-        state: input.state as SessionState,
-        shotsTaken: input.shotsTaken !== undefined ? input.shotsTaken : undefined,
-        photosSelected: input.photosSelected !== undefined ? input.photosSelected : undefined,
-      },
-      include: {
-        package: true,
-        payments: true,
-      },
-    });
-
-    return this.mapToDto(updated);
+  private isExtraPrintOrderId(orderId: string): boolean {
+    const upper = String(orderId || '').toUpperCase();
+    return upper.includes('-EXT-') || upper.includes('-EXTPASS-');
   }
 
   /**
    * Menyelesaikan sesi foto (mendukung Lazy Cloud Sync jika sesi belum terdaftar di Supabase)
    */
   async completeSession(id: string, input: CompleteSessionInput, callerKioskId?: string): Promise<SessionDto> {
-    let existing = await this.prisma.session.findUnique({ where: { id } });
+    let existing = await this.prisma.session.findUnique({
+      where: { id },
+      include: { payments: true },
+    });
 
-    // Hitung total pembayaran riil dari settledPayments jika dikirim oleh Kiosk
+    if (existing && callerKioskId && existing.kioskId && existing.kioskId !== callerKioskId) {
+      throw new AppError(403, ErrorCode.FORBIDDEN, 'Akses ditolak: sesi ini dimiliki oleh unit booth lain.');
+    }
+
+    const wasAlreadyCompleted = existing?.state === 'COMPLETED';
+
+    const existingPayments: any[] = Array.isArray((existing as any)?.payments) ? (existing as any).payments : [];
+    const existingSettledPayments = existingPayments.filter((p) => p.transactionStatus === 'settlement');
+    const hasCloudSessionPass = existingSettledPayments.some(
+      (p) => p.paymentType === 'cash_access_code' && !this.isExtraPrintOrderId(p.orderId)
+    );
+    const hasCloudExtraPass = existingSettledPayments.some(
+      (p) => p.paymentType === 'cash_access_code' && this.isExtraPrintOrderId(p.orderId)
+    );
+
+    // Filter duplikasi transaksi ACCESS_CODE dari client bila Cloud sebelumnya sudah mencatat CASH-CODE- / CASH-EXT-
+    const incomingPayments = Array.isArray(input.settledPayments)
+      ? input.settledPayments.filter((sp) => {
+          if (!sp?.orderId) return false;
+          const oid = String(sp.orderId);
+          const method = String(sp.paymentMethod || '').toUpperCase();
+          if (method === 'ACCESS_CODE') {
+            if (this.isExtraPrintOrderId(oid) && hasCloudExtraPass && !existingSettledPayments.some((ep) => ep.orderId === oid)) {
+              return false;
+            }
+            if (!this.isExtraPrintOrderId(oid) && hasCloudSessionPass && oid.startsWith('ORDER-PASS-')) {
+              return false;
+            }
+          }
+          return true;
+        })
+      : [];
+
+    const existingOrderIds = new Set(existingSettledPayments.map((ep) => String(ep.orderId)));
+    const parseSafeTxDate = (raw?: string): Date => {
+      if (!raw) return new Date();
+      const d = new Date(raw);
+      if (isNaN(d.getTime())) return new Date();
+      const maxAllowed = Date.now() + 5 * 60 * 1000;
+      return d.getTime() > maxAllowed ? new Date() : d;
+    };
+
+    // Gabungkan payment Cloud yang sudah settled + incoming settledPayments agar totalPrice, basePrice, & extraPrints tetap utuh
     let syncedTotalPrice: number | undefined;
+    let syncedBasePrice: number | undefined;
     let syncedAdditionalPrints: number | undefined;
     let syncedAdditionalPrintCost: number | undefined;
+    let earliestSettledAt: Date | undefined;
 
-    if (Array.isArray(input.settledPayments) && input.settledPayments.length > 0) {
+    if (incomingPayments.length > 0) {
+      const incomingOrderIds = new Set(incomingPayments.map((sp) => sp.orderId));
       let totalPaid = 0;
       let extraPrints = 0;
       let extraCost = 0;
-      for (const sp of input.settledPayments) {
-        const amt = Math.max(0, Number(sp.grossAmount) || 0);
+
+      for (const ep of existingSettledPayments) {
+        if (incomingOrderIds.has(ep.orderId)) continue;
+        const amt = Math.max(0, Number(ep.grossAmount) || 0);
         totalPaid += amt;
-        if (String(sp.orderId || '').includes('-EXT-')) {
+        if (this.isExtraPrintOrderId(ep.orderId)) {
           extraCost += amt;
-          extraPrints += Math.max(1, Number(sp.printCopies) || 1);
         }
       }
+
+      for (const sp of incomingPayments) {
+        const amt = Math.max(0, Number(sp.grossAmount) || 0);
+        totalPaid += amt;
+        const isAlreadySettled = existingOrderIds.has(sp.orderId);
+
+        if (sp.settlementTime) {
+          const dt = parseSafeTxDate(sp.settlementTime);
+          if (!earliestSettledAt || dt.getTime() < earliestSettledAt.getTime()) {
+            earliestSettledAt = dt;
+          }
+        }
+
+        if (this.isExtraPrintOrderId(sp.orderId)) {
+          extraCost += amt;
+          if (!isAlreadySettled) {
+            extraPrints += Math.max(1, Number(sp.printCopies) || 1);
+          }
+        } else if (syncedBasePrice === undefined) {
+          const candidateBase = Math.max(
+            0,
+            Number(sp.basePrice) || amt + Math.max(0, Number(sp.discountAmount) || 0)
+          );
+          if (candidateBase > 0) {
+            syncedBasePrice = candidateBase;
+          }
+        }
+      }
+
       syncedTotalPrice = totalPaid;
-      if (extraPrints > 0) {
-        syncedAdditionalPrints = extraPrints;
-        syncedAdditionalPrintCost = extraCost;
+      if (extraPrints > 0 || extraCost > 0 || (existing?.additionalPrints || 0) > 0) {
+        syncedAdditionalPrints = (existing?.additionalPrints || 0) + extraPrints;
+        syncedAdditionalPrintCost = Math.max(extraCost, existing?.additionalPrintCost || 0);
       }
     }
 
     let updated: any;
 
     if (!existing) {
-      let pkg = input.packageId
-        ? await this.prisma.package.findUnique({ where: { id: input.packageId } })
+      const pkg = input.packageId
+        ? await this.prisma.package.findUnique({ where: { id: input.packageId } }).catch(() => null)
         : null;
-      if (!pkg) {
-        pkg = await this.prisma.package.findFirst({ where: { isActive: true } });
-      }
-      if (!pkg) {
-        throw new AppError(404, ErrorCode.SESSION_NOT_FOUND, 'Sesi tidak ditemukan');
-      }
 
       let matchedKioskId: string | null = callerKioskId || null;
       if (!matchedKioskId && id.includes('-')) {
@@ -320,25 +298,28 @@ export class SessionService {
         }
       }
 
+      const resolvedPackageName = input.packageName?.trim() || pkg?.name || 'Sesi Foto Booth';
+
       updated = await this.prisma.session.create({
         data: {
           id,
-          packageId: pkg.id,
+          packageId: pkg?.id ?? null,
+          packageName: resolvedPackageName,
           kioskId: matchedKioskId,
           state: 'COMPLETED',
-          completedAt: new Date(),
-          basePrice: pkg.price,
+          completedAt: earliestSettledAt || new Date(),
+          ...(earliestSettledAt ? { createdAt: earliestSettledAt } : {}),
+          basePrice: syncedBasePrice ?? pkg?.price ?? 0,
           additionalPrints: syncedAdditionalPrints ?? 0,
           additionalPrintCost: syncedAdditionalPrintCost ?? 0,
-          totalPrice: syncedTotalPrice ?? pkg.price,
-          maxShots: pkg.maxShots,
-          maxSelections: pkg.maxSelections,
-          totalPrints: pkg.defaultPrints + (syncedAdditionalPrints ?? 0),
-          durationSeconds: pkg.durationSeconds,
+          totalPrice: syncedTotalPrice ?? pkg?.price ?? 0,
+          maxShots: pkg?.maxShots ?? 6,
+          maxSelections: pkg?.maxSelections ?? 3,
+          totalPrints: (pkg?.defaultPrints ?? 1) + (syncedAdditionalPrints ?? 0),
+          durationSeconds: pkg?.durationSeconds ?? 180,
           shotsTaken: input.shotsTaken,
           photosSelected: input.photosSelected,
           photosPrinted: input.photosPrinted,
-          ...(input.templateId ? { templateId: input.templateId } : {}),
           expiresAt: new Date(Date.now() + 48 * 3600 * 1000),
         },
         include: {
@@ -349,28 +330,52 @@ export class SessionService {
       existing = updated;
     } else {
       let validPackageId: string | undefined;
-      if (input.packageId && input.packageId !== existing.packageId) {
-        const foundPkg = await this.prisma.package.findUnique({
-          where: { id: input.packageId },
-          select: { id: true },
-        });
-        if (foundPkg) validPackageId = foundPkg.id;
+      let validPackageBasePrice: number | undefined;
+      let foundPkgName: string | undefined;
+      if (input.packageId && (input.packageId !== existing.packageId || existing.basePrice === 0)) {
+        const foundPkg = await this.prisma.package
+          .findUnique({
+            where: { id: input.packageId },
+            select: { id: true, name: true, price: true },
+          })
+          .catch(() => null);
+        if (foundPkg) {
+          validPackageId = foundPkg.id;
+          foundPkgName = foundPkg.name;
+          if (existing.basePrice === 0) {
+            validPackageBasePrice = foundPkg.price;
+          }
+        }
       }
+      const finalBasePriceUpdate =
+        validPackageBasePrice !== undefined
+          ? validPackageBasePrice
+          : existing.basePrice === 0 && syncedBasePrice !== undefined && syncedBasePrice > 0
+          ? syncedBasePrice
+          : undefined;
+      const shouldBackdatePlaceholder =
+        Boolean(earliestSettledAt) &&
+        existing.basePrice === 0 &&
+        existing.totalPrice === 0 &&
+        existingSettledPayments.length === 0;
+      const resolvedPackageName = input.packageName?.trim() || foundPkgName;
 
       updated = await this.prisma.session.update({
         where: { id },
         data: {
           state: 'COMPLETED',
-          completedAt: new Date(),
+          completedAt: earliestSettledAt || new Date(),
           shotsTaken: input.shotsTaken,
           photosSelected: input.photosSelected,
           photosPrinted: input.photosPrinted,
           ...(validPackageId ? { packageId: validPackageId } : {}),
+          ...(resolvedPackageName ? { packageName: resolvedPackageName } : {}),
+          ...(finalBasePriceUpdate !== undefined ? { basePrice: finalBasePriceUpdate } : {}),
+          ...(shouldBackdatePlaceholder ? { createdAt: earliestSettledAt } : {}),
           ...(callerKioskId && !existing.kioskId ? { kioskId: callerKioskId } : {}),
           ...(syncedTotalPrice !== undefined ? { totalPrice: syncedTotalPrice } : {}),
           ...(syncedAdditionalPrints !== undefined ? { additionalPrints: syncedAdditionalPrints } : {}),
           ...(syncedAdditionalPrintCost !== undefined ? { additionalPrintCost: syncedAdditionalPrintCost } : {}),
-          ...(input.templateId ? { templateId: input.templateId } : {}),
         },
         include: {
           package: true,
@@ -380,22 +385,35 @@ export class SessionService {
     }
 
     // Sinkronkan bukti transaksi lunas (settledPayments) dari Kiosk (offline/PROMO_FREE/Cash/Extra Prints)
-    if (Array.isArray(input.settledPayments) && input.settledPayments.length > 0) {
-      for (const sp of input.settledPayments) {
+    if (incomingPayments.length > 0) {
+      for (const sp of incomingPayments) {
         if (!sp?.orderId) continue;
+        const wasAlreadySettled = existingOrderIds.has(sp.orderId);
         const mRaw = String(sp.paymentMethod || '').toUpperCase();
         const paymentType =
           mRaw === 'CASH'
             ? 'cash'
             : mRaw === 'ACCESS_CODE'
-            ? 'access_code'
+            ? 'cash_access_code'
             : mRaw === 'PROMO_FREE'
             ? 'promo_free'
             : mRaw === 'TEST_BYPASS'
-            ? 'test_bypass'
+            ? 'TEST_BYPASS'
             : 'qris';
-        const settledAt = sp.settlementTime ? new Date(sp.settlementTime) : new Date();
-        const validSettledAt = isNaN(settledAt.getTime()) ? new Date() : settledAt;
+        const validSettledAt = parseSafeTxDate(sp.settlementTime);
+
+        // Proteksi lintas-tenant: tolak menimpa orderId yang sudah dimiliki oleh sesi lain
+        const conflictingPayment = await this.prisma.payment.findUnique({
+          where: { orderId: sp.orderId },
+          select: { sessionId: true },
+        });
+        if (conflictingPayment && conflictingPayment.sessionId !== id) {
+          humanLogger.warn(
+            'SESSION',
+            `Menolak overwrite Payment lintas sesi untuk orderId=${sp.orderId} (milik ${conflictingPayment.sessionId}, diklaim oleh ${id})`
+          );
+          continue;
+        }
 
         await this.prisma.payment.upsert({
           where: { orderId: sp.orderId },
@@ -408,6 +426,7 @@ export class SessionService {
             isVerified: true,
             expiryTime: new Date(validSettledAt.getTime() + 15 * 60 * 1000),
             settlementTime: validSettledAt,
+            createdAt: validSettledAt,
           },
           update: {
             grossAmount: Math.max(0, Number(sp.grossAmount) || 0),
@@ -417,6 +436,30 @@ export class SessionService {
             settlementTime: validSettledAt,
           },
         }).catch((e) => console.warn('[SessionService] Gagal upsert settled payment:', e));
+
+        if (
+          (this.prisma as any).auditLog?.create &&
+          !wasAlreadySettled &&
+          paymentType !== 'TEST_BYPASS' &&
+          (sp.voucherCode || sp.cashierName || sp.cashierNote || paymentType === 'cash')
+        ) {
+          await (this.prisma as any).auditLog
+            .create({
+              data: {
+                action: sp.voucherCode ? 'VOUCHER_APPLIED' : 'CASH_PAYMENT_CONFIRMED',
+                details: {
+                  orderId: sp.orderId,
+                  sessionId: id,
+                  voucherCode: sp.voucherCode || undefined,
+                  discountAmount: Math.max(0, Number(sp.discountAmount) || 0),
+                  cashierName: sp.cashierName || undefined,
+                  operatorId: sp.cashierName || undefined,
+                  note: sp.cashierNote || undefined,
+                },
+              },
+            })
+            .catch(() => {});
+        }
       }
       TransactionEngineService.invalidateCache();
     }
@@ -462,43 +505,36 @@ export class SessionService {
         );
 
         if (isPaperTrackingEnabled) {
-          const printsToDeduct = (input.photosPrinted !== undefined && input.photosPrinted > 0)
-            ? input.photosPrinted
-            : (existing.totalPrints || 1);
+          if (typeof input.boothPaperRemaining === 'number') {
+            // Sinkronisasi langsung counter aktual PC booth (hindari double-decrement saat offline outbox replay),
+            // kecuali jika di Cloud ada refill baru yang belum diakui oleh booth
+            const cloudEpoch = extractPaperEpoch(kiosk?.disabledPackageIds);
+            const hasPendingRefill = Boolean(cloudEpoch && input.boothPaperEpoch !== cloudEpoch);
+            if (!hasPendingRefill) {
+              await this.prisma.kiosk.update({
+                where: { id: existing.kioskId },
+                data: {
+                  paperRemaining: Math.max(0, input.boothPaperRemaining),
+                },
+              });
+            }
+          } else if (!wasAlreadyCompleted) {
+            // Hanya kurangi sisa kertas pada penyelesaian pertama (mencegah double-decrement saat retry outbox)
+            const printsToDeduct = (input.photosPrinted !== undefined && input.photosPrinted > 0)
+              ? input.photosPrinted
+              : (existing.totalPrints || 1);
 
-          await this.prisma.kiosk.update({
-            where: { id: existing.kioskId },
-            data: {
-              paperRemaining: { decrement: printsToDeduct },
-            },
-          });
+            const nextPaper = Math.max(0, (kiosk?.paperRemaining ?? 0) - printsToDeduct);
+            await this.prisma.kiosk.update({
+              where: { id: existing.kioskId },
+              data: {
+                paperRemaining: nextPaper,
+              },
+            });
+          }
         }
       } catch {}
     }
-
-    return this.mapToDto(updated);
-  }
-
-  /**
-   * Membatalkan sesi
-   */
-  async cancelSession(id: string, reason?: string): Promise<SessionDto> {
-    const existing = await this.prisma.session.findUnique({ where: { id } });
-    if (!existing) {
-      throw new AppError(404, ErrorCode.SESSION_NOT_FOUND, 'Sesi tidak ditemukan');
-    }
-
-    const updated = await this.prisma.session.update({
-      where: { id },
-      data: {
-        state: 'CANCELLED',
-        cancelReason: reason || 'Dibatalkan oleh pengguna',
-      },
-      include: {
-        package: true,
-        payments: true,
-      },
-    });
 
     return this.mapToDto(updated);
   }

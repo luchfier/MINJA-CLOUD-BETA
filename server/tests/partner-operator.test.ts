@@ -28,7 +28,10 @@ describe('Partner Session & Operator Desk Integration Tests', () => {
     const loginRes = await app.inject({
       method: 'POST',
       url: '/api/admin/login',
-      payload: { pin: '123456' },
+      payload: {
+        username: process.env['TEST_ADMIN_USERNAME'] || 'admin',
+        password: process.env['TEST_ADMIN_PASSWORD'] || 'admin123',
+      },
     });
     const loginBody = JSON.parse(loginRes.body);
     adminToken = loginBody.data?.token || '';

@@ -8,30 +8,15 @@ export enum ErrorCode {
   CONFLICT = "CONFLICT",
   RATE_LIMITED = "RATE_LIMITED",
 
-  // Admin Auth
-  INVALID_PIN = "INVALID_PIN",
+  // Admin Auth & Portal Access
   ADMIN_LOCKED_OUT = "ADMIN_LOCKED_OUT",
-  PIN_TOO_SHORT = "PIN_TOO_SHORT",
-  PIN_CHANGE_REQUIRES_CURRENT = "PIN_CHANGE_REQUIRES_CURRENT",
   ADMIN_NOT_INITIALIZED = "ADMIN_NOT_INITIALIZED",
 
-  // Session
+  // Session Sync
   SESSION_NOT_FOUND = "SESSION_NOT_FOUND",
-  INVALID_SESSION_STATE = "INVALID_SESSION_STATE",
-  SESSION_ALREADY_COMPLETED = "SESSION_ALREADY_COMPLETED",
-  SESSION_ALREADY_CANCELLED = "SESSION_ALREADY_CANCELLED",
-  PHOTO_LIMIT_EXCEEDED = "PHOTO_LIMIT_EXCEEDED",
 
-  // Package
-  PACKAGE_NOT_FOUND = "PACKAGE_NOT_FOUND",
+  // Package Status
   PACKAGE_INACTIVE = "PACKAGE_INACTIVE",
-
-  // Payment
-  PAYMENT_NOT_FOUND = "PAYMENT_NOT_FOUND",
-  PAYMENT_ALREADY_PROCESSED = "PAYMENT_ALREADY_PROCESSED",
-  PAYMENT_EXPIRED = "PAYMENT_EXPIRED",
-  MIDTRANS_ERROR = "MIDTRANS_ERROR",
-  INVALID_SIGNATURE = "INVALID_SIGNATURE",
 
   // Delivery
   EMAIL_FAILED = "EMAIL_FAILED",
@@ -137,7 +122,7 @@ export interface CreateVoucherRequest {
 }
 
 export type TransactionCategory =
-  | 'QRIS_MIDTRANS'
+  | 'QRIS'
   | 'CASH_DESK'
   | 'CASH_PASSCODE'
   | 'EXTRA_PRINTS'
@@ -327,6 +312,12 @@ export interface RecentSessionItem {
   finalPhotoUrl?: string | null;
   orderId?: string | null;
   customerName?: string | null;
+  customerEmail?: string | null;
+  kioskCode?: string | null;
+  kioskName?: string | null;
+  galleryToken?: string | null;
+  galleryUrl?: string | null;
+  galleryExpiresAt?: string | null;
   totalAmount?: number;
   copies?: number;
   totalPrints?: number;
@@ -434,34 +425,9 @@ export interface PartnerSessionItem {
   hasGallery: boolean;
   galleryToken: string | null;
   emailDeliveryStatus: string | null;
+  customerEmail?: string | null;
   createdAt: string;
   completedAt: string | null;
-}
-
-export interface PartnerPackageItem {
-  id: string;
-  name: string;
-  description: string;
-  price: number;
-  durationSeconds: number;
-  maxShots: number;
-  maxSelections: number;
-  totalPrints: number;
-  additionalPrintPrice: number;
-  isCustom?: boolean;
-  partnerId?: string | null;
-  isActive?: boolean;
-}
-
-export interface CreatePartnerPackageRequest {
-  name: string;
-  description?: string;
-  price: number;
-  durationSeconds?: number;
-  maxShots?: number;
-  maxSelections?: number;
-  defaultPrints?: number;
-  additionalPrintPrice?: number;
 }
 
 export interface CreatePartnerPassRequest {
@@ -500,7 +466,7 @@ export interface CreatePartnerVoucherRequest {
   discountType: 'percentage' | 'fixed';
   discountValue: number;
   minSpend?: number;
-  maxDiscount?: number;
+  maxDiscount?: number | null;
   validFrom?: string;
   validUntil: string;
   usageLimit?: number;
@@ -547,6 +513,15 @@ export interface NetworkKioskBreakdownItem {
   transactionsCount: number;
 }
 
+export interface NetworkDailyTrendItem {
+  date: string;
+  label: string;
+  revenue: number;
+  partnerShare: number;
+  minjaRoyalty: number;
+  sessionsCount: number;
+}
+
 export interface NetworkFinancialAnalyticsResponse {
   period: string;
   periodLabel: string;
@@ -575,6 +550,7 @@ export interface NetworkFinancialAnalyticsResponse {
   partnersLeaderboard: NetworkLeaderboardPartner[];
   kiosksBreakdown: NetworkKioskBreakdownItem[];
   criticalPaperAlerts: NetworkCriticalPaperAlert[];
+  dailyTrend?: NetworkDailyTrendItem[];
 }
 
 export interface PartnerDrilldownDetails {
@@ -682,6 +658,7 @@ export interface NetworkSessionItem {
   paymentStatus: string;
   orderId: string | null;
   state: string;
+  galleryToken?: string | null;
   createdAt: string;
   emailDelivery: {
     status: string;
@@ -702,4 +679,49 @@ export interface NetworkSessionsResponse {
   page: number;
   limit: number;
   totalPages: number;
+}
+
+export interface AdminProfileDto {
+  id: string;
+  username: string;
+  email: string | null;
+  lastLoginAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface OwnerAuditLogItem {
+  id: string;
+  adminId: string | null;
+  adminUsername?: string | null;
+  adminEmail?: string | null;
+  action: string;
+  details: Record<string, unknown> | null;
+  ipAddress: string | null;
+  createdAt: string;
+}
+
+export interface SystemHealthDto {
+  status: 'ok' | 'degraded';
+  database: 'connected' | 'disconnected';
+  uptime: number;
+  version: string;
+}
+
+export interface OwnerCloudSettingsDto {
+  boothName: string;
+  brandTitle: string;
+  welcomeText?: string;
+  primaryColor: string;
+  secondaryColor: string;
+  logoUrl?: string | null;
+  wallpaperUrl?: string | null;
+  emailDeliveryEnabled: boolean;
+  galleryEnabled: boolean;
+  livePhotoEnabled: boolean;
+  whatsappNumber?: string | null;
+  instagramHandle?: string | null;
+  studioAddress?: string | null;
+  promoHeadline?: string | null;
+  promoSubheadline?: string | null;
 }

@@ -98,4 +98,36 @@ describe('GalleryProgressEngine Unit Test Suite', () => {
     expect(report.steps.frameLayouts.status).toBe('done');
     expect(report.currentPhaseLabel).toBe('Siap Diunduh');
   });
+
+  it('6. Advances sub-progress smoothly (78% -> 86%) during video grace period instead of freezing', async () => {
+    const mockItems: SessionGalleryItem[] = [
+      { key: 's/pose_1.jpg', fileName: 'pose_1.jpg', fileType: 'raw_photo', label: 'Single Cut', url: '/p1', sizeBytes: 1000 },
+      { key: 's/strip_final.jpg', fileName: 'strip_final.jpg', fileType: 'layout_4r', label: 'Photo Frame', url: '/s1', sizeBytes: 2000 },
+    ];
+    vi.spyOn(storageService, 'listSessionGalleryItems').mockResolvedValueOnce(mockItems);
+
+    // 25 detik sejak sesi dibuat -> progres harus bergerak di atas 78% namun < 100%
+    const midGraceCreatedAt = new Date(Date.now() - 25_000);
+    const report = await engine.computeSessionProgress('test_session_mid_grace', midGraceCreatedAt);
+
+    expect(report.status).toBe('processing');
+    expect(report.progressPercent).toBeGreaterThan(78);
+    expect(report.progressPercent).toBeLessThanOrEqual(94);
+  });
+
+  it('7. Immediately resolves to ready (0s wait) when expectLiveVideo is false and frame layout is present', async () => {
+    const mockItems: SessionGalleryItem[] = [
+      { key: 's/pose_1.jpg', fileName: 'pose_1.jpg', fileType: 'raw_photo', label: 'Single Cut', url: '/p1', sizeBytes: 1000 },
+      { key: 's/strip_final.jpg', fileName: 'strip_final.jpg', fileType: 'layout_4r', label: 'Photo Frame', url: '/s1', sizeBytes: 2000 },
+    ];
+    vi.spyOn(storageService, 'listSessionGalleryItems').mockResolvedValueOnce(mockItems);
+
+    const justCreatedAt = new Date();
+    const report = await engine.computeSessionProgress('test_session_no_video', justCreatedAt, {
+      expectLiveVideo: false,
+    });
+
+    expect(report.status).toBe('ready');
+    expect(report.progressPercent).toBe(100);
+  });
 });

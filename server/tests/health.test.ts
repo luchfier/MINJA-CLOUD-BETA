@@ -37,7 +37,7 @@ describe('System Health Check', () => {
     expect(body.success).toBe(true);
     expect(body.data).toBeDefined();
     expect(body.data.status).toBeDefined();
-    expect(body.data.version).toBe('1.0.0');
+    expect(body.data.version).toBe('2.0.0');
     expect(body.data.uptime).toBeTypeOf('number');
     expect(body.data.database).toBeDefined();
     expect(body.timestamp).toBeDefined();

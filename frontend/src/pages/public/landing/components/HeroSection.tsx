@@ -113,7 +113,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       {/* MAIN EDITORIAL HERO CONTENT */}
       <div className="relative z-10 max-w-4xl mx-auto flex flex-col items-center text-center">
         {/* Minimalist Eyebrow Capsule */}
-        <div className="inline-flex items-center gap-2.5 px-4 py-1.5 rounded-full bg-white/90 backdrop-blur-md border border-[#E5DFD5] shadow-xs mb-6 sm:mb-8 transition-transform hover:scale-[1.02]">
+        <div className="inline-flex items-center gap-2.5 px-4 py-1.5 rounded-full bg-white/90 backdrop-blur-md border border-[#E5DFD5] shadow-sm mb-6 sm:mb-8 transition-transform hover:scale-[1.02]">
           <span className="w-2 h-2 rounded-full bg-[#3A7D5C] animate-pulse ring-4 ring-[#3A7D5C]/20 shrink-0" />
           <span className="font-['JetBrains_Mono'] text-[10px] sm:text-[11px] uppercase tracking-[0.22em] text-[#635F59] font-medium">
             {t.hero_badge}
@@ -163,7 +163,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
           {galleryUrl && (
             <a
               href={galleryUrl}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-12 px-6 rounded-full text-[#141312] text-[13px] font-medium tracking-wide bg-white/80 hover:bg-white border border-[#E5DFD5] shadow-2xs hover:shadow-xs hover:-translate-y-0.5 active:translate-y-0.5 transition-all"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-12 px-6 rounded-full text-[#141312] text-[13px] font-medium tracking-wide bg-white/80 hover:bg-white border border-[#E5DFD5] shadow-sm hover:shadow-md hover:-translate-y-0.5 active:translate-y-0.5 transition-all"
             >
               <span className="material-symbols-outlined text-[17px] text-[#635F59]">photo_library</span>
               <span>{t.chat_admin_btn}</span>
@@ -188,7 +188,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
           {trustPillars.map((item, idx) => (
             <div
               key={`pillar-${idx}`}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/80 border border-[#E5DFD5]/80 shadow-2xs"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/80 border border-[#E5DFD5]/80 shadow-sm"
             >
               <span className="material-symbols-outlined text-[14px] text-[#3A7D5C]">
                 {item.icon}

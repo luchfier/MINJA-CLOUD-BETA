@@ -47,6 +47,44 @@ html:not(.dark), body:not(.dark) {
   padding-top: env(safe-area-inset-top, 0px);
 }
 
+/* Utility sembunyikan scrollbar (carousel & pill selector mobile) */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Animasi masuk ringan (menggantikan class animate-in / fade-in tanpa plugin eksternal) */
+@keyframes minja-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes minja-fade-slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-in.fade-in {
+  animation: minja-fade-in 0.25s ease-out both;
+}
+
+.animate-in.fade-in.slide-in-from-bottom-2 {
+  animation: minja-fade-slide-up 0.3s ease-out both;
+}
+
 
 #root {
   width: 100%;
@@ -55,18 +93,7 @@ html:not(.dark), body:not(.dark) {
   flex-direction: column;
 }
 
-/* Kiosk Physical Booth Lockdown (Hanya saat class .kiosk-lockdown aktif pada html/body) */
-html.kiosk-lockdown, body.kiosk-lockdown {
-  width: 100vw !important;
-  height: 100vh !important;
-  overflow: hidden !important;
-  user-select: none !important;
-  -webkit-user-select: none !important;
-  -webkit-touch-callout: none !important;
-  touch-action: manipulation !important;
-}
-
-/* Custom Scrollbar for Touch Panels */
+/* Custom Scrollbar for Web Portals */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -122,61 +149,13 @@ html.kiosk-lockdown, body.kiosk-lockdown {
     border-color: var(--color-primary);
     box-shadow: 0 0 0 3px var(--color-primary-glow);
   }
-
-  /* Large touch active state animation without relying on mouse hover */
-  .touch-scale {
-    transition: transform 0.12s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.12s ease;
-  }
-
-  .touch-scale:active {
-    transform: scale(0.97);
-  }
 }
 
-/* 58mm / 80mm Thermal Receipt Print Styling */
+/* Default light fallback saat user mencetak halaman non-struk dari browser */
 @media print {
   body {
     background: #ffffff !important;
     color: #000000 !important;
-  }
-
-  /* Hide everything on page except the thermal receipt container */
-  body > *:not(#root),
-  #root > *:not(.fixed) {
-    display: none !important;
-  }
-
-  #thermal-receipt-print {
-    position: fixed !important;
-    left: 0 !important;
-    top: 0 !important;
-    width: 100% !important;
-    max-width: 80mm !important;
-    margin: 0 auto !important;
-    padding: 8px !important;
-    background: #ffffff !important;
-    color: #000000 !important;
-    box-shadow: none !important;
-    border: none !important;
-    z-index: 99999 !important;
-    page-break-inside: avoid;
-  }
-
-  #thermal-receipt-print * {
-    color: #000000 !important;
-    background: transparent !important;
-  }
-
-  .fixed.inset-0 {
-    position: static !important;
-    background: transparent !important;
-    padding: 0 !important;
-  }
-
-  /* Hide non-printable buttons inside receipt modal */
-  #thermal-receipt-print ~ div,
-  button {
-    display: none !important;
   }
 }
 

@@ -21,12 +21,24 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
    */
   const handleGetGallery = async (request: any, reply: any) => {
     const { sessionId } = request.params as { sessionId: string };
-    const gallery = await deliveryService.getOrCreateGallery(sessionId);
+    const { pin, token } = (request.query || {}) as { pin?: string; token?: string };
+    const gallery = await deliveryService.getOrCreateGallery(sessionId, {
+      preferredPin: pin,
+      preferredToken: token,
+      callerKioskId: request.kioskId,
+    });
     sendSuccess(reply, gallery);
   };
 
   app.get('/api/sessions/:sessionId/gallery', { preHandler: [requireBoothAuth] }, handleGetGallery);
   app.get('/api/sessions/:sessionId/gallery-url', { preHandler: [requireBoothAuth] }, handleGetGallery);
+
+  const emailSendRateLimiter = createRateLimiter({
+    max: 15,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'session-email',
+    message: 'Terlalu banyak permintaan pengiriman email. Silakan tunggu 1 menit.',
+  });
 
   /**
    * POST /api/sessions/:sessionId/email
@@ -34,31 +46,60 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
    */
   app.post(
     '/api/sessions/:sessionId/email',
-    { preHandler: [requireBoothAuth] },
-    async (request, reply) => {
+    { preHandler: [emailSendRateLimiter, requireBoothAuth] },
+    async (request: any, reply) => {
       const { sessionId } = request.params as { sessionId: string };
       const body = sendEmailSchema.parse(request.body);
       const result = await deliveryService.sendEmailNotification(
         sessionId,
-        body.email
+        body.email,
+        request.kioskId
       );
       sendSuccess(reply, result);
     }
   );
 
   // Rate limiters untuk melindungi endpoint publik dari brute force PIN & spam download ZIP
+  // Disesuaikan agar beberapa pelanggan di Wi-Fi mall/kafe bersama tidak terkena false-positive 429
   const galleryLookupRateLimiter = createRateLimiter({
-    max: 10,
+    max: 20,
     timeWindowMs: 60 * 1000,
     keyPrefix: 'gal-lookup',
     message: 'Terlalu banyak percobaan pencarian PIN galeri. Silakan tunggu 1 menit sebelum mencoba lagi.',
   });
 
+  const sessionKeySuffix = (req: any): string => String(req?.params?.sessionId || '').slice(0, 64);
+
   const galleryZipRateLimiter = createRateLimiter({
-    max: 6,
+    max: 10,
     timeWindowMs: 60 * 1000,
     keyPrefix: 'gal-zip',
-    message: 'Pengunduhan berkas ZIP dibatasi maksimal 6 kali per menit. Silakan tunggu sesaat.',
+    keySuffix: sessionKeySuffix,
+    message: 'Pengunduhan berkas ZIP dibatasi maksimal 10 kali per menit. Silakan tunggu sesaat.',
+  });
+
+  const galleryStatusRateLimiter = createRateLimiter({
+    max: 45,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'gal-status',
+    keySuffix: sessionKeySuffix,
+    message: 'Terlalu banyak permintaan pengecekan status galeri. Silakan tunggu sebentar.',
+  });
+
+  const galleryDetailRateLimiter = createRateLimiter({
+    max: 60,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'gal-detail',
+    keySuffix: sessionKeySuffix,
+    message: 'Terlalu banyak percobaan akses galeri. Silakan tunggu 1 menit.',
+  });
+
+  const galleryDownloadRateLimiter = createRateLimiter({
+    max: 120,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'gal-dl',
+    keySuffix: sessionKeySuffix,
+    message: 'Batas unduhan berkas per menit tercapai. Silakan tunggu sebentar.',
   });
 
   /**
@@ -74,15 +115,15 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
         pin?: string;
       };
 
-      const cleanSession = (sessionNumber || pin || '').trim();
-      const cleanPin = (pin || sessionNumber || '').trim();
+      const cleanSession = (sessionNumber || '').trim();
+      const cleanPin = (pin || '').trim();
 
-      if (!cleanSession && !cleanPin) {
+      if (!cleanSession || !cleanPin) {
         return reply.status(400).send({
           success: false,
           error: {
             code: 'PARAM_REQUIRED',
-            message: 'Nomor sesi atau PIN wajib diisi.',
+            message: 'Nomor sesi dan PIN wajib diisi.',
           },
         });
       }
@@ -96,139 +137,234 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
    * GET /api/public/gallery/:sessionId/status
    * Pengecekan status ketersediaan foto secara cepat untuk auto-polling di mobile web
    */
-  app.get('/api/public/gallery/:sessionId/status', async (request, reply) => {
-    const { sessionId } = request.params as { sessionId: string };
-    const { token } = (request.query as { token?: string }) || {};
+  app.get(
+    '/api/public/gallery/:sessionId/status',
+    { preHandler: [galleryStatusRateLimiter] },
+    async (request, reply) => {
+      const { sessionId } = request.params as { sessionId: string };
+      const { token, init } = (request.query as { token?: string; init?: string }) || {};
 
-    if (!token) {
-      return reply.status(400).send({
-        success: false,
-        error: {
-          code: 'TOKEN_REQUIRED',
-          message: 'Token verifikasi wajib disertakan.',
-        },
+      if (!token) {
+        return reply.status(400).send({
+          success: false,
+          error: {
+            code: 'TOKEN_REQUIRED',
+            message: 'Token verifikasi wajib disertakan.',
+          },
+        });
+      }
+
+      const result = await deliveryService.getGalleryStatus(sessionId, token, {
+        trackAccess: init === '1',
       });
+      sendSuccess(reply, result);
     }
-
-    const result = await deliveryService.getGalleryStatus(sessionId, token);
-    sendSuccess(reply, result);
-  });
+  );
 
   /**
    * GET /api/public/gallery/:sessionId
    * Akses publik untuk smartphone pelanggan mengunduh foto (JSON format)
    */
-  app.get('/api/public/gallery/:sessionId', async (request, reply) => {
-    const { sessionId } = request.params as { sessionId: string };
-    const { token } = (request.query as { token?: string }) || {};
+  app.get(
+    '/api/public/gallery/:sessionId',
+    { preHandler: [galleryDetailRateLimiter] },
+    async (request, reply) => {
+      const { sessionId } = request.params as { sessionId: string };
+      const { token } = (request.query as { token?: string }) || {};
 
-    if (!token) {
-      return reply.status(400).send({
-        success: false,
-        error: {
-          code: 'TOKEN_REQUIRED',
-          message: 'Parameter token verifikasi galeri wajib disertakan.',
-        },
-      });
+      if (!token) {
+        return reply.status(400).send({
+          success: false,
+          error: {
+            code: 'TOKEN_REQUIRED',
+            message: 'Parameter token verifikasi galeri wajib disertakan.',
+          },
+        });
+      }
+
+      const galleryData = await deliveryService.getPublicGallery(sessionId, token);
+      sendSuccess(reply, galleryData);
     }
+  );
 
-    const galleryData = await deliveryService.getPublicGallery(sessionId, token);
-    sendSuccess(reply, galleryData);
-  });
+  const escapeHtmlAttr = (val: string): string =>
+    val
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+
+  const buildContentDisposition = (fileName: string): string => {
+    const asciiSafe = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\;\r\n]/g, '_');
+    return `attachment; filename="${asciiSafe}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+  };
+
+  let cachedSpaTemplate: { html: string; mtimeMs: number; indexPath: string } | null = null;
+  const spaDistCandidates = [
+    path.resolve(process.cwd(), 'frontend/dist'),
+    path.resolve(process.cwd(), '../frontend/dist'),
+    path.resolve(process.cwd(), 'minja-cloud/frontend/dist'),
+    '/var/www/minja-cloud/frontend/dist',
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../frontend/dist'),
+  ];
+
+  const loadSpaTemplate = async (): Promise<string | null> => {
+    for (const distDir of spaDistCandidates) {
+      const indexPath = path.join(distDir, 'index.html');
+      try {
+        const stat = await fs.promises.stat(indexPath);
+        if (cachedSpaTemplate && cachedSpaTemplate.indexPath === indexPath && cachedSpaTemplate.mtimeMs === stat.mtimeMs) {
+          return cachedSpaTemplate.html;
+        }
+        const html = await fs.promises.readFile(indexPath, 'utf-8');
+        cachedSpaTemplate = { html, mtimeMs: stat.mtimeMs, indexPath };
+        return html;
+      } catch {
+        // Coba kandidat dist berikutnya
+      }
+    }
+    return null;
+  };
 
   /**
    * GET /s/:sessionId & GET /gallery/:sessionId
-   * Menyajikan React Stitch Lumina SPA (index.html) langsung dari backend Fastify
+   * Menyajikan React Stitch Lumina SPA (index.html) langsung dari backend Fastify (Async + Cached)
    */
   const handleHtmlGallery = async (request: any, reply: any) => {
     const { sessionId } = request.params as { sessionId: string };
-    let { token } = (request.query as { token?: string }) || {};
+    const { token } = (request.query as { token?: string }) || {};
 
-    if (!token) {
-      const existingGal = await app.prisma.gallery.findUnique({
-        where: { sessionId },
-        select: { token: true },
-      });
-      if (existingGal?.token) {
-        token = existingGal.token;
+    const templateHtml = await loadSpaTemplate();
+    if (templateHtml) {
+      let html = templateHtml;
+
+      try {
+        const sessionCode = formatSessionDigits(sessionId);
+        const sessionTitle = escapeHtmlAttr(`Foto Sesi #${sessionCode} — Galeri Minja Studio`);
+        const sessionDesc = escapeHtmlAttr(
+          `Lihat dan unduh foto studio resolusi tinggi serta video momen sesi #${sessionCode} dari Minja Photobooth.`
+        );
+        const sessionUrl = escapeHtmlAttr(
+          `https://gallery.minja.my.id/s/${encodeURIComponent(sessionId)}${token ? `?token=${encodeURIComponent(token)}` : ''}`
+        );
+
+        let imageUrl = 'https://minja.my.id/images/landing/showcase-candid-1.jpg';
+        // Hanya baca thumbnail sesi dari R2 jika token verifikasi valid & belum kedaluwarsa
+        if (token) {
+          try {
+            await deliveryService.verifyGalleryAccess(sessionId, token);
+            const items = await deliveryService.storageService.listSessionGalleryItems(sessionId);
+            const firstFrame =
+              items.find((i) => i.fileType === 'layout_4r') ||
+              items.find((i) => i.fileType === 'raw_photo');
+            if (firstFrame?.url) {
+              imageUrl = firstFrame.url;
+            }
+          } catch {
+            // Tetap pakai gambar default jika token belum valid / kedaluwarsa
+          }
+        }
+        const safeImageUrl = escapeHtmlAttr(imageUrl);
+
+        html = html
+          .replace(/<title>.*?<\/title>/i, `<title>${sessionTitle}</title>`)
+          .replace(/<meta\s+property="og:title"\s+content=".*?"\s*\/?>/i, `<meta property="og:title" content="${sessionTitle}" />`)
+          .replace(/<meta\s+name="twitter:title"\s+content=".*?"\s*\/?>/i, `<meta name="twitter:title" content="${sessionTitle}" />`)
+          .replace(/<meta\s+property="og:description"[\s\S]*?\/?>/i, `<meta property="og:description" content="${sessionDesc}" />`)
+          .replace(/<meta\s+name="twitter:description"[\s\S]*?\/?>/i, `<meta name="twitter:description" content="${sessionDesc}" />`)
+          .replace(/<meta\s+property="og:image"\s+content=".*?"\s*\/?>/i, `<meta property="og:image" content="${safeImageUrl}" />`)
+          .replace(/<meta\s+name="twitter:image"\s+content=".*?"\s*\/?>/i, `<meta name="twitter:image" content="${safeImageUrl}" />`)
+          .replace(/<meta\s+property="og:url"\s+content=".*?"\s*\/?>/i, `<meta property="og:url" content="${sessionUrl}" />`);
+      } catch {
+        // Fallback ke template default tanpa injeksi
       }
+
+      return reply.type('text/html; charset=utf-8').send(html);
     }
 
-    const spaDistCandidates = [
-      path.resolve(process.cwd(), 'frontend/dist'),
-      path.resolve(process.cwd(), '../frontend/dist'),
-      path.resolve(process.cwd(), 'minja-cloud/frontend/dist'),
-      '/var/www/minja-cloud/frontend/dist',
-      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../frontend/dist'),
-    ];
-
-    for (const distDir of spaDistCandidates) {
-      const indexPath = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexPath)) {
-        let html = fs.readFileSync(indexPath, 'utf-8');
-
-        try {
-          const sessionCode = formatSessionDigits(sessionId);
-          const sessionTitle = `Foto Sesi #${sessionCode} — Galeri Minja Studio`;
-          const sessionDesc = `Lihat dan unduh foto studio tahan air serta video momen sesi #${sessionCode} dari Minja Photobooth.`;
-          const sessionUrl = `https://gallery.minja.my.id/s/${encodeURIComponent(sessionId)}${token ? `?token=${encodeURIComponent(token)}` : ''}`;
-
-          let imageUrl = 'https://minja.my.id/images/landing/showcase-candid-1.jpg';
-          const items = await deliveryService.storageService.listSessionGalleryItems(sessionId);
-          const firstFrame = items.find((i) => i.fileType === 'layout_4r') || items[0];
-          if (firstFrame?.url) {
-            imageUrl = firstFrame.url;
-          }
-
-          html = html
-            .replace(/<title>.*?<\/title>/i, `<title>${sessionTitle}</title>`)
-            .replace(/<meta\s+property="og:title"\s+content=".*?"\s*\/?>/i, `<meta property="og:title" content="${sessionTitle}" />`)
-            .replace(/<meta\s+name="twitter:title"\s+content=".*?"\s*\/?>/i, `<meta name="twitter:title" content="${sessionTitle}" />`)
-            .replace(/<meta\s+property="og:description"[\s\S]*?\/?>/i, `<meta property="og:description" content="${sessionDesc}" />`)
-            .replace(/<meta\s+name="twitter:description"[\s\S]*?\/?>/i, `<meta name="twitter:description" content="${sessionDesc}" />`)
-            .replace(/<meta\s+property="og:image"\s+content=".*?"\s*\/?>/i, `<meta property="og:image" content="${imageUrl}" />`)
-            .replace(/<meta\s+name="twitter:image"\s+content=".*?"\s*\/?>/i, `<meta name="twitter:image" content="${imageUrl}" />`)
-            .replace(/<meta\s+property="og:url"\s+content=".*?"\s*\/?>/i, `<meta property="og:url" content="${sessionUrl}" />`);
-        } catch {
-          // Fallback ke template default tanpa injeksi jika sesi baru belum tercatat
-        }
-
-        return reply.type('text/html').send(html);
-      }
+    // Cegah infinite redirect loop jika request sudah datang dari gallery.minja.my.id
+    const reqHost = String(request.headers?.host || '').toLowerCase();
+    if (reqHost.startsWith('gallery.')) {
+      return reply
+        .status(503)
+        .type('text/html; charset=utf-8')
+        .send('<!doctype html><html><body style="font-family:sans-serif;text-align:center;padding:48px;"><h2>Galeri sedang diperbarui</h2><p>Mohon muat ulang halaman beberapa saat lagi.</p></body></html>');
     }
 
     const queryPart = token ? `?token=${encodeURIComponent(token)}` : '';
     return reply.redirect(302, `https://gallery.minja.my.id/s/${encodeURIComponent(sessionId)}${queryPart}`);
   };
 
-  app.get('/s/:sessionId', handleHtmlGallery);
-  app.get('/gallery/:sessionId', handleHtmlGallery);
+  const galleryHtmlRateLimiter = createRateLimiter({
+    max: 60,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'gal-html',
+    message: 'Terlalu banyak permintaan halaman galeri. Silakan tunggu sebentar.',
+  });
+
+  app.get('/s/:sessionId', { preHandler: [galleryHtmlRateLimiter] }, handleHtmlGallery);
+  app.get('/gallery/:sessionId', { preHandler: [galleryHtmlRateLimiter] }, handleHtmlGallery);
 
   /**
    * GET /api/public/gallery/:sessionId/download/:fileName
-   * Endpoint unduh soft file langsung dari Cloudflare R2 dengan header Content-Disposition attachment
+   * Endpoint unduh soft file langsung dari Cloudflare R2 dengan header Content-Disposition attachment (RFC 6266)
    */
-  app.get('/api/public/gallery/:sessionId/download/:fileName', async (request, reply) => {
-    const { sessionId, fileName } = request.params as { sessionId: string; fileName: string };
-    const safeSessionId = path.basename(sessionId);
-    const safeFileName = path.basename(fileName);
+  app.get(
+    '/api/public/gallery/:sessionId/download/:fileName',
+    { preHandler: [galleryDownloadRateLimiter] },
+    async (request, reply) => {
+      const { sessionId, fileName } = request.params as { sessionId: string; fileName: string };
+      const { token, key } = (request.query || {}) as { token?: string; key?: string };
 
-    reply.header('Content-Disposition', `attachment; filename="${encodeURIComponent(safeFileName)}"`);
-    reply.header('Access-Control-Allow-Origin', '*');
+      await deliveryService.verifyGalleryAccess(sessionId, token || '');
 
-    const stream = await deliveryService.storageService.getObjectStream(`${safeSessionId}/${safeFileName}`);
-    if (stream) {
-      const ext = path.extname(safeFileName).toLowerCase();
-      const mime = ext === '.mp4' ? 'video/mp4' : ext === '.png' ? 'image/png' : 'image/jpeg';
-      reply.header('Content-Type', mime);
-      return reply.send(stream);
+      const safeSessionId = path.basename(sessionId);
+      const safeFileName = path.basename(fileName);
+      const objectKey = await deliveryService.storageService.resolveSessionObjectKey(
+        safeSessionId,
+        safeFileName,
+        key
+      );
+
+      let stream = await deliveryService.storageService.getObjectStream(objectKey);
+      if (!stream && !key) {
+        // Fallback jika file berada di subfolder R2
+        const items = await deliveryService.storageService.listSessionGalleryItems(safeSessionId);
+        const matched = items.find((it) => it.fileName === safeFileName);
+        if (matched && matched.key !== objectKey) {
+          stream = await deliveryService.storageService.getObjectStream(matched.key);
+        }
+      }
+
+      if (stream) {
+        const ext = path.extname(safeFileName).toLowerCase();
+        const mime =
+          ext === '.mp4'
+            ? 'video/mp4'
+            : ext === '.webm'
+              ? 'video/webm'
+              : ext === '.mov'
+                ? 'video/quicktime'
+                : ext === '.png'
+                  ? 'image/png'
+                  : ext === '.webp'
+                    ? 'image/webp'
+                    : 'image/jpeg';
+        reply.header('Content-Type', mime);
+        reply.header('Content-Disposition', buildContentDisposition(safeFileName));
+        reply.header('Cache-Control', 'private, max-age=3600');
+        reply.header('X-Accel-Buffering', 'no');
+        reply.header('Access-Control-Allow-Origin', '*');
+        return reply.send(stream);
+      }
+
+      return reply.status(404).send({
+        success: false,
+        error: { code: 'FILE_NOT_FOUND', message: 'Berkas tidak ditemukan di penyimpanan Cloud R2.' },
+      });
     }
-
-    return reply.status(404).send({
-      success: false,
-      error: { code: 'FILE_NOT_FOUND', message: 'Berkas tidak ditemukan di penyimpanan Cloud R2.' },
-    });
-  });
+  );
 
   /**
    * GET /api/public/gallery/:sessionId/download-zip
@@ -240,27 +376,29 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply) => {
       const { sessionId } = request.params as { sessionId: string };
       const query = (request.query || {}) as { token?: string };
-      let token = query.token;
-
-      if (!token) {
-        const existingGal = await app.prisma.gallery.findUnique({ where: { sessionId } });
-        if (existingGal?.token) {
-          token = existingGal.token;
-        }
-      }
+      const token = query.token;
 
       if (!token) {
         return reply.status(401).send({
           success: false,
-          error: { code: 'UNAUTHORIZED', message: 'Token verifikasi galeri tidak ditemukan.' },
+          error: { code: 'UNAUTHORIZED', message: 'Token verifikasi galeri wajib disertakan.' },
         });
       }
 
       try {
-        const { archive, zipFileName } = await deliveryService.streamGalleryZip(sessionId, token);
+        const { archive, zipFileName, cancel } = await deliveryService.streamGalleryZip(sessionId, token);
+
+        // Deteksi pemutusan koneksi klien saat streaming ZIP (reply.raw.writableEnded=false berarti terputus di tengah jalan)
+        reply.raw.once('close', () => {
+          if (!reply.raw.writableEnded) {
+            cancel();
+          }
+        });
 
         reply.header('Content-Type', 'application/zip');
-        reply.header('Content-Disposition', `attachment; filename="${encodeURIComponent(zipFileName)}"`);
+        reply.header('Content-Disposition', buildContentDisposition(zipFileName));
+        reply.header('Cache-Control', 'no-store');
+        reply.header('X-Accel-Buffering', 'no');
         reply.header('Access-Control-Allow-Origin', '*');
 
         return reply.send(archive);

@@ -2,9 +2,11 @@
 // Layanan Kode Akses Tunai Sesi & Otentikasi Pembayaran Booth Kiosk
 // Sesuai PRD_VOUCHER_AND_ACCESS_CODE.md v2.1
 
+import crypto from 'node:crypto';
 import { PrismaClient, AccessCodeStatus } from '@prisma/client';
 import { humanLogger } from '../utils/humanLogger.js';
 import { AppError, ErrorCode } from '../types/common.types.js';
+import { TransactionEngineService } from './transactionEngine.service.js';
 
 export interface CreateAccessCodeDTO {
   packageId?: string | null;
@@ -30,7 +32,7 @@ export class AccessCodeService {
     const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
     let suffix = '';
     for (let i = 0; i < 4; i++) {
-      suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+      suffix += chars.charAt(crypto.randomInt(0, chars.length));
     }
     return `PASS-${suffix}`;
   }
@@ -95,69 +97,6 @@ export class AccessCodeService {
   }
 
   /**
-   * Mengambil daftar kode akses dengan opsi filter status
-   */
-  async getAccessCodes(filters?: { status?: AccessCodeStatus; limit?: number }) {
-    const where: any = {};
-    if (filters?.status) {
-      where.status = filters.status;
-    }
-
-    // Periksa dan perbarui status expired secara transparan
-    const now = new Date();
-    await this.prisma.accessCode.updateMany({
-      where: {
-        status: AccessCodeStatus.ACTIVE,
-        expiresAt: { lt: now },
-      },
-      data: {
-        status: AccessCodeStatus.EXPIRED,
-      },
-    });
-
-    return this.prisma.accessCode.findMany({
-      where,
-      include: {
-        package: true,
-        session: {
-          select: {
-            id: true,
-            state: true,
-            createdAt: true,
-          },
-        },
-      },
-      orderBy: {
-        createdAt: 'desc',
-      },
-      take: filters?.limit || 100,
-    });
-  }
-
-  /**
-   * Membatalkan kode akses yang belum terpakai (Revoke)
-   */
-  async revokeAccessCode(id: string, reason?: string) {
-    const existing = await this.prisma.accessCode.findUnique({ where: { id } });
-    if (!existing) {
-      throw new Error('Kode akses tidak ditemukan');
-    }
-    if (existing.status !== AccessCodeStatus.ACTIVE) {
-      throw new Error(`Kode akses tidak dapat dibatalkan (Status saat ini: ${existing.status})`);
-    }
-
-    const updated = await this.prisma.accessCode.update({
-      where: { id },
-      data: {
-        status: AccessCodeStatus.REVOKED,
-      },
-    });
-
-    humanLogger.warn('CASH', `Kode akses ${existing.code} dibatalkan oleh admin (${reason || 'Dibatalkan'})`);
-    return updated;
-  }
-
-  /**
    * Menukarkan kode akses di Kiosk Pelanggan (Atomic Redemption)
    * Menegakkan isolasi Kiosk & Partner agar kode tidak bisa dibobol antar-booth
    */
@@ -188,11 +127,16 @@ export class AccessCodeService {
       }
 
       const now = new Date();
-      if (accessCode.expiresAt < now || accessCode.status === AccessCodeStatus.EXPIRED) {
-        await tx.accessCode.update({
-          where: { id: accessCode.id },
-          data: { status: AccessCodeStatus.EXPIRED },
-        });
+      if (accessCode.expiresAt <= now || accessCode.status === AccessCodeStatus.EXPIRED) {
+        if (accessCode.status !== AccessCodeStatus.EXPIRED) {
+          // Jalankan di luar transaksi yang akan rollback agar status EXPIRED benar-benar tersimpan
+          void this.prisma.accessCode
+            .updateMany({
+              where: { id: accessCode.id, status: AccessCodeStatus.ACTIVE },
+              data: { status: AccessCodeStatus.EXPIRED },
+            })
+            .catch(() => {});
+        }
         throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Kode akses ini telah kedaluwarsa');
       }
 
@@ -241,15 +185,31 @@ export class AccessCodeService {
         throw new AppError(404, ErrorCode.NOT_FOUND, 'Sesi foto tidak ditemukan');
       }
 
+      if (callerKiosk?.id && session.kioskId && session.kioskId !== callerKiosk.id) {
+        throw new AppError(403, ErrorCode.FORBIDDEN, 'Akses ditolak: sesi foto ini dimiliki oleh unit booth lain.');
+      }
+
+      if (session.state !== 'AWAITING_PAYMENT') {
+        throw new AppError(
+          400,
+          ErrorCode.VALIDATION_ERROR,
+          `Sesi foto ini tidak sedang menunggu pembayaran (status saat ini: ${session.state}).`
+        );
+      }
+
       // Update paket sesi jika kode akses terikat ke paket tertentu
       let finalPackageId = session.packageId;
       if (accessCode.packageId && accessCode.packageId !== session.packageId) {
         finalPackageId = accessCode.packageId;
       }
 
-      // 3. Ubah status kode akses menjadi USED
-      await tx.accessCode.update({
-        where: { id: accessCode.id },
+      // 3. Ubah status kode akses menjadi USED secara ATOMIC (cegah 2 request paralel menebus 1 PASS)
+      const claimed = await tx.accessCode.updateMany({
+        where: {
+          id: accessCode.id,
+          status: AccessCodeStatus.ACTIVE,
+          expiresAt: { gt: now },
+        },
         data: {
           status: AccessCodeStatus.USED,
           usedAt: now,
@@ -257,8 +217,16 @@ export class AccessCodeService {
         },
       });
 
+      if (claimed.count !== 1) {
+        throw new AppError(
+          409,
+          ErrorCode.CONFLICT,
+          'Kode akses ini sudah digunakan, dibatalkan, atau kedaluwarsa.'
+        );
+      }
+
       // 4. Catat transaksi pembayaran tunai yang lunas
-      const orderId = `CASH-CODE-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 1000)}`;
+      const orderId = `CASH-CODE-${Date.now().toString().slice(-6)}-${crypto.randomInt(1000, 10000)}`;
       await tx.payment.create({
         data: {
           sessionId,
@@ -278,6 +246,7 @@ export class AccessCodeService {
         data: {
           packageId: finalPackageId,
           state: 'PAYMENT_CONFIRMED',
+          basePrice: session.basePrice > 0 ? session.basePrice : accessCode.amount,
           totalPrice: accessCode.amount,
         },
         include: {
@@ -291,9 +260,12 @@ export class AccessCodeService {
           action: 'ACCESS_CODE_REDEEMED',
           details: {
             code,
+            orderId,
             sessionId,
             amount: accessCode.amount,
-            packageName: accessCode.package?.name || updatedSession.package.name,
+            cashierName: accessCode.cashierName || undefined,
+            note: accessCode.customerNote || undefined,
+            packageName: accessCode.package?.name || updatedSession.package?.name || (updatedSession as any).packageName || 'Sesi Kode Akses',
           },
         },
       });
@@ -302,10 +274,13 @@ export class AccessCodeService {
         `Kode akses ${code} BERHASIL ditebus di booth! Sesi ${session.id} lunas (Rp ${accessCode.amount.toLocaleString('id-ID')})`
       );
 
+      TransactionEngineService.invalidateCache();
+
       return {
         success: true,
         session: updatedSession,
         accessCode,
+        paymentOrderId: orderId,
       };
     });
   }
@@ -318,7 +293,8 @@ export class AccessCodeService {
     sessionId: string,
     rawCode: string,
     requiredPrints?: number,
-    callerKiosk?: { id?: string; code?: string; name?: string; partnerId?: string | null }
+    callerKiosk?: { id?: string; code?: string; name?: string; partnerId?: string | null },
+    fallbackPackageId?: string
   ) {
     const code = rawCode.trim().toUpperCase();
 
@@ -342,11 +318,15 @@ export class AccessCodeService {
       }
 
       const now = new Date();
-      if (accessCode.expiresAt < now || accessCode.status === AccessCodeStatus.EXPIRED) {
-        await tx.accessCode.update({
-          where: { id: accessCode.id },
-          data: { status: AccessCodeStatus.EXPIRED },
-        });
+      if (accessCode.expiresAt <= now || accessCode.status === AccessCodeStatus.EXPIRED) {
+        if (accessCode.status !== AccessCodeStatus.EXPIRED) {
+          void this.prisma.accessCode
+            .updateMany({
+              where: { id: accessCode.id, status: AccessCodeStatus.ACTIVE },
+              data: { status: AccessCodeStatus.EXPIRED },
+            })
+            .catch(() => {});
+        }
         throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Kode tiket ini telah kedaluwarsa');
       }
 
@@ -392,14 +372,43 @@ export class AccessCodeService {
         );
       }
 
-      // 2. Validasi Sesi Kiosk
-      const session = await tx.session.findUnique({
+      // 2. Validasi / Auto-register Sesi Kiosk (mendukung Lazy Cloud Sync saat sesi QRIS/Cash belum sempat dibuat di Cloud)
+      let session = await tx.session.findUnique({
         where: { id: sessionId },
         include: { package: true },
       });
 
+      if (session && callerKiosk?.id && session.kioskId && session.kioskId !== callerKiosk.id) {
+        throw new AppError(403, ErrorCode.FORBIDDEN, 'Akses ditolak: sesi foto ini dimiliki oleh unit booth lain.');
+      }
+
       if (!session) {
-        throw new AppError(404, ErrorCode.NOT_FOUND, 'Sesi foto tidak ditemukan');
+        let pkg = fallbackPackageId && tx.package?.findUnique
+          ? await tx.package.findUnique({ where: { id: fallbackPackageId } }).catch(() => null)
+          : null;
+        if (!pkg && accessCode.packageId && tx.package?.findUnique) {
+          pkg = await tx.package.findUnique({ where: { id: accessCode.packageId } }).catch(() => null);
+        }
+
+        session = await tx.session.create({
+          data: {
+            id: sessionId,
+            packageId: pkg?.id ?? null,
+            packageName: pkg?.name || 'Sesi Cetak Tambahan',
+            kioskId: callerKiosk?.id || accessCode.kioskId || null,
+            state: 'PAYMENT_CONFIRMED',
+            basePrice: pkg?.price ?? 0,
+            additionalPrints: 0,
+            additionalPrintCost: 0,
+            totalPrice: pkg?.price ?? 0,
+            maxShots: pkg?.maxShots ?? 6,
+            maxSelections: pkg?.maxSelections ?? 3,
+            totalPrints: pkg?.defaultPrints ?? 1,
+            durationSeconds: pkg?.durationSeconds ?? 180,
+            expiresAt: new Date(Date.now() + 48 * 3600 * 1000),
+          },
+          include: { package: true },
+        });
       }
 
       // Hindari tabrakan unique constraint jika sesi sudah terikat kode sesi awal
@@ -408,9 +417,13 @@ export class AccessCodeService {
       });
       const safeUsedSessionId = hasExistingPassLink ? null : sessionId;
 
-      // 3. Ubah status kode akses menjadi USED
-      await tx.accessCode.update({
-        where: { id: accessCode.id },
+      // 3. Ubah status kode akses menjadi USED secara ATOMIC (cegah double-redemption paralel)
+      const claimedExtra = await tx.accessCode.updateMany({
+        where: {
+          id: accessCode.id,
+          status: AccessCodeStatus.ACTIVE,
+          expiresAt: { gt: now },
+        },
         data: {
           status: AccessCodeStatus.USED,
           usedAt: now,
@@ -418,8 +431,16 @@ export class AccessCodeService {
         },
       });
 
+      if (claimedExtra.count !== 1) {
+        throw new AppError(
+          409,
+          ErrorCode.CONFLICT,
+          'Kode tiket cetak ini sudah digunakan, dibatalkan, atau kedaluwarsa.'
+        );
+      }
+
       // 4. Catat transaksi pembayaran cetak ekstra tunai yang lunas
-      const orderId = `CASH-EXT-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 1000)}`;
+      const orderId = `CASH-EXT-${Date.now().toString().slice(-6)}-${crypto.randomInt(1000, 10000)}`;
       await tx.payment.create({
         data: {
           sessionId,
@@ -433,11 +454,12 @@ export class AccessCodeService {
         },
       });
 
-      // 5. Update kuota lembar cetak sesi
+      // 5. Update kuota & biaya lembar cetak tambahan sesi
       const updatedSession = await tx.session.update({
         where: { id: sessionId },
         data: {
           additionalPrints: (session.additionalPrints || 0) + grantedPrints,
+          additionalPrintCost: (session.additionalPrintCost || 0) + accessCode.amount,
           totalPrice: (session.totalPrice || 0) + accessCode.amount,
         },
         include: {
@@ -451,9 +473,12 @@ export class AccessCodeService {
           action: 'EXTRA_PRINT_CODE_REDEEMED',
           details: {
             code,
+            orderId,
             sessionId,
             amount: accessCode.amount,
             grantedPrints,
+            cashierName: accessCode.cashierName || undefined,
+            note: accessCode.customerNote || undefined,
           },
         },
       });
@@ -462,11 +487,14 @@ export class AccessCodeService {
         `Tiket Cetak Tambahan ${code} (+${grantedPrints} lembar) BERHASIL ditebus di booth! Sesi ${session.id}`
       );
 
+      TransactionEngineService.invalidateCache();
+
       return {
         success: true,
         session: updatedSession,
         accessCode,
         extraPrints: grantedPrints,
+        paymentOrderId: orderId,
       };
     });
   }

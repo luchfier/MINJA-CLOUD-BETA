@@ -17,12 +17,12 @@ export const AboutMinjaView: React.FC<AboutMinjaViewProps> = ({ t, whatsappUrl, 
       <div className="mb-6 flex items-center justify-between">
         <button
           onClick={onBackToHome}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all cursor-pointer shadow-xs active:scale-95"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#F5F3EE] hover:bg-[#E5DFD5] text-[#141312] text-xs font-semibold transition-all cursor-pointer shadow-sm active:scale-95"
         >
           <span className="material-symbols-outlined text-[18px]">arrow_back</span>
           <span>{t.about_back_btn}</span>
         </button>
-        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#E5DFD5] shadow-xs text-xs text-[#635F59] font-['JetBrains_Mono']">
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#E5DFD5] shadow-sm text-xs text-[#635F59] font-['JetBrains_Mono']">
           <span className="w-1.5 h-1.5 rounded-full bg-[#3A7D5C] animate-pulse" />
           <span>{t.about_badge_top}</span>
         </div>

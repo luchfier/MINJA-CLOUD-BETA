@@ -70,19 +70,22 @@ cp .env.example .env
 nano .env
 ```
 
-> 💡 **PENTING:** Kredensial Midtrans (`MIDTRANS_SERVER_KEY`) **TIDAK DIBUTUHKAN** di VPS Cloud. Pemrosesan pembayaran QRIS/Tunai dilakukan langsung oleh unit Kiosk mandiri (`minja-app`). VPS Cloud fokus pada manajemen armada (*fleet*), portal multi-tenant, dan hosting galeri 48 jam.
+> 💡 **PENTING:** Pembayaran QRIS dikelola terpusat di VPS Cloud melalui **DOKU SNAP BI Direct API** (`DOKU_CLIENT_ID`, `DOKU_SECRET_KEY`, `DOKU_PRIVATE_KEY_PATH`, `DOKU_MERCHANT_ID`). Secret & RSA Private Key hanya disimpan di `.env`/disk VPS (tidak pernah di DB atau PC booth). Jalankan `npm run doku:keygen` di `server/` untuk membuat pasangan kunci RSA.
 
 **Contoh isi `.env` produksi yang valid:**
 ```ini
 # 1. DATABASE UTAMA (PostgreSQL via Supabase / Dedicated Postgres)
 # Jika menggunakan Supabase Transaction Pooler (Port 6543) - Sangat direkomendasikan untuk VPS:
-DATABASE_URL="postgresql://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=1"
+# Gunakan connection_limit=5..10 (JANGAN 1 agar request paralel tidak saling mengantre/timeout)
+DATABASE_URL="postgresql://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=5"
 DIRECT_URL="postgresql://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres"
 
-# 2. KEAMANAN & AUTENTIKASI (JWT)
+# 2. KEAMANAN & AUTENTIKASI (JWT & Proxy)
 JWT_SECRET="isi_dengan_string_acak_minimal_32_karakter_contoh_openssl_rand_base64_32"
 CLOUD_MASTER_KEY="minja_cloud_master_secret_key_change_me"
 BOOTH_API_KEY="mja_kiosk_live_master_sync_key"
+# Set "true" HANYA jika seluruh trafik VPS melewati Cloudflare Tunnel / Proxy (mengaktifkan CF-Connecting-IP pada rate limiter)
+TRUST_CLOUDFLARE_PROXY="false"
 
 # 3. RUNTIME & LOGGING
 NODE_ENV="production"
@@ -99,26 +102,42 @@ S3_SECRET_KEY="<YOUR_R2_SECRET_ACCESS_KEY>"
 S3_BUCKET_NAME="minjaphotobooth"
 S3_REGION="auto"
 R2_PUBLIC_DOMAIN="https://pub-<HASH>.r2.dev"
+# "true" = bucket R2 dapat disetel Privat dan galeri menggunakan Presigned GET URL berbatas waktu
+R2_USE_SIGNED_URLS="true"
 
-# 6. EMAIL DELIVERY SERVICE (Pilih salah satu)
+# 6. PAYMENT GATEWAY (DOKU SNAP BI DIRECT QRIS — TERPUSAT DI VPS)
+# Jalankan `npm run doku:keygen` di folder server/ lalu upload public key ke DOKU Dashboard
+DOKU_IS_PRODUCTION="true"
+DOKU_CLIENT_ID="<YOUR_DOKU_CLIENT_ID>"
+DOKU_SECRET_KEY="<YOUR_DOKU_SECRET_KEY>"
+DOKU_MERCHANT_ID="<YOUR_DOKU_MERCHANT_ID>"
+DOKU_TERMINAL_ID="MJA01"
+DOKU_PRIVATE_KEY_PATH="certs/doku-private.pem"
+DOKU_WEBHOOK_BASE_URL="https://rich.minja.my.id"
+
+# 7. EMAIL DELIVERY SERVICE (Pilih salah satu)
 RESEND_API_KEY="re_xxxxxxxxxxxx"
 RESEND_FROM="Minja Photobooth <noreply@minja.my.id>"
 ```
 
 ### Langkah 3.3: Install Dependensi & Build
-Project telah dilengkapi bundle prebuilt di `dist/`. Namun untuk memastikan binary C++ native (Sharp, Argon2) terkompilasi sesuai arsitektur Linux VPS x64, jalankan install:
+Pasang dependensi secara utuh terlebih dahulu agar `prisma` CLI dan compiler `tsc` tersedia (jangan jalankan `--production` sebelum `prisma generate` & `build`), lalu rapikan devDependencies setelah selesai jika ingin menghemat disk:
 
 ```bash
-# 1. Install dependensi server
+# 1. Install dependensi server & kompilasi binary native (Argon2) untuk Linux VPS x64
 cd /var/www/minja-cloud/server
-npm install --production
+npm ci
 
-# 2. Generate Prisma Client & Sinkronkan Skema ke Supabase
+# 2. Generate Prisma Client, Build TypeScript, & Sinkronkan Skema + Indeks ke Supabase
 npx prisma generate
+npm run build
 npx prisma db push
 
-# (Opsional) Jika database masih kosong dan butuh data awal admin:
-# npm run prisma:seed
+# (Opsional) Jika database masih kosong dan butuh akun admin awal (wajib set SEED_ADMIN_PASSWORD kuat):
+# SEED_ADMIN_PASSWORD="GantiDenganPasswordKuatMin12Karakter!" npm run prisma:seed
+
+# (Opsional) Hapus devDependencies setelah build & prisma generate selesai
+# npm prune --omit=dev
 ```
 
 *(Catatan: Folder `frontend/dist` telah disertakan siap saji. Jika Anda ingin melakukan build ulang frontend di VPS, jalankan `cd ../frontend && npm install && npm run build`)*.
@@ -179,7 +198,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_cache_bypass $http_upgrade;
-        client_max_body_size 50M;
+        client_max_body_size 10M;
     }
 
     # Static Storage Proxy
@@ -215,7 +234,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        client_max_body_size 50M;
+        client_max_body_size 10M;
     }
 
     location /s/ {
@@ -256,7 +275,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        client_max_body_size 50M;
+        client_max_body_size 10M;
     }
 
     location /storage/ {
@@ -296,18 +315,18 @@ Pilih opsi **Redirect HTTP to HTTPS (Opsi 2)** saat diminta.
 
 Komputer booth fisik di lokasi gerai / cabang menjalankan aplikasi `minja-app`. Hubungan antara komputer booth fisik dengan VPS ini diatur melalui protokol jaringan berikut:
 
-1. **Heartbeat Telemetri Armada (Tiap 15 Detik):**
+1. **Heartbeat Telemetri Armada (Tiap 60 Detik):**
    - Kiosk mengirim `POST https://rich.minja.my.id/api/kiosk/heartbeat` dengan header `X-Booth-Key: <BOOTH_API_KEY>`.
-   - Mengirim status: kertas tersisa, kesiapan kamera, dan status printer.
-   - VPS merespons dengan status kunci booth (`isLocked: boolean`, `lockReason: string`).
+   - Mengirim status: kertas tersisa, kesiapan kamera, status printer, dan `hardwareId` (1 kunci = 1 perangkat fisik).
+   - VPS merespons dengan status kunci booth (`isLocked`, `lockReason`), perintah cetak/reset tertunda, dan `r2Config: { uploadMode: "presigned" }` (**tanpa pernah menyiarkan Master `S3_ACCESS_KEY`/`S3_SECRET_KEY`**).
 2. **Penerbitan & Penebusan Kode Sesi Tunai (PASS-XXXX):**
    - Kasir membuka portal kasir di `https://rich.minja.my.id/operator` dan menekan tombol *Terbitkan Kode PASS*.
    - Kode tersimpan di Supabase dengan status `ACTIVE`.
    - Pelanggan memasukkan kode 4-digit di touchscreen booth fisik (`minja-app`).
-   - Sesi foto langsung terbuka dan kode tunai otomatis diubah statusnya menjadi `USED` (anti duplikasi / double-spend).
-3. **Pencadangan Soft File & Galeri 48 Jam:**
-   - Foto dan video yang diambil di booth fisik otomatis diunggah langsung ke Cloudflare R2 / AWS S3.
-   - Pelanggan memindai QR Code di layar booth yang mengarah ke `https://gallery.minja.my.id/s/<SESSION_ID>?token=<TOKEN>`.
+   - Sesi foto langsung terbuka dan kode tunai otomatis diubah statusnya menjadi `USED` secara atomik (anti duplikasi / double-spend).
+3. **Pencadangan Soft File & Galeri 48 Jam (Zero-Secret Presigned URLs):**
+   - Booth meminta Presigned PUT URL 10-menit per sesi ke `POST https://rich.minja.my.id/api/kiosk/upload-urls` lalu mengunggah foto/video langsung ke Cloudflare R2.
+   - Pelanggan memindai QR Code di layar booth yang mengarah ke `https://gallery.minja.my.id/s/<SESSION_ID>?token=<TOKEN>` dan melihat media lewat Presigned GET URL berbatas waktu.
 
 ---
 

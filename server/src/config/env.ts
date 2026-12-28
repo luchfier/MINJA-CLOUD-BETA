@@ -11,17 +11,9 @@ const envSchema = z.object({
   // JWT Secret
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
 
-  // Cloud Master Key & Booth Auth
-  CLOUD_MASTER_KEY: z.string().default('minja_cloud_master_secret_key_change_me'),
-  BOOTH_API_KEY: z.string().default('mja_cloud_booth_key_default'),
-
-  // Midtrans Payment Gateway (jika settlement diproses oleh VPS)
-  MIDTRANS_SERVER_KEY: z.string().default(''),
-  MIDTRANS_CLIENT_KEY: z.string().default(''),
-  MIDTRANS_IS_PRODUCTION: z
-    .enum(['true', 'false'])
-    .default('false')
-    .transform((v) => v === 'true'),
+  // Opsional legacy env vars (autentikasi booth menggunakan per-kiosk Kiosk.apiKey di database)
+  CLOUD_MASTER_KEY: z.string().default(''),
+  BOOTH_API_KEY: z.string().default(''),
 
   // Email Delivery (SMTP / Nodemailer)
   SMTP_HOST: z.string().default('smtp.gmail.com'),
@@ -48,14 +40,29 @@ const envSchema = z.object({
   S3_BUCKET_NAME: z.string().default('minjaphotobooth'),
   S3_REGION: z.string().default('auto'),
 
-  // Digital Gallery Public Domain
+  // Digital Gallery Public Domain & Private R2 Signed URLs
   GALLERY_BASE_URL: z.string().default('https://gallery.minja.my.id'),
   R2_PUBLIC_DOMAIN: z.string().default(''),
+  R2_USE_SIGNED_URLS: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
 
-  // Kiosk Identification
-  KIOSK_CODE: z.string().default('MJA-01'),
-  KIOSK_NAME: z.string().default('Minja Photobooth Studio'),
-  KIOSK_LOCATION: z.string().default('Lokasi Utama'),
+  // Payment Gateway: DOKU SNAP BI Direct QRIS (100% terpusat di VPS, 0 secret di PC Booth/DB)
+  DOKU_CLIENT_ID: z.string().default(''),
+  DOKU_SECRET_KEY: z.string().default(''),
+  DOKU_PRIVATE_KEY: z.string().default(''),
+  DOKU_PRIVATE_KEY_PATH: z.string().default(''),
+  DOKU_MERCHANT_ID: z.string().default(''),
+  DOKU_TERMINAL_ID: z.string().default('MJA01'),
+  DOKU_IS_PRODUCTION: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  DOKU_WEBHOOK_BASE_URL: z.string().default('https://rich.minja.my.id'),
+  DOKU_TOKEN_PATH: z.string().default('/authorization/v1/access-token/b2b'),
+  DOKU_QR_GENERATE_PATH: z.string().default('/snap-adapter/b2b/v1.0/qr/qr-mpm-generate'),
+  DOKU_QR_QUERY_PATH: z.string().default('/snap-adapter/b2b/v1.0/qr/qr-mpm-query'),
 
   // App & Server
   NODE_ENV: z

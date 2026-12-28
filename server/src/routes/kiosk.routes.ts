@@ -5,8 +5,11 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { KioskService } from '../services/kiosk.service.js';
-import { requireAdminAuth } from '../middleware/auth.middleware.js';
+import { storageService } from '../services/storage.service.js';
+import { requireAdminAuth, requireBoothAuth } from '../middleware/auth.middleware.js';
+import { createRateLimiter } from '../middleware/rateLimit.middleware.js';
 import { sendSuccess } from '../middleware/error.middleware.js';
+import { AppError, ErrorCode } from '../types/common.types.js';
 
 const createKioskSchema = z.object({
   name: z.string().min(2, 'Nama booth minimal 2 karakter'),
@@ -14,6 +17,8 @@ const createKioskSchema = z.object({
   code: z.string().optional(),
   paperRollCapacity: z.number().int().min(50).max(2000).optional(),
   partnerId: z.string().nullable().optional(),
+  isLocked: z.boolean().optional(),
+  lockReason: z.string().max(200).optional(),
 });
 
 const updateKioskSchema = z.object({
@@ -31,11 +36,28 @@ const lockKioskSchema = z.object({
 const heartbeatSchema = z.object({
   status: z.enum(['ONLINE', 'OFFLINE', 'IN_SESSION', 'PRINTING', 'MAINTENANCE']).optional(),
   paperRemaining: z.number().int().min(0).optional(),
+  paperEpoch: z.string().max(64).optional(),
   printerStatus: z.string().optional(),
   cameraStatus: z.string().optional(),
   appVersion: z.string().optional(),
   activeSessionId: z.string().optional(),
   hardwareId: z.string().optional(),
+});
+
+const uploadUrlsSchema = z.object({
+  sessionId: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9_-]{3,80}$/, 'Format sessionId tidak valid'),
+  files: z
+    .array(
+      z.object({
+        fileName: z.string().trim().min(1).max(120),
+        contentType: z.string().trim().max(80).optional(),
+      })
+    )
+    .min(1, 'Minimal 1 berkas wajib disertakan')
+    .max(25, 'Maksimal 25 berkas per permintaan'),
 });
 
 export async function kioskRoutes(app: FastifyInstance): Promise<void> {
@@ -63,7 +85,10 @@ export async function kioskRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [requireAdminAuth] },
     async (request, reply) => {
       const body = createKioskSchema.parse(request.body);
-      const created = await kioskService.createKiosk(body);
+      const created = await kioskService.createKiosk(body, {
+        adminId: request.admin?.sub ?? null,
+        ipAddress: request.ip,
+      });
       sendSuccess(reply, created, 201);
     }
   );
@@ -119,17 +144,85 @@ export async function kioskRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [requireAdminAuth] },
     async (request, reply) => {
       const params = request.params as { id: string };
-      const result = await kioskService.deleteKiosk(params.id);
+      const result = await kioskService.deleteKiosk(params.id, {
+        adminId: request.admin?.sub ?? null,
+        ipAddress: request.ip,
+      });
       sendSuccess(reply, result);
+    }
+  );
+
+  const heartbeatRateLimiter = createRateLimiter({
+    max: 120,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'kiosk-hb',
+    message: 'Terlalu banyak permintaan heartbeat dari alamat ini.',
+  });
+
+  const uploadUrlsRateLimiter = createRateLimiter({
+    max: 60,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'kiosk-upload-urls',
+    message: 'Terlalu banyak permintaan presigned upload URL. Silakan coba beberapa detik lagi.',
+  });
+
+  /**
+   * POST /api/kiosk/upload-urls
+   * Menerbitkan Presigned PUT URL R2 berbatas waktu (10 menit) yang terkunci khusus prefix sesi booth ini.
+   * Menggantikan broadcast master S3_ACCESS_KEY/S3_SECRET_KEY ke mesin booth (Opsi A).
+   */
+  app.post(
+    '/api/kiosk/upload-urls',
+    { preHandler: [uploadUrlsRateLimiter, requireBoothAuth] },
+    async (request: any, reply) => {
+      if (request.kiosk?.isLocked) {
+        throw new AppError(
+          403,
+          ErrorCode.FORBIDDEN,
+          'Unggahan ditolak karena mesin booth sedang dikunci oleh pengelola.'
+        );
+      }
+
+      const body = uploadUrlsSchema.parse(request.body || {});
+
+      // Isolasi lintas-tenant: jika sesi sudah terdaftar di DB, pastikan bukan milik booth lain
+      const existingSession = await app.prisma.session.findUnique({
+        where: { id: body.sessionId },
+        select: { id: true, kioskId: true },
+      });
+      if (
+        existingSession &&
+        existingSession.kioskId &&
+        request.kioskId &&
+        existingSession.kioskId !== request.kioskId
+      ) {
+        throw new AppError(
+          403,
+          ErrorCode.FORBIDDEN,
+          'Akses ditolak: sesi foto ini dimiliki oleh unit booth lain.'
+        );
+      }
+
+      const uploadUrls = await storageService.createPresignedUploadUrls(
+        body.sessionId,
+        body.files,
+        600
+      );
+
+      sendSuccess(reply, {
+        sessionId: body.sessionId,
+        uploadUrls,
+        expiresInSeconds: 600,
+      });
     }
   );
 
   /**
    * POST /api/kiosk/heartbeat
-   * Endpoint publik yang dipanggil berkala (15 detik) oleh setiap komputer booth fisik
+   * Endpoint publik yang dipanggil berkala oleh setiap komputer booth fisik
    * Diotentikasi via header `x-booth-key`
    */
-  app.post('/api/kiosk/heartbeat', async (request, reply) => {
+  app.post('/api/kiosk/heartbeat', { preHandler: [heartbeatRateLimiter] }, async (request, reply) => {
     const rawKey = request.headers['x-booth-key'];
     const apiKey = typeof rawKey === 'string' ? rawKey.trim() : '';
 
@@ -143,20 +236,26 @@ export async function kioskRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
+    const body = heartbeatSchema.parse(request.body || {});
+
     try {
-      const body = heartbeatSchema.parse(request.body || {});
       const result = await kioskService.processHeartbeat(apiKey, body, request.ip);
       return reply.send({
         success: true,
         data: result,
       });
     } catch (err: any) {
-      const statusCode = err.statusCode || err.status || (err.code === 'FORBIDDEN' ? 403 : 401);
+      // Jangan ubah error koneksi DB sementara menjadi 401 UNAUTHORIZED (bisa menyesatkan kiosk seolah lisensi dicabut)
+      const explicitStatus = typeof err?.statusCode === 'number' ? err.statusCode : typeof err?.status === 'number' ? err.status : null;
+      const statusCode = explicitStatus || 503;
+      const errorCode =
+        err?.code ||
+        (statusCode === 403 ? 'FORBIDDEN' : statusCode === 401 ? 'UNAUTHORIZED' : 'SERVICE_UNAVAILABLE');
       return reply.status(statusCode).send({
         success: false,
         error: {
-          code: err.code || (statusCode === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED'),
-          message: err.message || 'Gagal memproses telemetri booth.',
+          code: errorCode,
+          message: err?.message || 'Layanan telemetri booth sedang sibuk. Silakan coba lagi.',
         },
       });
     }

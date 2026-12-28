@@ -1,14 +1,19 @@
 // frontend/src/pages/owner/tabs/FleetTab.tsx
 // TAB ARBITRASE & MONITORING HARDWARE SELURUH BOOTH JARINGAN
 
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Lock,
   Unlock,
   Plus,
-  Layers,
   Trash2,
   Cpu,
+  Edit3,
+  Copy,
+  Search,
+  Printer,
+  Camera,
+  Clock,
 } from 'lucide-react';
 import { KioskItem, PartnerItem } from '../../../types/api';
 
@@ -16,10 +21,12 @@ export interface FleetTabProps {
   kiosks: KioskItem[];
   partners: PartnerItem[];
   globalPartnerFilter: string;
+  globalKioskFilter?: string;
   onOpenCreateModal: () => void;
+  onOpenEditModal: (kiosk: KioskItem) => void;
+  onCopyApiKey: (value: string, label: string) => void;
   onOpenLockModal: (kiosk: KioskItem) => void;
   onUnlockKiosk: (id: string, code: string) => void;
-  onConfigurePackages: (kiosk: KioskItem) => void;
   onRemoteReset: (id: string, code: string) => void;
   onRotateApiKey: (id: string, code: string) => void;
   onResetHardware: (id: string, code: string) => void;
@@ -30,77 +37,236 @@ export const FleetTab: React.FC<FleetTabProps> = ({
   kiosks,
   partners,
   globalPartnerFilter,
+  globalKioskFilter = 'ALL',
   onOpenCreateModal,
+  onOpenEditModal,
+  onCopyApiKey,
   onOpenLockModal,
   onUnlockKiosk,
-  onConfigurePackages,
   onRemoteReset,
   onRotateApiKey,
   onResetHardware,
   onDeleteKiosk,
 }) => {
-  const relevantKiosks =
-    globalPartnerFilter === 'ALL'
-      ? kiosks
-      : kiosks.filter((k) => k.partnerId === globalPartnerFilter);
+  const [fleetSearch, setFleetSearch] = useState('');
+  const [fleetStatusFilter, setFleetStatusFilter] = useState<'ALL' | 'ONLINE' | 'OFFLINE' | 'LOCKED'>('ALL');
+
+  const baseKiosks = kiosks.filter((k) => {
+    if (globalPartnerFilter !== 'ALL' && k.partnerId !== globalPartnerFilter) return false;
+    if (globalKioskFilter !== 'ALL' && k.id !== globalKioskFilter) return false;
+    return true;
+  });
+
+  const q = fleetSearch.trim().toLowerCase();
+  const relevantKiosks = baseKiosks.filter((k) => {
+    const partnerName = partners.find((p) => p.id === k.partnerId)?.name || 'Pusat Minja';
+    if (fleetStatusFilter === 'LOCKED' && !(k.isLocked || k.status === 'MAINTENANCE')) return false;
+    if (
+      fleetStatusFilter === 'ONLINE' &&
+      (k.isLocked || !['ONLINE', 'IN_SESSION', 'PRINTING'].includes(k.status))
+    ) {
+      return false;
+    }
+    if (fleetStatusFilter === 'OFFLINE' && (k.isLocked || k.status !== 'OFFLINE')) return false;
+    if (q) {
+      const hay = `${k.code} ${k.name} ${k.location} ${partnerName}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const formatHeartbeat = (iso?: string | null) => {
+    if (!iso) return 'Belum pernah online';
+    return new Date(iso).toLocaleString('id-ID', {
+      day: 'numeric',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
 
   return (
     <div className="space-y-4 sm:space-y-6 animate-fade-in">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-slate-900/60 border border-slate-800 shadow-xl">
-        <div>
-          <span className="text-[10px] font-mono uppercase text-indigo-400 font-bold">
-            Network Hardware Telemetry
-          </span>
-          <h1 className="text-lg sm:text-2xl font-black text-white mt-0.5">
-            Booth ({relevantKiosks.length} Mesin)
-          </h1>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Monitoring status hardware, lisensi, kunci jarak jauh, dan reset sesi seluruh booth fisik
-          </p>
+      <div className="p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-slate-900/60 border border-slate-800 shadow-xl space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+          <div>
+            <span className="text-[10px] font-mono uppercase text-indigo-400 font-bold">
+              Network Hardware Telemetry
+            </span>
+            <h1 className="text-lg sm:text-2xl font-black text-white mt-0.5">
+              Booth ({relevantKiosks.length} / {baseKiosks.length} Mesin)
+            </h1>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Monitoring kertas, status hardware, lisensi, edit data/mitra, dan kunci jarak jauh booth
+            </p>
+          </div>
+
+          <button
+            onClick={onOpenCreateModal}
+            className="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-indigo-600/30 transition cursor-pointer self-stretch sm:self-auto"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Daftarkan Booth Baru</span>
+          </button>
         </div>
 
-        <button
-          onClick={onOpenCreateModal}
-          className="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-indigo-600/30 transition cursor-pointer self-stretch sm:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Daftarkan Booth Baru</span>
-        </button>
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-slate-800/80">
+          <div className="relative flex-1 sm:max-w-xs">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={fleetSearch}
+              onChange={(e) => setFleetSearch(e.target.value)}
+              placeholder="Cari kode, nama booth, lokasi, mitra..."
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+            />
+          </div>
+          <select
+            value={fleetStatusFilter}
+            onChange={(e) => setFleetStatusFilter(e.target.value as any)}
+            className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+          >
+            <option value="ALL">Semua Status Mesin</option>
+            <option value="ONLINE">Online / Aktif</option>
+            <option value="OFFLINE">Offline</option>
+            <option value="LOCKED">Terkunci / Maintenance</option>
+          </select>
+        </div>
       </div>
 
+      {relevantKiosks.length === 0 ? (
+        <div className="text-center py-12 bg-slate-900/50 rounded-2xl border border-slate-800 text-xs text-slate-500 space-y-2">
+          <p>Tidak ada mesin booth yang cocok dengan filter aktif.</p>
+          {(fleetSearch || fleetStatusFilter !== 'ALL') && (
+            <button
+              onClick={() => {
+                setFleetSearch('');
+                setFleetStatusFilter('ALL');
+              }}
+              className="text-indigo-400 hover:underline font-bold"
+            >
+              Reset Filter Booth
+            </button>
+          )}
+        </div>
+      ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
         {relevantKiosks.map((k) => {
           const partner = partners.find((p) => p.id === k.partnerId);
+          const isLowPaper = k.paperTrackingEnabled && k.paperRemaining <= 50;
 
           return (
             <div
               key={k.id}
               className="p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-slate-900/80 border border-slate-800 hover:border-slate-700 transition-all shadow-xl space-y-3 sm:space-y-4"
             >
-              <div className="flex items-start justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-mono font-bold text-amber-300 bg-amber-400/10 px-2 py-0.5 rounded-md border border-amber-400/20">
                       {k.code}
                     </span>
                     <span
                       className={`text-[9px] px-2 py-0.5 rounded-full font-bold ${
-                        k.isLocked
+                        k.isLocked || k.status === 'MAINTENANCE'
                           ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
                           : k.status === 'ONLINE'
                           ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                          : 'bg-slate-800 text-slate-400'
+                          : k.status === 'IN_SESSION' || k.status === 'PRINTING'
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                          : 'bg-slate-800 text-slate-400 border border-slate-700'
                       }`}
                     >
-                      {k.isLocked ? 'Terkunci' : k.status}
+                      {k.isLocked || k.status === 'MAINTENANCE' ? 'Terkunci' : k.status}
                     </span>
+                    {k.appVersion && (
+                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                        v{k.appVersion}
+                      </span>
+                    )}
                   </div>
-                  <h3 className="text-base font-black text-white mt-2">{k.name}</h3>
-                  <p className="text-xs text-slate-400">📍 {k.location}</p>
-                  <p className="text-[11px] text-indigo-300 mt-1">
-                    Mitra: {partner?.name || 'Pusat Minja (Direct)'}
+                  <h3 className="text-base font-black text-white mt-2 truncate">{k.name}</h3>
+                  <p className="text-xs text-slate-400 truncate">📍 {k.location}</p>
+                  <p className="text-[11px] text-indigo-300 mt-1 truncate">
+                    Mitra: <strong>{partner?.name || 'Pusat Minja (Direct)'}</strong>
                   </p>
                 </div>
+
+                <button
+                  onClick={() => onOpenEditModal(k)}
+                  className="p-2 rounded-xl bg-slate-800/80 hover:bg-indigo-600/20 text-slate-300 hover:text-indigo-300 border border-slate-700 transition cursor-pointer shrink-0"
+                  title="Edit Data Booth & Mitra"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Omzet Hari Ini + Hardware Telemetry */}
+              <div className="grid grid-cols-2 gap-2 text-[11px]">
+                <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800">
+                  <span className="text-[10px] text-slate-400 block">Omzet Hari Ini</span>
+                  <span className="font-mono font-black text-emerald-400 text-xs mt-0.5 block">
+                    Rp {(k.todayRevenue || 0).toLocaleString('id-ID')}
+                  </span>
+                  <span className="text-[9px] text-slate-500">{k.todaySessionsCount || 0} sesi hari ini</span>
+                </div>
+                <div
+                  className={`p-2.5 rounded-xl border ${
+                    isLowPaper
+                      ? 'bg-rose-950/30 border-rose-500/40'
+                      : 'bg-slate-950/70 border-slate-800'
+                  }`}
+                >
+                  <span className="text-[10px] text-slate-400 block">Sisa Kertas</span>
+                  <span
+                    className={`font-mono font-black text-xs mt-0.5 block ${
+                      isLowPaper ? 'text-rose-400' : 'text-white'
+                    }`}
+                  >
+                    {k.paperTrackingEnabled
+                      ? `${k.paperRemaining} / ${k.paperRollCapacity} lbr`
+                      : 'Tracking Off'}
+                  </span>
+                  <span className="text-[9px] text-slate-500">
+                    Kapasitas roll: {k.paperRollCapacity}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-1 text-[10px] text-slate-400">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1">
+                    <Printer className="w-3 h-3 text-slate-400" /> Printer:
+                  </span>
+                  <span className="font-semibold text-slate-200 truncate">{k.printerStatus || '-'}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1">
+                    <Camera className="w-3 h-3 text-slate-400" /> Kamera:
+                  </span>
+                  <span className="font-semibold text-slate-200 truncate">{k.cameraStatus || '-'}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1">
+                    <Clock className="w-3 h-3 text-slate-400" /> Heartbeat:
+                  </span>
+                  <span className="font-mono text-slate-300">{formatHeartbeat(k.lastHeartbeat)}</span>
+                </div>
+              </div>
+
+              {/* API Key Quick Copy */}
+              <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 text-[11px] gap-2">
+                <span className="font-mono text-slate-400 truncate">
+                  Key: ••••{k.apiKey.slice(-8)}
+                </span>
+                <button
+                  onClick={() => onCopyApiKey(k.apiKey, `API Key [${k.code}]`)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-[10px] flex items-center gap-1 border border-slate-700 cursor-pointer shrink-0"
+                  title="Salin API Key untuk aktivasi di minja-app"
+                >
+                  <Copy className="w-3 h-3 text-emerald-400" />
+                  <span>Salin Key</span>
+                </button>
               </div>
 
               {/* Hardware Binding Status (1 Kunci = 1 Mesin Fisik) */}
@@ -153,17 +319,11 @@ export const FleetTab: React.FC<FleetTabProps> = ({
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => onConfigurePackages(k)}
-                  className="flex-1 py-1.5 px-3 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-indigo-300 text-xs font-bold border border-slate-700 cursor-pointer flex items-center justify-center gap-1"
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>Atur Paket</span>
-                </button>
-                <button
                   onClick={() => onRemoteReset(k.id, k.code)}
                   className="flex-1 py-1.5 px-3 rounded-xl bg-slate-800/80 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 text-xs font-bold border border-slate-700 cursor-pointer"
+                  title="Bersihkan catatan sesi macet di Cloud dan kembalikan status telemetri ke ONLINE"
                 >
-                  Reset Sesi
+                  Reset Status
                 </button>
                 <button
                   onClick={() => onRotateApiKey(k.id, k.code)}
@@ -186,6 +346,7 @@ export const FleetTab: React.FC<FleetTabProps> = ({
           );
         })}
       </div>
+      )}
     </div>
   );
 };

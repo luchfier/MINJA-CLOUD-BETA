@@ -5,13 +5,15 @@
 // 1. Dashboard Finansial Utama (Flagship): Filter Hari/Bulan/Kustom, Filter per Booth, 5 KPI, Multi-Channel Breakdown, Ekspor CSV
 // 2. Kelola Voucher Promo: Buat Kupon Diskon Spesifik Booth / Semua Booth, Kuota, Masa Berlaku, Toggle Aktif
 // 3. Monitor Sesi Pelanggan: Feed Sesi Real-time per Booth, Status Foto Cetak, Galeri & Email
-// 4. Kelola Paket: Aktifkan / Nonaktifkan Paket Foto per Booth
-// 5. Kendali Booth Lengkap: Reset Sesi Darurat (Bypass), Mode Pemeliharaan (Kunci Booth), Refill Kertas, Edit Profil Booth
+// 4. Kendali Booth Lengkap: Reset Sesi Darurat (Bypass), Mode Pemeliharaan (Kunci Booth), Refill Kertas, Edit Profil Booth
 // 6. Manajemen Akun Operator Kasir Lapangan (Penugasan Spesifik Operator -> Booth)
 // 7. Audit Riwayat Kode Akses Tunai (PASS)
 // 8. Kustomisasi Struk Thermal Kasir
 
-import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense, lazy } from 'react';
+import { copyToClipboard } from '../../utils/clipboard';
+import { ThermalReceiptDocument } from '../../components/common/ThermalReceiptDocument';
+import { printThermalReceiptElement, formatPassValidityLabel } from '../../utils/thermalPrint';
 import { motion, AnimatePresence } from 'framer-motion';
 
 const ThermalReceiptSettingsTab = lazy(() =>
@@ -54,10 +56,20 @@ import {
   Ban,
   FileText,
   Zap,
+  ExternalLink,
+  Mail,
+  Download,
+  WifiOff,
+  Share,
 } from 'lucide-react';
 import { cloudApi, isJwtExpired } from '../../services/cloudApi';
-import { ExecutiveSummaryModal } from '../../components/admin/ExecutiveSummaryModal';
+import { LiveWibClock } from '../../components/common/LiveWibClock';
+import { getWibDateString, getWibDateOffsetString } from '../../utils/formatters';
 import { usePwaInstall } from '../../utils/usePwaInstall';
+
+const ExecutiveSummaryModal = lazy(() =>
+  import('../../components/admin/ExecutiveSummaryModal').then((m) => ({ default: m.ExecutiveSummaryModal }))
+);
 import {
   KioskItem,
   OperatorItem,
@@ -66,11 +78,10 @@ import {
   PartnerFinancialAnalyticsResponse,
   PartnerTransactionItem,
   PartnerSessionItem,
-  PartnerPackageItem,
   PartnerVoucherItem,
 } from '../../types/api';
 
-type TabKey = 'analytics' | 'vouchers' | 'sessions' | 'packages' | 'kiosks' | 'operators' | 'passes' | 'receipt';
+type TabKey = 'analytics' | 'vouchers' | 'sessions' | 'kiosks' | 'operators' | 'passes' | 'receipt';
 
 export const PartnerPortal: React.FC = () => {
   // Auth state
@@ -84,8 +95,13 @@ export const PartnerPortal: React.FC = () => {
     return null;
   });
   const [partnerInfo, setPartnerInfo] = useState<PartnerItem | null>(() => {
-    const saved = localStorage.getItem('minja_partner_info');
-    return saved ? JSON.parse(saved) : null;
+    try {
+      const saved = localStorage.getItem('minja_partner_info');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      localStorage.removeItem('minja_partner_info');
+      return null;
+    }
   });
 
   // Login form state
@@ -103,13 +119,42 @@ export const PartnerPortal: React.FC = () => {
   const [actionSuccessMsg, setActionSuccessMsg] = useState<string | null>(null);
   const [actionErrorMsg, setActionErrorMsg] = useState<string | null>(null);
 
+  // Bersihkan seluruh state sensitif di RAM (API key booth, operator, PASS, voucher, transaksi, sandi) saat logout / 401
+  const clearPartnerSessionState = useCallback(() => {
+    localStorage.removeItem('minja_partner_token');
+    localStorage.removeItem('minja_partner_info');
+    setPartnerToken(null);
+    setPartnerInfo(null);
+    setLoginPassword('');
+    setMyKiosks([]);
+    setMyOperators([]);
+    setMyPasses([]);
+    setVouchers([]);
+    setSessions([]);
+    setFinancialData(null);
+    setTransactions([]);
+    setReceiptPassModalTarget(null);
+    setEditingVoucher(null);
+    setEditingOperator(null);
+    setOperatorToDelete(null);
+    setEditingKiosk(null);
+    setPaperModalKiosk(null);
+    setLockKiosk(null);
+    setResetKioskTarget(null);
+    setBypassKioskTarget(null);
+    setResendEmailTargetSession(null);
+    setCurrentPasswordInput('');
+    setNewPasswordInput('');
+    setConfirmPasswordInput('');
+    setShowChangePasswordModal(false);
+    setShowCreateVoucherModal(false);
+    setIsExecutiveModalOpen(false);
+  }, []);
+
   // Tangkap event 401 Unauthorized secara terpusat & watchdog kedaluwarsa JWT proaktif
   useEffect(() => {
     const handleUnauthorized = () => {
-      localStorage.removeItem('minja_partner_token');
-      localStorage.removeItem('minja_partner_info');
-      setPartnerToken(null);
-      setPartnerInfo(null);
+      clearPartnerSessionState();
       setLoginError('Sesi login telah kedaluwarsa. Silakan masukkan kata sandi kembali.');
     };
 
@@ -130,7 +175,7 @@ export const PartnerPortal: React.FC = () => {
       clearInterval(intervalId);
       window.removeEventListener('visibilitychange', checkTokenExpiry);
     };
-  }, []);
+  }, [clearPartnerSessionState]);
 
   // ==========================================
   // DEVICE & USER-AGENT AUTO DETECTION ENGINE
@@ -151,7 +196,6 @@ export const PartnerPortal: React.FC = () => {
     if (pref === 'desktop' || pref === 'mobile') return pref;
     return getDetectedMode();
   });
-  const [currentTimeStr, setCurrentTimeStr] = useState('');
 
   useEffect(() => {
     const handleResize = () => {
@@ -162,22 +206,6 @@ export const PartnerPortal: React.FC = () => {
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, [devicePref]);
-
-  useEffect(() => {
-    const updateTime = () => {
-      const now = new Date();
-      setCurrentTimeStr(
-        now.toLocaleTimeString('id-ID', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-        })
-      );
-    };
-    updateTime();
-    const timer = setInterval(updateTime, 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   const handleDeviceModeChange = (pref: 'auto' | 'desktop' | 'mobile') => {
     setDevicePref(pref);
@@ -198,6 +226,7 @@ export const PartnerPortal: React.FC = () => {
   const [financialEndDate, setFinancialEndDate] = useState<string>('');
   const [financialData, setFinancialData] = useState<PartnerFinancialAnalyticsResponse | null>(null);
   const [isLoadingFinancial, setIsLoadingFinancial] = useState(false);
+  const [trendMetric, setTrendMetric] = useState<'revenue' | 'partnerShare'>('revenue');
 
   // Transactions list inside Financial tab
   const [transactions, setTransactions] = useState<PartnerTransactionItem[]>([]);
@@ -209,7 +238,8 @@ export const PartnerPortal: React.FC = () => {
   const [isLoadingTx, setIsLoadingTx] = useState(false);
   const [isExportingCsv, setIsExportingCsv] = useState(false);
   const [isExecutiveModalOpen, setIsExecutiveModalOpen] = useState(false);
-  const { isInstallable, triggerInstall } = usePwaInstall();
+  const { isInstallable, isStandalone, isIos, isOnline, canShowInstall, triggerInstall } = usePwaInstall();
+  const [showPwaGuideModal, setShowPwaGuideModal] = useState(false);
 
   // ==========================================
   // TAB 2: VOUCHERS STATES
@@ -217,6 +247,7 @@ export const PartnerPortal: React.FC = () => {
   const [vouchers, setVouchers] = useState<PartnerVoucherItem[]>([]);
   const [isLoadingVouchers, setIsLoadingVouchers] = useState(false);
   const [showCreateVoucherModal, setShowCreateVoucherModal] = useState(false);
+  const [editingVoucher, setEditingVoucher] = useState<PartnerVoucherItem | null>(null);
   const [voucherCode, setVoucherCode] = useState('');
   const [voucherName, setVoucherName] = useState('');
   const [voucherType, setVoucherType] = useState<'percentage' | 'fixed'>('percentage');
@@ -224,11 +255,7 @@ export const PartnerPortal: React.FC = () => {
   const [voucherMaxDiscount, setVoucherMaxDiscount] = useState('15000');
   const [voucherMinSpend, setVoucherMinSpend] = useState('35000');
   const [voucherQuota, setVoucherQuota] = useState('50');
-  const [voucherValidUntil, setVoucherValidUntil] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 30);
-    return d.toISOString().slice(0, 10);
-  });
+  const [voucherValidUntil, setVoucherValidUntil] = useState(() => getWibDateOffsetString(30));
   const [voucherTargetKioskId, setVoucherTargetKioskId] = useState('');
   const [isCreatingVoucher, setIsCreatingVoucher] = useState(false);
 
@@ -241,50 +268,36 @@ export const PartnerPortal: React.FC = () => {
   const [sessionPage, setSessionPage] = useState(1);
   const [sessionTotalPages, setSessionTotalPages] = useState(1);
   const [isLoadingSessions, setIsLoadingSessions] = useState(false);
+  const [resendEmailTargetSession, setResendEmailTargetSession] = useState<PartnerSessionItem | null>(null);
+  const [resendTargetEmail, setResendTargetEmail] = useState('');
+  const [isResendingSessionEmail, setIsResendingSessionEmail] = useState(false);
 
   // ==========================================
-  // TAB 4: PACKAGES MANAGEMENT STATES
-  // ==========================================
-  const [packagesList, setPackagesList] = useState<PartnerPackageItem[]>([]);
-  const [packageKiosksData, setPackageKiosksData] = useState<{ id: string; code: string; name: string; disabledPackageIds: string[] }[]>([]);
-  const [selectedPackageKioskId, setSelectedPackageKioskId] = useState<string>('');
-  const [disabledPkgIds, setDisabledPkgIds] = useState<string[]>([]);
-  const [isLoadingPackages, setIsLoadingPackages] = useState(false);
-  const [isSavingPackages, setIsSavingPackages] = useState(false);
-
-  // Custom Package Modal States
-  const [showCreatePackageModal, setShowCreatePackageModal] = useState(false);
-  const [editingPackage, setEditingPackage] = useState<PartnerPackageItem | null>(null);
-  const [pkgName, setPkgName] = useState('');
-  const [pkgDescription, setPkgDescription] = useState('');
-  const [pkgPrice, setPkgPrice] = useState('45000');
-  const [pkgDuration, setPkgDuration] = useState('300');
-  const [pkgMaxShots, setPkgMaxShots] = useState('8');
-  const [pkgMaxSelections, setPkgMaxSelections] = useState('4');
-  const [pkgTotalPrints, setPkgTotalPrints] = useState('2');
-  const [pkgAdditionalPrintPrice, setPkgAdditionalPrintPrice] = useState('10000');
-  const [isSubmittingPackage, setIsSubmittingPackage] = useState(false);
-  const [deletingPackageId, setDeletingPackageId] = useState<string | null>(null);
-
-  // ==========================================
-  // TAB 5 & SHARED: KIOSKS & OPERATORS STATES
+  // TAB 4 & SHARED: KIOSKS & OPERATORS STATES
   // ==========================================
   const [myOperators, setMyOperators] = useState<OperatorItem[]>([]);
   const [myPasses, setMyPasses] = useState<AccessCodeItem[]>([]);
+  const [passSearch, setPassSearch] = useState('');
+  const [passStatusFilter, setPassStatusFilter] = useState<'ALL' | 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED'>('ALL');
+  const [passKioskFilter, setPassKioskFilter] = useState<string>('ALL');
 
   // PASS Generation & Drilldown States
   const [showCreatePassModal, setShowCreatePassModal] = useState(false);
   const [passType, setPassType] = useState<'SESSION' | 'EXTRA_PRINT'>('SESSION');
-  const [passPackageId, setPassPackageId] = useState<string>('');
   const [passExtraPrints, setPassExtraPrints] = useState<number>(1);
   const [passKioskId, setPassKioskId] = useState<string>('ALL');
-  const [passAmount, setPassAmount] = useState<string>('45000');
+  const [passAmount, setPassAmount] = useState<string>('35000');
   const [passCustomerNote, setPassCustomerNote] = useState<string>('');
   const [passCashierName, setPassCashierName] = useState<string>('');
   const [passExpiresInHours, setPassExpiresInHours] = useState<number>(24);
   const [isCreatingPass, setIsCreatingPass] = useState(false);
   const [createdPassResult, setCreatedPassResult] = useState<AccessCodeItem | null>(null);
   const [selectedPassDetail, setSelectedPassDetail] = useState<AccessCodeItem | null>(null);
+  const [receiptPassModalTarget, setReceiptPassModalTarget] = useState<AccessCodeItem | null>(null);
+  const [partnerReceiptWidth, setPartnerReceiptWidth] = useState<58 | 80>(() =>
+    (partnerInfo as any)?.receiptPaperWidth === 80 ? 80 : 58
+  );
+  const partnerReceiptPrintRef = useRef<HTMLDivElement | null>(null);
 
   // Pass management states (delete, revoke, extend)
   const [passToDelete, setPassToDelete] = useState<AccessCodeItem | null>(null);
@@ -360,6 +373,102 @@ export const PartnerPortal: React.FC = () => {
     }
   };
 
+  const onlineKiosksCount = myKiosks.filter(
+    (k) => !k.isLocked && (k.status === 'ONLINE' || k.status === 'IN_SESSION' || k.status === 'PRINTING')
+  ).length;
+
+  const handlePwaInstallClick = async () => {
+    if (isInstallable) {
+      const accepted = await triggerInstall();
+      if (accepted) {
+        showNotification('Aplikasi Minja Partner berhasil dipasang ke perangkat.');
+      }
+      return;
+    }
+    setShowPwaGuideModal(true);
+  };
+
+  const renderOfflineBanner = () => {
+    if (isOnline) return null;
+    return (
+      <div className="bg-amber-500/15 border-b border-amber-500/30 text-amber-200 px-4 py-2 text-xs font-semibold flex items-center justify-center gap-2 z-50">
+        <WifiOff className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+        <span>Koneksi internet terputus. Menampilkan tampilan offline — data akan diperbarui saat tersambung kembali.</span>
+      </div>
+    );
+  };
+
+  const renderPwaGuideModal = () => {
+    if (!showPwaGuideModal) return null;
+    return (
+      <div className="fixed inset-0 z-[70] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center flex-shrink-0">
+                <Smartphone className="w-5 h-5 text-emerald-400" />
+              </div>
+              <div>
+                <h3 className="text-base font-black text-white">Pasang Aplikasi Minja Partner</h3>
+                <p className="text-xs text-slate-400">Akses instan dari layar utama tanpa buka browser</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowPwaGuideModal(false)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+              aria-label="Tutup panduan pasang aplikasi"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {isIos ? (
+            <ol className="space-y-2.5 text-xs text-slate-300 bg-slate-950/60 border border-slate-800/80 rounded-xl p-4">
+              <li className="flex items-start gap-2.5">
+                <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0">1</span>
+                <span>
+                  Ketuk ikon <strong className="text-white inline-flex items-center gap-1"><Share className="w-3.5 h-3.5 text-emerald-400" /> Bagikan (Share)</strong> di bilah Safari.
+                </span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0">2</span>
+                <span>Gulir ke bawah lalu pilih <strong className="text-white">Tambah ke Layar Utama (Add to Home Screen)</strong>.</span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0">3</span>
+                <span>Ketuk <strong className="text-emerald-400">Tambah</strong> — aplikasi <strong className="text-white">Minja Partner</strong> siap digunakan.</span>
+              </li>
+            </ol>
+          ) : (
+            <ol className="space-y-2.5 text-xs text-slate-300 bg-slate-950/60 border border-slate-800/80 rounded-xl p-4">
+              <li className="flex items-start gap-2.5">
+                <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0">1</span>
+                <span>Pastikan portal dibuka melalui browser Chrome, Edge, atau Safari pada URL resmi <strong className="text-emerald-400">rich.minja.my.id</strong>.</span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0">2</span>
+                <span>Klik ikon <strong className="text-white">Instal / Pasang</strong> di sisi kanan bilah alamat browser, atau buka menu <strong className="text-white">⋮ → Instal aplikasi / Tambahkan ke layar utama</strong>.</span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0">3</span>
+                <span>Konfirmasi pemasangan untuk menyimpan shortcut <strong className="text-white">Minja Partner</strong>.</span>
+              </li>
+            </ol>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowPwaGuideModal(false)}
+            className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition cursor-pointer"
+          >
+            Mengerti
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   // ==========================================
   // DATA FETCHING FUNCTIONS
   // ==========================================
@@ -369,23 +478,39 @@ export const PartnerPortal: React.FC = () => {
     if (!partnerToken) return;
     setIsLoading(true);
     try {
-      const kiosksRes = await cloudApi.getMyKiosks(partnerToken);
+      const [kiosksRes, profileRes] = await Promise.all([
+        cloudApi.getMyKiosks(partnerToken),
+        cloudApi.getPartnerProfile(partnerToken),
+      ]);
       if (kiosksRes.success && kiosksRes.data) {
         setMyKiosks(kiosksRes.data);
-        if (!selectedPackageKioskId && kiosksRes.data.length > 0) {
-          setSelectedPackageKioskId(kiosksRes.data[0].id);
-        }
+      }
+      if (profileRes.success && profileRes.data) {
+        setPartnerInfo((prev) => {
+          const next: PartnerItem = {
+            ...(prev ?? { kiosksCount: 0, operatorsCount: 0 }),
+            ...profileRes.data,
+          };
+          localStorage.setItem('minja_partner_info', JSON.stringify(next));
+          return next;
+        });
       }
     } catch (e: any) {
-      console.error('Failed to load kiosks:', e);
+      console.error('Failed to load kiosks/profile:', e);
     } finally {
       setIsLoading(false);
     }
-  }, [partnerToken, selectedPackageKioskId]);
+  }, [partnerToken]);
 
   // 2. Fetch Financial Analytics
   const fetchFinancialAnalytics = useCallback(async () => {
     if (!partnerToken) return;
+    if (
+      financialPeriod === 'custom' &&
+      (!financialStartDate || !financialEndDate || financialStartDate > financialEndDate)
+    ) {
+      return;
+    }
     setIsLoadingFinancial(true);
     try {
       const res = await cloudApi.getPartnerFinancialAnalytics(partnerToken, {
@@ -404,15 +529,35 @@ export const PartnerPortal: React.FC = () => {
     }
   }, [partnerToken, financialPeriod, financialKioskId, financialStartDate, financialEndDate]);
 
-  // 3. Fetch Transactions
+  // Debounce pencarian transaksi & sesi 400ms agar tidak memicu request pada setiap ketikan huruf
+  const [debouncedTxSearch, setDebouncedTxSearch] = useState(txSearch);
+  const [debouncedSessionSearch, setDebouncedSessionSearch] = useState(sessionSearch);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedTxSearch(txSearch), 400);
+    return () => clearTimeout(t);
+  }, [txSearch]);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSessionSearch(sessionSearch), 400);
+    return () => clearTimeout(t);
+  }, [sessionSearch]);
+
+  // 3. Fetch Transactions (terpisah dari fetchFinancialAnalytics agar cari/paging tidak memicu reload analitik)
   const fetchTransactions = useCallback(async () => {
     if (!partnerToken) return;
+    if (
+      financialPeriod === 'custom' &&
+      (!financialStartDate || !financialEndDate || financialStartDate > financialEndDate)
+    ) {
+      return;
+    }
     setIsLoadingTx(true);
     try {
       const res = await cloudApi.getPartnerTransactions(partnerToken, {
         kioskId: financialKioskId !== 'ALL' ? financialKioskId : undefined,
         status: txStatus !== 'ALL' ? txStatus : undefined,
-        search: txSearch.trim() || undefined,
+        search: debouncedTxSearch.trim() || undefined,
         period: financialPeriod,
         startDate: financialPeriod === 'custom' ? financialStartDate : undefined,
         endDate: financialPeriod === 'custom' ? financialEndDate : undefined,
@@ -429,7 +574,7 @@ export const PartnerPortal: React.FC = () => {
     } finally {
       setIsLoadingTx(false);
     }
-  }, [partnerToken, financialKioskId, txStatus, txSearch, financialPeriod, financialStartDate, financialEndDate, txPage]);
+  }, [partnerToken, financialKioskId, txStatus, debouncedTxSearch, financialPeriod, financialStartDate, financialEndDate, txPage]);
 
   // 4. Fetch Vouchers
   const fetchVouchers = useCallback(async () => {
@@ -454,7 +599,7 @@ export const PartnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.getPartnerSessions(partnerToken, {
         kioskId: sessionKioskFilter !== 'ALL' ? sessionKioskFilter : undefined,
-        search: sessionSearch.trim() || undefined,
+        search: debouncedSessionSearch.trim() || undefined,
         page: sessionPage,
         limit: 15,
       });
@@ -467,30 +612,9 @@ export const PartnerPortal: React.FC = () => {
     } finally {
       setIsLoadingSessions(false);
     }
-  }, [partnerToken, sessionKioskFilter, sessionSearch, sessionPage]);
+  }, [partnerToken, sessionKioskFilter, debouncedSessionSearch, sessionPage]);
 
-  // 6. Fetch Packages
-  const fetchPackages = useCallback(async () => {
-    if (!partnerToken) return;
-    setIsLoadingPackages(true);
-    try {
-      const res = await cloudApi.getPartnerPackages(partnerToken);
-      if (res.success && res.data) {
-        setPackagesList(res.data.packages);
-        setPackageKiosksData(res.data.kiosks);
-        const currentKiosk = res.data.kiosks.find((k) => k.id === selectedPackageKioskId);
-        if (currentKiosk) {
-          setDisabledPkgIds(currentKiosk.disabledPackageIds || []);
-        }
-      }
-    } catch (e: any) {
-      console.error('Failed to load packages:', e);
-    } finally {
-      setIsLoadingPackages(false);
-    }
-  }, [partnerToken, selectedPackageKioskId]);
-
-  // 7. Fetch Operators & Passes
+  // 6. Fetch Operators & Passes
   const fetchOperatorsAndPasses = useCallback(async () => {
     if (!partnerToken) return;
     try {
@@ -505,51 +629,74 @@ export const PartnerPortal: React.FC = () => {
     }
   }, [partnerToken]);
 
-  // Initial load (master kiosks & profile; analytics/transactions dimuat oleh useEffect activeTab di bawah agar tidak double-fetch)
+  // Initial load (master kiosks & profile; analytics/transactions dimuat terpisah di bawah agar tidak double-fetch)
   useEffect(() => {
     if (partnerToken) {
       fetchKiosksAndProfile();
     }
   }, [partnerToken, fetchKiosksAndProfile]);
 
-  // Fetch data on tab change
+  // Effect terpisah untuk analitik (TIDAK terpicu oleh perubahan txSearch / txStatus / txPage!)
   useEffect(() => {
-    if (!partnerToken) return;
-    if (activeTab === 'analytics') {
-      fetchFinancialAnalytics();
-      fetchTransactions();
-    } else if (activeTab === 'vouchers') {
+    if (!partnerToken || activeTab !== 'analytics') return;
+    fetchFinancialAnalytics();
+  }, [activeTab, partnerToken, fetchFinancialAnalytics]);
+
+  // Effect terpisah untuk daftar transaksi (terpicu oleh filter transaksi & debouncedTxSearch saja)
+  useEffect(() => {
+    if (!partnerToken || activeTab !== 'analytics') return;
+    fetchTransactions();
+  }, [activeTab, partnerToken, fetchTransactions]);
+
+  // Fetch data untuk tab lain sesuai tab aktif
+  useEffect(() => {
+    if (!partnerToken || activeTab === 'analytics') return;
+    if (activeTab === 'vouchers') {
       fetchVouchers();
     } else if (activeTab === 'sessions') {
       fetchSessions();
-    } else if (activeTab === 'packages') {
-      fetchPackages();
     } else if (activeTab === 'kiosks') {
       fetchKiosksAndProfile();
+    } else if (activeTab === 'receipt') {
+      fetchKiosksAndProfile();
+      fetchOperatorsAndPasses();
     } else if (activeTab === 'operators' || activeTab === 'passes') {
       fetchOperatorsAndPasses();
     }
   }, [
     activeTab,
     partnerToken,
-    fetchFinancialAnalytics,
-    fetchTransactions,
     fetchVouchers,
     fetchSessions,
-    fetchPackages,
     fetchKiosksAndProfile,
     fetchOperatorsAndPasses,
   ]);
 
-  // Update selected kiosk packages when packageKiosk changes
-  useEffect(() => {
-    if (packageKiosksData.length > 0 && selectedPackageKioskId) {
-      const found = packageKiosksData.find((k) => k.id === selectedPackageKioskId);
-      if (found) {
-        setDisabledPkgIds(found.disabledPackageIds || []);
+  const handleRefreshActiveTab = () => {
+    if (activeTab === 'analytics') {
+      if (
+        financialPeriod === 'custom' &&
+        (!financialStartDate || !financialEndDate || financialStartDate > financialEndDate)
+      ) {
+        showNotification(undefined, 'Pilih rentang tanggal kustom yang valid terlebih dahulu.');
+        return;
       }
+      fetchFinancialAnalytics();
+      fetchTransactions();
+    } else if (activeTab === 'vouchers') {
+      fetchVouchers();
+    } else if (activeTab === 'sessions') {
+      fetchSessions();
+    } else if (activeTab === 'kiosks') {
+      fetchKiosksAndProfile();
+    } else if (activeTab === 'receipt') {
+      fetchKiosksAndProfile();
+      fetchOperatorsAndPasses();
+    } else {
+      fetchOperatorsAndPasses();
     }
-  }, [selectedPackageKioskId, packageKiosksData]);
+    showNotification('Data berhasil disegarkan.');
+  };
 
   // ==========================================
   // HANDLERS
@@ -581,16 +728,19 @@ export const PartnerPortal: React.FC = () => {
 
   // Logout handler
   const handleLogout = () => {
-    localStorage.removeItem('minja_partner_token');
-    localStorage.removeItem('minja_partner_info');
-    setPartnerToken(null);
-    setPartnerInfo(null);
-    setLoginPassword('');
+    clearPartnerSessionState();
   };
 
   // CSV Export handler
   const handleExportCsv = async () => {
     if (!partnerToken) return;
+    if (
+      financialPeriod === 'custom' &&
+      (!financialStartDate || !financialEndDate || financialStartDate > financialEndDate)
+    ) {
+      showNotification(undefined, 'Rentang tanggal kustom tidak valid untuk ekspor CSV.');
+      return;
+    }
     setIsExportingCsv(true);
     try {
       const csvString = await cloudApi.exportPartnerTransactionsCsv(partnerToken, {
@@ -611,10 +761,11 @@ export const PartnerPortal: React.FC = () => {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.setAttribute('href', url);
-      link.setAttribute('download', `transaksi-mitra-${new Date().toISOString().slice(0, 10)}.csv`);
+      link.setAttribute('download', `transaksi-mitra-${getWibDateString()}.csv`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       showNotification('Laporan transaksi berhasil diekspor ke file CSV.');
     } catch (e: any) {
       showNotification(undefined, 'Gagal mengekspor data: ' + e?.message);
@@ -623,39 +774,141 @@ export const PartnerPortal: React.FC = () => {
     }
   };
 
-  // Create Voucher handler
-  const handleCreateVoucher = async (e: React.FormEvent) => {
+  // Voucher Create / Edit helpers & handler
+  const buildDefaultVoucherExpiry = () => getWibDateOffsetString(30);
+
+  const openCreateVoucherModal = () => {
+    setEditingVoucher(null);
+    setVoucherCode('');
+    setVoucherName('');
+    setVoucherType('percentage');
+    setVoucherValue('10');
+    setVoucherMaxDiscount('15000');
+    setVoucherMinSpend('35000');
+    setVoucherQuota('50');
+    setVoucherValidUntil(buildDefaultVoucherExpiry());
+    setVoucherTargetKioskId('ALL');
+    setShowCreateVoucherModal(true);
+  };
+
+  const openEditVoucherModal = (v: PartnerVoucherItem) => {
+    setEditingVoucher(v);
+    setVoucherCode(v.code);
+    setVoucherName(v.name || v.code);
+    setVoucherType(v.type);
+    setVoucherValue(String(v.discountValue));
+    setVoucherMaxDiscount(v.maxDiscount ? String(v.maxDiscount) : '');
+    setVoucherMinSpend(String(v.minTransaction ?? 0));
+    setVoucherQuota(String(v.quota ?? 100));
+    setVoucherValidUntil(getWibDateString(new Date(v.validUntil)));
+    setVoucherTargetKioskId(v.kioskId || 'ALL');
+    setShowCreateVoucherModal(true);
+  };
+
+  const handleSaveVoucher = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!partnerToken) return;
     setIsCreatingVoucher(true);
 
     try {
-      const res = await cloudApi.createPartnerVoucher(partnerToken, {
-        code: voucherCode.trim().toUpperCase(),
-        name: voucherName.trim() || voucherCode.trim().toUpperCase(),
-        discountType: voucherType,
-        discountValue: Number(voucherValue),
-        maxDiscount: voucherType === 'percentage' && voucherMaxDiscount ? Number(voucherMaxDiscount) : undefined,
-        minSpend: voucherMinSpend ? Number(voucherMinSpend) : 0,
-        usageLimit: voucherQuota ? Number(voucherQuota) : 100,
-        validUntil: voucherValidUntil,
-        kioskId: voucherTargetKioskId && voucherTargetKioskId !== 'ALL' ? voucherTargetKioskId : null,
-      });
+      const targetKiosk = voucherTargetKioskId && voucherTargetKioskId !== 'ALL' ? voucherTargetKioskId : null;
+      const maxDiscountVal =
+        voucherType === 'percentage' && voucherMaxDiscount.trim() !== '' ? Number(voucherMaxDiscount) : null;
 
-      if (res.success) {
-        showNotification(`Voucher ${res.data?.code} berhasil dibuat.`);
-        setShowCreateVoucherModal(false);
-        setVoucherCode('');
-        setVoucherName('');
-        fetchVouchers();
+      if (editingVoucher) {
+        const res = await cloudApi.updatePartnerVoucher(partnerToken, editingVoucher.id, {
+          code: voucherCode.trim().toUpperCase(),
+          name: voucherName.trim() || voucherCode.trim().toUpperCase(),
+          discountType: voucherType,
+          discountValue: Number(voucherValue),
+          maxDiscount: maxDiscountVal,
+          minSpend: voucherMinSpend ? Number(voucherMinSpend) : 0,
+          usageLimit: voucherQuota ? Number(voucherQuota) : 100,
+          validUntil: voucherValidUntil,
+          kioskId: targetKiosk,
+        });
+
+        if (res.success) {
+          showNotification(`Voucher ${res.data?.code} berhasil diperbarui.`);
+          setShowCreateVoucherModal(false);
+          setEditingVoucher(null);
+          fetchVouchers();
+        } else {
+          showNotification(undefined, res.error?.message || 'Gagal memperbarui voucher.');
+        }
       } else {
-        showNotification(undefined, res.error?.message || 'Gagal membuat voucher.');
+        const res = await cloudApi.createPartnerVoucher(partnerToken, {
+          code: voucherCode.trim().toUpperCase(),
+          name: voucherName.trim() || voucherCode.trim().toUpperCase(),
+          discountType: voucherType,
+          discountValue: Number(voucherValue),
+          maxDiscount: maxDiscountVal ?? undefined,
+          minSpend: voucherMinSpend ? Number(voucherMinSpend) : 0,
+          usageLimit: voucherQuota ? Number(voucherQuota) : 100,
+          validUntil: voucherValidUntil,
+          kioskId: targetKiosk,
+        });
+
+        if (res.success) {
+          showNotification(`Voucher ${res.data?.code} berhasil dibuat.`);
+          setShowCreateVoucherModal(false);
+          setVoucherCode('');
+          setVoucherName('');
+          fetchVouchers();
+        } else {
+          showNotification(undefined, res.error?.message || 'Gagal membuat voucher.');
+        }
       }
     } catch (e: any) {
       showNotification(undefined, e?.message || 'Koneksi gagal');
     } finally {
       setIsCreatingVoucher(false);
     }
+  };
+
+  const buildGalleryShareUrl = (sessionId: string, galleryToken?: string | null): string => {
+    const isLocal =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+    const baseUrl = isLocal ? window.location.origin : 'https://gallery.minja.my.id';
+    const tokenQuery = galleryToken ? `?token=${encodeURIComponent(galleryToken)}` : '';
+    return `${baseUrl}/s/${encodeURIComponent(sessionId)}${tokenQuery}`;
+  };
+
+  const handleResendSessionEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!partnerToken || !resendEmailTargetSession) return;
+    if (!resendTargetEmail.trim()) {
+      showNotification(undefined, 'Masukkan alamat email pelanggan terlebih dahulu.');
+      return;
+    }
+    setIsResendingSessionEmail(true);
+    try {
+      const res = await cloudApi.partnerResendSessionEmail(
+        partnerToken,
+        resendEmailTargetSession.id,
+        resendTargetEmail.trim()
+      );
+      if (res.success) {
+        showNotification(res.data.message || `Email galeri dikirim ke ${resendTargetEmail.trim()}.`);
+        setResendEmailTargetSession(null);
+        setResendTargetEmail('');
+        fetchSessions();
+      } else {
+        showNotification(undefined, res.error?.message || 'Gagal mengirim ulang email galeri.');
+      }
+    } catch (err: any) {
+      showNotification(undefined, err?.message || 'Koneksi gagal saat mengirim email.');
+    } finally {
+      setIsResendingSessionEmail(false);
+    }
+  };
+
+  const getPassEffectiveStatus = (p: AccessCodeItem): 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED' => {
+    if (p.status === 'REVOKED') return 'REVOKED';
+    if (p.status === 'USED') return 'USED';
+    if (p.status === 'EXPIRED' || new Date(p.expiresAt) < new Date()) return 'EXPIRED';
+    return 'ACTIVE';
   };
 
   // Toggle Voucher status
@@ -666,6 +919,8 @@ export const PartnerPortal: React.FC = () => {
       if (res.success) {
         showNotification('Status voucher berhasil diperbarui.');
         fetchVouchers();
+      } else {
+        showNotification(undefined, res.error?.message || 'Gagal memperbarui status voucher.');
       }
     } catch (e: any) {
       showNotification(undefined, 'Gagal mengubah status: ' + e?.message);
@@ -682,40 +937,11 @@ export const PartnerPortal: React.FC = () => {
       if (res.success) {
         showNotification(`Voucher ${code} berhasil dihapus.`);
         fetchVouchers();
+      } else {
+        showNotification(undefined, res.error?.message || 'Gagal menghapus voucher.');
       }
     } catch (e: any) {
       showNotification(undefined, 'Gagal menghapus: ' + e?.message);
-    }
-  };
-
-  // Toggle Package for Booth
-  const handleTogglePackageForBooth = (pkgId: string) => {
-    setDisabledPkgIds((prev) => {
-      if (prev.includes(pkgId)) {
-        return prev.filter((id) => id !== pkgId);
-      } else {
-        return [...prev, pkgId];
-      }
-    });
-  };
-
-  // Save Packages Configuration
-  const handleSavePackagesConfig = async () => {
-    if (!partnerToken || !selectedPackageKioskId) return;
-    setIsSavingPackages(true);
-
-    try {
-      const res = await cloudApi.updatePartnerKioskPackages(partnerToken, selectedPackageKioskId, disabledPkgIds);
-      if (res.success) {
-        showNotification('Konfigurasi paket booth berhasil disimpan.');
-        fetchPackages();
-      } else {
-        showNotification(undefined, res.error?.message || 'Gagal menyimpan konfigurasi.');
-      }
-    } catch (e: any) {
-      showNotification(undefined, e?.message || 'Koneksi gagal');
-    } finally {
-      setIsSavingPackages(false);
     }
   };
 
@@ -727,7 +953,7 @@ export const PartnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.remoteResetPartnerKiosk(partnerToken, resetKioskTarget.id);
       if (res.success) {
-        showNotification(`Booth [${resetKioskTarget.code}] berhasil direset ke mode standby.`);
+        showNotification(`Status Cloud booth [${resetKioskTarget.code}] berhasil dikembalikan ke standby ONLINE.`);
         setResetKioskTarget(null);
         fetchKiosksAndProfile();
       } else {
@@ -880,99 +1106,6 @@ export const PartnerPortal: React.FC = () => {
     }
   };
 
-  // Create / Update Custom Package
-  const handleSaveCustomPackage = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!partnerToken) return;
-
-    const price = parseInt(pkgPrice, 10);
-    const duration = parseInt(pkgDuration, 10);
-    const maxShots = parseInt(pkgMaxShots, 10);
-    const maxSelections = parseInt(pkgMaxSelections, 10);
-    const defaultPrints = parseInt(pkgTotalPrints, 10);
-    const addPrintPrice = parseInt(pkgAdditionalPrintPrice, 10);
-
-    if (!pkgName.trim()) {
-      showNotification(undefined, 'Nama paket wajib diisi.');
-      return;
-    }
-    if (isNaN(price) || price < 0) {
-      showNotification(undefined, 'Harga paket tidak valid.');
-      return;
-    }
-
-    setIsSubmittingPackage(true);
-    try {
-      if (editingPackage) {
-        const res = await cloudApi.updatePartnerPackage(partnerToken, editingPackage.id, {
-          name: pkgName.trim(),
-          description: pkgDescription.trim(),
-          price,
-          durationSeconds: duration,
-          maxShots,
-          maxSelections,
-          defaultPrints,
-          additionalPrintPrice: addPrintPrice,
-        });
-        if (res.success) {
-          showNotification(`Paket "${pkgName}" berhasil diperbarui.`);
-          setShowCreatePackageModal(false);
-          setEditingPackage(null);
-          fetchPackages();
-        } else {
-          showNotification(undefined, res.error?.message || 'Gagal memperbarui paket.');
-        }
-      } else {
-        const res = await cloudApi.createPartnerPackage(partnerToken, {
-          name: pkgName.trim(),
-          description: pkgDescription.trim(),
-          price,
-          durationSeconds: duration,
-          maxShots,
-          maxSelections,
-          defaultPrints,
-          additionalPrintPrice: addPrintPrice,
-        });
-        if (res.success) {
-          showNotification(`Paket sesi baru "${pkgName}" berhasil dibuat!`);
-          setShowCreatePackageModal(false);
-          setPkgName('');
-          setPkgDescription('');
-          fetchPackages();
-        } else {
-          showNotification(undefined, res.error?.message || 'Gagal membuat paket sesi.');
-        }
-      }
-    } catch (e: any) {
-      showNotification(undefined, e?.message || 'Koneksi gagal');
-    } finally {
-      setIsSubmittingPackage(false);
-    }
-  };
-
-  // Delete Custom Package
-  const handleDeletePackage = async (pkg: PartnerPackageItem) => {
-    if (!partnerToken) return;
-    if (!window.confirm(`Yakin ingin menghapus paket khusus "${pkg.name}"? Paket ini tidak akan lagi muncul di booth Anda.`)) {
-      return;
-    }
-
-    setDeletingPackageId(pkg.id);
-    try {
-      const res = await cloudApi.deletePartnerPackage(partnerToken, pkg.id);
-      if (res.success) {
-        showNotification(`Paket "${pkg.name}" berhasil dihapus.`);
-        fetchPackages();
-      } else {
-        showNotification(undefined, res.error?.message || 'Gagal menghapus paket.');
-      }
-    } catch (e: any) {
-      showNotification(undefined, e?.message || 'Koneksi gagal');
-    } finally {
-      setDeletingPackageId(null);
-    }
-  };
-
   // Create PASS code directly from Partner Portal
   const handleCreatePass = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -988,7 +1121,7 @@ export const PartnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.createPartnerPass(partnerToken, {
         type: passType,
-        packageId: passType === 'SESSION' && passPackageId ? passPackageId : null,
+        packageId: null,
         extraPrints: passType === 'EXTRA_PRINT' ? passExtraPrints : 0,
         kioskId: passKioskId && passKioskId !== 'ALL' ? passKioskId : null,
         amount,
@@ -1308,78 +1441,104 @@ export const PartnerPortal: React.FC = () => {
   // ==========================================
   if (!partnerToken) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4 relative overflow-hidden">
-        {/* Ambient liquid lighting */}
-        <div className="absolute top-1/4 -left-20 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
-        <div className="absolute bottom-1/4 -right-20 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col relative overflow-hidden">
+        {renderOfflineBanner()}
+        <div className="flex-1 flex items-center justify-center p-4 relative">
+          {/* Ambient liquid lighting */}
+          <div className="absolute top-1/4 -left-20 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
+          <div className="absolute bottom-1/4 -right-20 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
 
-        <div className="w-full max-w-md relative z-10">
-          <div className="text-center mb-8">
-            <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-gradient-to-tr from-emerald-500/20 to-indigo-500/20 border border-emerald-500/30 mb-4 shadow-xl shadow-emerald-950/40">
-              <Building2 className="w-8 h-8 text-emerald-400" />
+          <div className="w-full max-w-md relative z-10">
+            <div className="text-center mb-8">
+              <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-gradient-to-tr from-emerald-500/20 to-indigo-500/20 border border-emerald-500/30 mb-4 shadow-xl shadow-emerald-950/40">
+                <Building2 className="w-8 h-8 text-emerald-400" />
+              </div>
+              <h1 className="text-3xl font-black tracking-tight text-white">Portal Mitra Minja</h1>
+              <p className="text-slate-400 text-sm mt-1">Akses Manajemen Mandiri Franchise & Pemilik Lokasi</p>
             </div>
-            <h1 className="text-3xl font-black tracking-tight text-white">Portal Mitra Minja</h1>
-            <p className="text-slate-400 text-sm mt-1">Akses Manajemen Mandiri Franchise & Pemilik Lokasi</p>
-          </div>
 
-          <div className="backdrop-blur-xl bg-slate-900/70 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl">
-            {loginError && (
-              <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center gap-3 text-rose-400 text-sm">
-                <AlertCircle className="w-5 h-5 flex-shrink-0" />
-                <span>{loginError}</span>
-              </div>
-            )}
+            <div className="backdrop-blur-xl bg-slate-900/70 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl">
+              {loginError && (
+                <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center gap-3 text-rose-400 text-sm">
+                  <AlertCircle className="w-5 h-5 flex-shrink-0" />
+                  <span>{loginError}</span>
+                </div>
+              )}
 
-            <form onSubmit={handleLogin} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
-                  Email Akun Mitra
-                </label>
-                <input
-                  type="email"
-                  required
-                  value={loginEmail}
-                  onChange={(e) => setLoginEmail(e.target.value)}
-                  placeholder="mitra@cabang.com"
-                  className="w-full px-4 py-3 rounded-xl bg-slate-800/60 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all text-sm"
-                />
-              </div>
+              <form onSubmit={handleLogin} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
+                    Email Akun Mitra
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="mitra@cabang.com"
+                    className="w-full px-4 py-3 rounded-xl bg-slate-800/60 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all text-sm"
+                  />
+                </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
-                  Kata Sandi
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full px-4 py-3 rounded-xl bg-slate-800/60 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all text-sm"
-                />
-              </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
+                    Kata Sandi
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-4 py-3 rounded-xl bg-slate-800/60 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all text-sm"
+                  />
+                </div>
 
-              <button
-                type="submit"
-                disabled={isLoggingIn}
-                className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-bold text-sm shadow-lg shadow-emerald-500/20 active:scale-[0.98] transition-all disabled:opacity-50 flex items-center justify-center gap-2 mt-2"
-              >
-                {isLoggingIn ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Memverifikasi Akun...</span>
-                  </>
-                ) : (
-                  <span>Masuk ke Portal Mitra</span>
-                )}
-              </button>
-            </form>
-          </div>
+                <button
+                  type="submit"
+                  disabled={isLoggingIn}
+                  className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-bold text-sm shadow-lg shadow-emerald-500/20 active:scale-[0.98] transition-all disabled:opacity-50 flex items-center justify-center gap-2 mt-2"
+                >
+                  {isLoggingIn ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Memverifikasi Akun...</span>
+                    </>
+                  ) : (
+                    <span>Masuk ke Portal Mitra</span>
+                  )}
+                </button>
+              </form>
 
-          <div className="mt-8 text-center text-xs text-slate-500">
-            MinjaPhotobooth Enterprise Platform &copy; 2026. Semua hak cipta dilindungi.
+              {!isStandalone ? (
+                <div className="mt-5 pt-5 border-t border-slate-800/80">
+                  <button
+                    type="button"
+                    onClick={handlePwaInstallClick}
+                    className={`w-full py-2.5 px-4 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer ${
+                      canShowInstall
+                        ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300'
+                        : 'bg-slate-800/70 hover:bg-slate-800 border border-slate-700/80 text-slate-300'
+                    }`}
+                  >
+                    <Download className="w-4 h-4 text-emerald-400" />
+                    <span>Pasang Aplikasi Minja Partner</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-5 pt-4 border-t border-slate-800/80 flex items-center justify-center gap-1.5 text-[11px] font-semibold text-emerald-400">
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Berjalan dalam Mode Aplikasi Minja Partner</span>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-8 text-center text-xs text-slate-500">
+              MinjaPhotobooth Enterprise Platform &copy; 2026. Semua hak cipta dilindungi.
+            </div>
           </div>
         </div>
+        {renderPwaGuideModal()}
       </div>
     );
   }
@@ -1450,8 +1609,10 @@ export const PartnerPortal: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-800/60">
-                <span className="text-slate-400">Porsi Bagi Hasil:</span>
-                <span className="font-black text-emerald-400">{partnerInfo?.revenueSharePct ?? 70}%</span>
+                <span className="text-slate-400">Booth Online:</span>
+                <span className="font-bold text-emerald-400">
+                  {onlineKiosksCount}/{myKiosks.length} Aktif
+                </span>
               </div>
               <div className="flex items-center justify-between text-xs">
                 <span className="text-slate-400">Total Unit:</span>
@@ -1470,9 +1631,6 @@ export const PartnerPortal: React.FC = () => {
                   onChange={(e) => {
                     setFinancialKioskId(e.target.value);
                     setSessionKioskFilter(e.target.value);
-                    if (e.target.value !== 'ALL') {
-                      setSelectedPackageKioskId(e.target.value);
-                    }
                   }}
                   className="w-full pl-3 pr-8 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs font-semibold focus:outline-none focus:border-emerald-500 appearance-none"
                 >
@@ -1495,7 +1653,6 @@ export const PartnerPortal: React.FC = () => {
                   items: [
                     { key: 'analytics' as TabKey, label: 'Laporan Finansial', icon: TrendingUp },
                     { key: 'vouchers' as TabKey, label: 'Voucher Promo', icon: Ticket, badgeNum: vouchers.length },
-                    { key: 'packages' as TabKey, label: 'Kelola Paket', icon: Sparkles, badgeNum: packagesList.length },
                   ] as { key: TabKey; label: string; icon: any; badgeText?: string; badgeNum?: number }[],
                 },
                 {
@@ -1558,14 +1715,23 @@ export const PartnerPortal: React.FC = () => {
 
           {/* Sidebar Footer */}
           <div className="p-4 border-t border-slate-800/80 bg-slate-950/60 space-y-3">
-            {isInstallable && (
+            {isStandalone ? (
+              <div className="w-full py-2 px-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-bold text-[11px] flex items-center justify-center gap-2">
+                <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Minja Partner (Mode Aplikasi)</span>
+              </div>
+            ) : (
               <button
                 type="button"
-                onClick={triggerInstall}
-                className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 transition cursor-pointer"
+                onClick={handlePwaInstallClick}
+                className={
+                  canShowInstall
+                    ? 'w-full py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 transition cursor-pointer'
+                    : 'w-full py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer'
+                }
               >
-                <Smartphone className="w-4 h-4" />
-                <span>Pasang Aplikasi (PWA)</span>
+                <Download className={`w-4 h-4 ${canShowInstall ? 'text-white' : 'text-emerald-400'}`} />
+                <span>Pasang Minja Partner</span>
               </button>
             )}
 
@@ -1585,13 +1751,13 @@ export const PartnerPortal: React.FC = () => {
               </button>
             </div>
 
-            {/* Server Clock */}
+            {/* Server Clock (terisolasi 1 Hz agar tidak me-render ulang portal) */}
             <div className="flex items-center justify-between text-xs px-2 text-slate-400 font-mono">
               <span className="flex items-center gap-1.5 text-[11px]">
                 <Clock className="w-3.5 h-3.5 text-slate-500" />
                 <span>WIB</span>
               </span>
-              <span className="text-slate-200 font-semibold">{currentTimeStr || '--:--:--'}</span>
+              <LiveWibClock className="text-slate-200 font-semibold" />
             </div>
 
             {/* Ganti Password */}
@@ -1625,6 +1791,7 @@ export const PartnerPortal: React.FC = () => {
       {/* MAIN LAYOUT WRAPPER (OFFSET BY PL-72 ON DESKTOP)               */}
       {/* ============================================================== */}
       <div className={`${deviceMode === 'desktop' ? 'pl-72' : ''} flex-1 flex flex-col min-h-screen`}>
+        {renderOfflineBanner()}
         {/* DESKTOP TOP COMMAND BAR */}
         {deviceMode === 'desktop' ? (
           <header className="sticky top-0 z-30 backdrop-blur-xl bg-slate-950/80 border-b border-slate-800/80 px-8 py-3.5 flex items-center justify-between">
@@ -1636,7 +1803,6 @@ export const PartnerPortal: React.FC = () => {
                   {activeTab === 'analytics' && 'Laporan Finansial'}
                   {activeTab === 'vouchers' && 'Voucher Promo'}
                   {activeTab === 'sessions' && 'Sesi Pelanggan'}
-                  {activeTab === 'packages' && 'Kelola Paket'}
                   {activeTab === 'kiosks' && 'Daftar Booth'}
                   {activeTab === 'operators' && 'Kasir Lapangan'}
                   {activeTab === 'passes' && 'Audit Kode PASS'}
@@ -1647,7 +1813,6 @@ export const PartnerPortal: React.FC = () => {
                 {activeTab === 'analytics' && 'Laporan Finansial & Omzet Mitra'}
                 {activeTab === 'vouchers' && 'Manajemen Voucher Promosi Pelanggan'}
                 {activeTab === 'sessions' && 'Monitoring Sesi Foto Pelanggan Real-time'}
-                {activeTab === 'packages' && 'Konfigurasi Paket & Harga Booth'}
                 {activeTab === 'kiosks' && 'Kendali Booth, Reset Sesi & Sisa Kertas'}
                 {activeTab === 'operators' && 'Manajemen Akun Kasir Lapangan'}
                 {activeTab === 'passes' && 'Audit Kode Sesi Tunai (PASS)'}
@@ -1682,7 +1847,7 @@ export const PartnerPortal: React.FC = () => {
 
               {activeTab === 'vouchers' && (
                 <button
-                  onClick={() => setShowCreateVoucherModal(true)}
+                  onClick={openCreateVoucherModal}
                   className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white text-xs font-bold transition-all flex items-center gap-1.5 shadow-lg shadow-emerald-500/20"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -1704,8 +1869,7 @@ export const PartnerPortal: React.FC = () => {
                 <button
                   onClick={() => {
                     setPassType('SESSION');
-                    setPassPackageId(packagesList[0]?.id || '');
-                    setPassAmount(String(packagesList[0]?.price || 45000));
+                    setPassAmount('35000');
                     setPassExtraPrints(1);
                     setPassKioskId('ALL');
                     setPassCustomerNote('');
@@ -1722,23 +1886,7 @@ export const PartnerPortal: React.FC = () => {
 
               {/* Global Refresh Button */}
               <button
-                onClick={() => {
-                  if (activeTab === 'analytics') {
-                    fetchFinancialAnalytics();
-                    fetchTransactions();
-                  } else if (activeTab === 'vouchers') {
-                    fetchVouchers();
-                  } else if (activeTab === 'sessions') {
-                    fetchSessions();
-                  } else if (activeTab === 'packages') {
-                    fetchPackages();
-                  } else if (activeTab === 'kiosks') {
-                    fetchKiosksAndProfile();
-                  } else {
-                    fetchOperatorsAndPasses();
-                  }
-                  showNotification('Data berhasil disegarkan.');
-                }}
+                onClick={handleRefreshActiveTab}
                 className="p-2 sm:px-3 sm:py-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800 transition-all text-xs font-semibold flex items-center gap-1.5"
                 title="Segarkan Data"
               >
@@ -1785,34 +1933,34 @@ export const PartnerPortal: React.FC = () => {
                 <Building2 className="w-5 h-5 text-white" />
               </div>
               <div>
-                <h1 className="font-extrabold text-sm text-white leading-tight truncate max-w-[150px]">
+                <h1 className="font-extrabold text-sm text-white leading-tight truncate max-w-[140px]">
                   {partnerInfo?.name || 'Mitra Minja'}
                 </h1>
-                <p className="text-[10px] text-slate-400">
-                  Bagi Hasil: <strong className="text-emerald-400">{partnerInfo?.revenueSharePct ?? 70}%</strong>
+                <p className="text-[10px] text-slate-400 truncate max-w-[165px]">
+                  Portal Mitra • <strong className="text-emerald-400">{onlineKiosksCount}/{myKiosks.length} Booth</strong>
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-1.5">
-              <button
-                onClick={() => {
-                  if (activeTab === 'analytics') {
-                    fetchFinancialAnalytics();
-                    fetchTransactions();
-                  } else if (activeTab === 'vouchers') {
-                    fetchVouchers();
-                  } else if (activeTab === 'sessions') {
-                    fetchSessions();
-                  } else if (activeTab === 'packages') {
-                    fetchPackages();
-                  } else if (activeTab === 'kiosks') {
-                    fetchKiosksAndProfile();
-                  } else {
-                    fetchOperatorsAndPasses();
+              {!isStandalone && (
+                <button
+                  type="button"
+                  onClick={handlePwaInstallClick}
+                  className={
+                    canShowInstall
+                      ? 'px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white text-[10px] font-bold flex items-center gap-1 shadow-md shadow-emerald-500/20'
+                      : 'p-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs'
                   }
-                  showNotification('Data berhasil disegarkan.');
-                }}
+                  title="Pasang Aplikasi Minja Partner"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {canShowInstall && <span>Pasang</span>}
+                </button>
+              )}
+
+              <button
+                onClick={handleRefreshActiveTab}
                 className="p-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 hover:text-white text-xs"
                 title="Segarkan Data"
               >
@@ -1860,7 +2008,6 @@ export const PartnerPortal: React.FC = () => {
               { key: 'analytics' as TabKey, label: 'Laporan Finansial', icon: TrendingUp },
               { key: 'vouchers' as TabKey, label: 'Voucher Promo', icon: Ticket },
               { key: 'sessions' as TabKey, label: 'Sesi Pelanggan', icon: Layers },
-              { key: 'packages' as TabKey, label: 'Kelola Paket', icon: Sparkles },
               { key: 'kiosks' as TabKey, label: 'Daftar Booth', icon: Printer, badge: myKiosks.length },
               { key: 'operators' as TabKey, label: 'Kasir Lapangan', icon: Users, badge: myOperators.length },
               { key: 'passes' as TabKey, label: 'Audit Kode PASS', icon: KeyRound },
@@ -1922,6 +2069,7 @@ export const PartnerPortal: React.FC = () => {
                         value={financialKioskId}
                         onChange={(e) => {
                           setFinancialKioskId(e.target.value);
+                          setTxPage(1);
                         }}
                         className="w-full sm:w-60 pl-3 pr-8 py-2 rounded-xl bg-slate-800/80 border border-slate-700 text-white text-xs font-semibold focus:outline-none focus:border-emerald-500 appearance-none"
                       >
@@ -1965,6 +2113,7 @@ export const PartnerPortal: React.FC = () => {
                       key={p.key}
                       onClick={() => {
                         setFinancialPeriod(p.key);
+                        setTxPage(1);
                       }}
                       className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${financialPeriod === p.key
                         ? 'bg-emerald-500 text-white shadow-md shadow-emerald-500/20'
@@ -1991,7 +2140,22 @@ export const PartnerPortal: React.FC = () => {
                         className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-white text-xs"
                       />
                       <button
-                        onClick={() => fetchFinancialAnalytics()}
+                        onClick={() => {
+                          if (!financialStartDate || !financialEndDate) {
+                            showNotification(undefined, 'Pilih tanggal awal dan tanggal akhir terlebih dahulu.');
+                            return;
+                          }
+                          if (financialStartDate > financialEndDate) {
+                            showNotification(undefined, 'Tanggal awal tidak boleh lebih besar dari tanggal akhir.');
+                            return;
+                          }
+                          if (txPage !== 1) {
+                            setTxPage(1);
+                          } else {
+                            fetchTransactions();
+                          }
+                          fetchFinancialAnalytics();
+                        }}
                         className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
                       >
                         Terapkan
@@ -2068,7 +2232,7 @@ export const PartnerPortal: React.FC = () => {
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="p-3.5 rounded-xl bg-slate-800/40 border border-slate-800">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-indigo-400">QRIS Midtrans</span>
+                      <span className="font-semibold text-indigo-400">QRIS</span>
                       <span className="text-slate-400">{financialData?.breakdown.qris.count || 0} Transaksi</span>
                     </div>
                     <div className="text-base font-bold text-white mt-1">
@@ -2130,6 +2294,88 @@ export const PartnerPortal: React.FC = () => {
                     </div>
                   </div>
                 </div>
+              </div>
+
+              {/* DAILY TREND CHART (WIB) */}
+              <div className="backdrop-blur-xl bg-slate-900/60 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                      <TrendingUp className="w-4 h-4 text-emerald-400" />
+                      <span>Grafik Tren Pendapatan Harian (WIB)</span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Visualisasi pergerakan {trendMetric === 'revenue' ? 'omzet kotor' : 'bagi hasil mitra'} dan volume sesi per hari
+                    </p>
+                  </div>
+
+                  <div className="flex items-center rounded-xl bg-slate-800/80 border border-slate-700 p-0.5 text-xs font-bold self-start sm:self-auto">
+                    <button
+                      onClick={() => setTrendMetric('revenue')}
+                      className={`px-3 py-1 rounded-lg transition-all ${trendMetric === 'revenue' ? 'bg-emerald-500 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Omzet Kotor
+                    </button>
+                    <button
+                      onClick={() => setTrendMetric('partnerShare')}
+                      className={`px-3 py-1 rounded-lg transition-all ${trendMetric === 'partnerShare' ? 'bg-teal-500 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Bagi Hasil Mitra
+                    </button>
+                  </div>
+                </div>
+
+                {!financialData?.dailyTrend || financialData.dailyTrend.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                    Belum ada data tren harian pada periode dan booth yang dipilih.
+                  </div>
+                ) : (() => {
+                  const trendItems = financialData.dailyTrend;
+                  const maxVal = Math.max(
+                    1,
+                    ...trendItems.map((d) => (trendMetric === 'revenue' ? d.revenue : d.partnerShare))
+                  );
+                  return (
+                    <div className="overflow-x-auto pb-2">
+                      <div className="min-w-[520px] flex items-end gap-2.5 h-52 pt-8 px-2 border-b border-slate-800/80">
+                        {trendItems.map((d) => {
+                          const val = trendMetric === 'revenue' ? d.revenue : d.partnerShare;
+                          const heightPct = val > 0 ? Math.max(8, Math.round((val / maxVal) * 100)) : 4;
+                          return (
+                            <div
+                              key={d.date}
+                              className="flex-1 min-w-[44px] max-w-[84px] h-full flex flex-col justify-end items-center group relative"
+                            >
+                              <div className="opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity absolute -top-2 z-10 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[10px] text-white whitespace-nowrap shadow-xl">
+                                <div className="font-bold text-emerald-400">{formatRp(val)}</div>
+                                <div className="text-slate-400">{d.sessionsCount} sesi • {d.label}</div>
+                              </div>
+
+                              <span className="text-[10px] font-bold text-slate-400 mb-1 truncate max-w-full">
+                                {d.sessionsCount}s
+                              </span>
+
+                              <div className="w-full h-36 flex items-end justify-center">
+                                <div
+                                  className={`w-full max-w-[36px] rounded-t-lg transition-all duration-300 ${trendMetric === 'revenue'
+                                    ? 'bg-gradient-to-t from-emerald-600/80 to-emerald-400 group-hover:from-emerald-500 group-hover:to-emerald-300'
+                                    : 'bg-gradient-to-t from-teal-600/80 to-cyan-400 group-hover:from-teal-500 group-hover:to-cyan-300'
+                                    }`}
+                                  style={{ height: `${heightPct}%` }}
+                                  title={`${d.label}: ${formatRp(val)} (${d.sessionsCount} sesi)`}
+                                />
+                              </div>
+
+                              <span className="text-[10px] font-semibold text-slate-400 mt-2 truncate max-w-full">
+                                {d.label}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* PER-BOOTH COMPARISON (IF MULTI-BOOTH) */}
@@ -2342,7 +2588,7 @@ export const PartnerPortal: React.FC = () => {
                 </div>
 
                 <button
-                  onClick={() => setShowCreateVoucherModal(true)}
+                  onClick={openCreateVoucherModal}
                   className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white text-xs font-bold shadow-lg shadow-emerald-500/20 flex items-center gap-1.5 flex-shrink-0"
                 >
                   <Plus className="w-4 h-4" />
@@ -2365,7 +2611,7 @@ export const PartnerPortal: React.FC = () => {
                     Tingkatkan transaksi di booth Anda dengan membuat kupon potongan harga spesial untuk event atau promosi lokal.
                   </p>
                   <button
-                    onClick={() => setShowCreateVoucherModal(true)}
+                    onClick={openCreateVoucherModal}
                     className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
                   >
                     Buat Voucher Pertama
@@ -2442,7 +2688,9 @@ export const PartnerPortal: React.FC = () => {
                             <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
                               <div
                                 className="bg-emerald-500 h-full rounded-full transition-all"
-                                style={{ width: `${Math.min(100, Math.round((v.usedCount / v.quota) * 100))}%` }}
+                                style={{
+                                  width: `${v.quota > 0 ? Math.min(100, Math.round((v.usedCount / v.quota) * 100)) : 0}%`,
+                                }}
                               />
                             </div>
                           </div>
@@ -2453,16 +2701,27 @@ export const PartnerPortal: React.FC = () => {
                         </div>
 
                         {/* Card Actions */}
-                        <div className="flex items-center justify-between pt-3.5 mt-4 border-t border-slate-800/80">
-                          <button
-                            onClick={() => handleToggleVoucher(v.id)}
-                            className={`px-3 py-1 rounded-lg text-xs font-bold transition-all ${v.isActive
-                              ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-400'
-                              : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400'
-                              }`}
-                          >
-                            {v.isActive ? 'Nonaktifkan' : 'Aktifkan'}
-                          </button>
+                        <div className="flex items-center justify-between pt-3.5 mt-4 border-t border-slate-800/80 gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() => handleToggleVoucher(v.id)}
+                              className={`px-3 py-1 rounded-lg text-xs font-bold transition-all ${v.isActive
+                                ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-400'
+                                : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400'
+                                }`}
+                            >
+                              {v.isActive ? 'Nonaktifkan' : 'Aktifkan'}
+                            </button>
+
+                            <button
+                              onClick={() => openEditVoucherModal(v)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition-all flex items-center gap-1"
+                              title="Edit Voucher"
+                            >
+                              <Edit className="w-3.5 h-3.5" />
+                              <span>Edit</span>
+                            </button>
+                          </div>
 
                           <button
                             onClick={() => handleDeleteVoucher(v.id, v.code)}
@@ -2551,59 +2810,111 @@ export const PartnerPortal: React.FC = () => {
                           <th className="py-2.5 px-3">Total Harga</th>
                           <th className="py-2.5 px-3">Cetak Lembar</th>
                           <th className="py-2.5 px-3">Status Galeri</th>
+                          <th className="py-2.5 px-3">Aksi Galeri & Email</th>
                           <th className="py-2.5 px-3 text-right">Status Sesi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/60">
-                        {sessions.map((s) => (
-                          <tr key={s.id} className="hover:bg-slate-800/30 transition-colors">
-                            <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap">
-                              {new Date(s.createdAt).toLocaleString('id-ID', {
-                                day: 'numeric',
-                                month: 'short',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })}
-                            </td>
-                            <td className="py-2.5 px-3 font-semibold text-white whitespace-nowrap">
-                              <span className="text-emerald-400">[{s.kioskCode}]</span> {s.kioskName}
-                            </td>
-                            <td className="py-2.5 px-3 font-mono font-bold text-emerald-400 whitespace-nowrap">
-                              {s.sessionCode}
-                            </td>
-                            <td className="py-2.5 px-3 text-slate-200">
-                              {s.packageName}
-                            </td>
-                            <td className="py-2.5 px-3 font-bold text-white whitespace-nowrap">
-                              {formatRp(s.totalPrice)}
-                            </td>
-                            <td className="py-2.5 px-3 text-slate-300">
-                              {s.photosPrinted} / {s.totalPrints} lembar
-                              {s.additionalPrints > 0 && (
-                                <span className="ml-1 text-[10px] text-cyan-400 font-semibold">
-                                  (+{s.additionalPrints} add-on)
+                        {sessions.map((s) => {
+                          const galleryUrl = s.hasGallery ? buildGalleryShareUrl(s.id, s.galleryToken) : null;
+                          return (
+                            <tr key={s.id} className="hover:bg-slate-800/30 transition-colors">
+                              <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap">
+                                {new Date(s.createdAt).toLocaleString('id-ID', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </td>
+                              <td className="py-2.5 px-3 font-semibold text-white whitespace-nowrap">
+                                <span className="text-emerald-400">[{s.kioskCode}]</span> {s.kioskName}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono font-bold text-emerald-400 whitespace-nowrap">
+                                {s.sessionCode}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-200">
+                                {s.packageName}
+                              </td>
+                              <td className="py-2.5 px-3 font-bold text-white whitespace-nowrap">
+                                {formatRp(s.totalPrice)}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-300">
+                                {s.photosPrinted} / {s.totalPrints} lembar
+                                {s.additionalPrints > 0 && (
+                                  <span className="ml-1 text-[10px] text-cyan-400 font-semibold">
+                                    (+{s.additionalPrints} add-on)
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                {s.hasGallery ? (
+                                  <div className="space-y-1">
+                                    <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
+                                      Galeri 48 Jam Siap
+                                    </span>
+                                    {s.customerEmail && (
+                                      <div className="text-[10px] text-slate-400 truncate max-w-[160px]">
+                                        {s.customerEmail}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-slate-500 text-[11px]">-</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                {galleryUrl ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      onClick={async () => {
+                                        const ok = await copyToClipboard(galleryUrl);
+                                        if (ok) showNotification(`Link galeri ${s.sessionCode} disalin ke clipboard!`);
+                                        else showNotification(undefined, 'Gagal menyalin link galeri.');
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold flex items-center gap-1 transition-all"
+                                      title="Salin Link Galeri 48 Jam"
+                                    >
+                                      <Copy className="w-3 h-3 text-emerald-400" />
+                                      <span>Salin</span>
+                                    </button>
+                                    <a
+                                      href={galleryUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 text-[11px] font-bold flex items-center gap-1 transition-all"
+                                      title="Buka Galeri 48 Jam di Tab Baru"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                      <span>Buka</span>
+                                    </a>
+                                    <button
+                                      onClick={() => {
+                                        setResendEmailTargetSession(s);
+                                        setResendTargetEmail(s.customerEmail || '');
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[11px] font-bold flex items-center gap-1 transition-all"
+                                      title="Kirim Ulang Link Galeri ke Email Pelanggan"
+                                    >
+                                      <Mail className="w-3 h-3" />
+                                      <span>Email</span>
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-slate-600 text-[11px]">Belum ada galeri</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${s.state === 'COMPLETED'
+                                  ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
+                                  : 'bg-slate-800 text-slate-400'
+                                  }`}>
+                                  {s.state}
                                 </span>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3">
-                              {s.hasGallery ? (
-                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
-                                  Galeri 48 Jam Siap
-                                </span>
-                              ) : (
-                                <span className="text-slate-500 text-[11px]">-</span>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${s.state === 'COMPLETED'
-                                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                                : 'bg-slate-800 text-slate-400'
-                                }`}>
-                                {s.state}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2634,192 +2945,7 @@ export const PartnerPortal: React.FC = () => {
           )}
 
           {/* ============================================================== */}
-          {/* TAB 4: MANAGE PACKAGES PER BOOTH                               */}
-          {/* ============================================================== */}
-          {activeTab === 'packages' && (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-lg font-black text-white flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-emerald-400" />
-                    <span>Pengaturan Paket Foto Per Booth</span>
-                  </h2>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Kelola paket master pusat, buat paket khusus cabang Anda, serta atur aktif/sembunyikan per unit booth
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => {
-                      setEditingPackage(null);
-                      setPkgName('');
-                      setPkgDescription('');
-                      setPkgPrice('45000');
-                      setPkgDuration('300');
-                      setPkgMaxShots('8');
-                      setPkgMaxSelections('4');
-                      setPkgTotalPrints('2');
-                      setPkgAdditionalPrintPrice('10000');
-                      setShowCreatePackageModal(true);
-                    }}
-                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 text-slate-950 text-xs font-black transition-all flex items-center gap-1.5 shadow-lg shadow-amber-500/20"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Buat Paket Sesi Baru</span>
-                  </button>
-
-                  <div className="relative">
-                    <select
-                      value={selectedPackageKioskId}
-                      onChange={(e) => setSelectedPackageKioskId(e.target.value)}
-                      className="pl-3 pr-8 py-2 rounded-xl bg-slate-800/80 border border-slate-700 text-white text-xs font-semibold focus:outline-none appearance-none"
-                    >
-                      {myKiosks.map((k) => (
-                        <option key={k.id} value={k.id}>
-                          [{k.code}] {k.name}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown className="w-4 h-4 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  </div>
-
-                  <button
-                    onClick={handleSavePackagesConfig}
-                    disabled={isSavingPackages}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all flex items-center gap-1.5"
-                  >
-                    {isSavingPackages ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                    <span>Simpan Pengaturan Booth</span>
-                  </button>
-                </div>
-              </div>
-
-              {isLoadingPackages ? (
-                <div className="py-16 flex flex-col items-center justify-center text-slate-500">
-                  <Loader2 className="w-6 h-6 animate-spin text-emerald-500 mb-2" />
-                  <span className="text-xs">Memuat paket foto...</span>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {packagesList.map((pkg) => {
-                    const isDisabled = disabledPkgIds.includes(pkg.id);
-                    const isCustom = !!pkg.isCustom;
-
-                    return (
-                      <div
-                        key={pkg.id}
-                        className={`backdrop-blur-xl rounded-2xl p-5 border transition-all flex flex-col justify-between ${isDisabled
-                          ? 'bg-slate-900/30 border-slate-800 opacity-60'
-                          : isCustom
-                            ? 'bg-gradient-to-br from-amber-500/5 via-slate-900/80 to-slate-900/90 border-amber-500/30 shadow-xl'
-                            : 'bg-slate-900/70 border-slate-700/80 shadow-xl'
-                          }`}
-                      >
-                        <div>
-                          <div className="flex items-start justify-between gap-3 mb-2">
-                            <div>
-                              <div className="flex items-center gap-1.5 mb-1">
-                                <span className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                                  ⭐ Paket Cabang Anda
-                                </span>
-                              </div>
-                              <h4 className="text-base font-bold text-white">{pkg.name}</h4>
-                              <p className="text-xs text-slate-400 mt-0.5">{pkg.description}</p>
-                            </div>
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${isDisabled ? 'bg-rose-500/10 text-rose-400' : 'bg-emerald-500/10 text-emerald-400'
-                              }`}>
-                              {isDisabled ? 'Dinonaktifkan' : 'Aktif'}
-                            </span>
-                          </div>
-
-                          <div className="text-2xl font-black text-white mt-2">
-                            {formatRp(pkg.price)}
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2 mt-4 text-[11px] text-slate-300">
-                            <div className="p-2 rounded-lg bg-slate-800/40">
-                              <span className="text-slate-500 block text-[10px]">Cetak Bawaan</span>
-                              <strong className="text-white">{pkg.totalPrints} Lembar</strong>
-                            </div>
-                            <div className="p-2 rounded-lg bg-slate-800/40">
-                              <span className="text-slate-500 block text-[10px]">Batas Jepret</span>
-                              <strong className="text-white">{pkg.maxShots} Foto</strong>
-                            </div>
-                            <div className="p-2 rounded-lg bg-slate-800/40">
-                              <span className="text-slate-500 block text-[10px]">Durasi Sesi</span>
-                              <strong className="text-white">{pkg.durationSeconds} Detik</strong>
-                            </div>
-                            <div className="p-2 rounded-lg bg-slate-800/40">
-                              <span className="text-slate-500 block text-[10px]">Add-On Cetak</span>
-                              <strong className="text-white">+{formatRp(pkg.additionalPrintPrice)}/lbr</strong>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="pt-4 mt-4 border-t border-slate-800/80 space-y-2">
-                          {/* Tombol Edit & Hapus: Full Kontrol 100% untuk Mitra */}
-                          <div className="flex items-center justify-between pb-2 border-b border-slate-800/50">
-                            <span className="text-[10px] text-amber-400 font-semibold">Tindakan Mitra:</span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                onClick={() => {
-                                  setEditingPackage(pkg);
-                                  setPkgName(pkg.name);
-                                  setPkgDescription(pkg.description || '');
-                                  setPkgPrice(String(pkg.price));
-                                  setPkgDuration(String(pkg.durationSeconds || 300));
-                                  setPkgMaxShots(String(pkg.maxShots || 8));
-                                  setPkgMaxSelections(String(pkg.maxSelections || 4));
-                                  setPkgTotalPrints(String(pkg.totalPrints || 2));
-                                  setPkgAdditionalPrintPrice(String(pkg.additionalPrintPrice || 10000));
-                                  setShowCreatePackageModal(true);
-                                }}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-[10px] font-bold flex items-center gap-1 transition-all"
-                              >
-                                <Edit className="w-3 h-3 text-amber-400" />
-                                <span>Ubah</span>
-                              </button>
-                              <button
-                                onClick={() => handleDeletePackage(pkg)}
-                                disabled={deletingPackageId === pkg.id}
-                                className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-[10px] font-bold flex items-center gap-1 transition-all"
-                              >
-                                {deletingPackageId === pkg.id ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Trash2 className="w-3 h-3" />
-                                )}
-                                <span>Hapus</span>
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs text-slate-400">
-                              Tampilkan di booth ini?
-                            </span>
-                            <button
-                              onClick={() => handleTogglePackageForBooth(pkg.id)}
-                              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${isDisabled
-                                ? 'bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-400 hover:bg-rose-500/30'
-                                }`}
-                            >
-                              {isDisabled ? 'Aktifkan Paket' : 'Sembunyikan'}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* ============================================================== */}
-          {/* TAB 5: KIOSKS FLEET MANAGEMENT                                 */}
+          {/* TAB 4: KIOSKS FLEET MANAGEMENT                                 */}
           {/* ============================================================== */}
           {activeTab === 'kiosks' && (
             <div className="space-y-6">
@@ -3000,23 +3126,23 @@ export const PartnerPortal: React.FC = () => {
                             </button>
                           </div>
 
-                          {/* Akses Bypass Booth & Reset Sesi */}
+                          {/* Buat Tiket PASS Bypass & Reset Status Cloud */}
                           <div className="grid grid-cols-2 gap-2">
                             <button
                               onClick={() => setBypassKioskTarget(kiosk)}
                               className="py-2 px-3 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 text-slate-950 text-xs font-black transition-all flex items-center justify-center gap-1.5 shadow-md shadow-amber-500/20 cursor-pointer"
-                              title="Loloskan sesi bayar aktif atau buat tiket PASS gratis untuk booth ini"
+                              title="Terbitkan tiket PASS Bypass gratis (Rp 0) khusus booth ini"
                             >
                               <Zap className="w-3.5 h-3.5 fill-current" />
-                              <span>Akses Bypass</span>
+                              <span>PASS Bypass</span>
                             </button>
                             <button
                               onClick={() => setResetKioskTarget(kiosk)}
                               className="py-2 px-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                              title="Reset darurat booth ke layar awal"
+                              title="Bersihkan catatan sesi macet di Cloud dan kembalikan status ke ONLINE"
                             >
                               <Power className="w-3.5 h-3.5" />
-                              <span>Reset Sesi</span>
+                              <span>Reset Status</span>
                             </button>
                           </div>
                         </div>
@@ -3146,8 +3272,7 @@ export const PartnerPortal: React.FC = () => {
                   <button
                     onClick={() => {
                       setPassType('SESSION');
-                      setPassPackageId(packagesList[0]?.id || '');
-                      setPassAmount(String(packagesList[0]?.price || 45000));
+                      setPassAmount('35000');
                       setPassExtraPrints(1);
                       setPassKioskId('ALL');
                       setPassCustomerNote('');
@@ -3163,7 +3288,7 @@ export const PartnerPortal: React.FC = () => {
                 </div>
               </div>
 
-              <div className="backdrop-blur-xl bg-slate-900/60 border border-slate-800 rounded-2xl p-5 shadow-xl">
+              <div className="backdrop-blur-xl bg-slate-900/60 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4">
                 {myPasses.length === 0 ? (
                   <div className="py-12 text-center text-slate-500 text-xs space-y-2">
                     <KeyRound className="w-8 h-8 text-slate-600 mx-auto mb-2" />
@@ -3175,27 +3300,129 @@ export const PartnerPortal: React.FC = () => {
                       + Terbitkan Kode PASS Pertama Sekarang
                     </button>
                   </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-slate-800 text-slate-400 font-semibold">
-                          <th className="py-2.5 px-3">Waktu Dibuat</th>
-                          <th className="py-2.5 px-3">Kode PASS</th>
-                          <th className="py-2.5 px-3">Masa Berlaku (Expired)</th>
-                          <th className="py-2.5 px-3">Booth Tujuan</th>
-                          <th className="py-2.5 px-3">Paket / Nominal</th>
-                          <th className="py-2.5 px-3">Kasir & Catatan</th>
-                          <th className="py-2.5 px-3">Status Penggunaan</th>
-                          <th className="py-2.5 px-3 text-right">Aksi</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/60">
-                        {myPasses.map((p) => {
-                          const createdDate = new Date(p.createdAt);
-                          const expiresDate = new Date(p.expiresAt);
-                          const isExpired = p.status === 'EXPIRED' || (p.status === 'ACTIVE' && expiresDate < new Date());
-                          const isUsed = p.status === 'USED';
+                ) : (() => {
+                  const q = passSearch.trim().toLowerCase();
+                  const filteredPasses = myPasses.filter((p) => {
+                    const effective = getPassEffectiveStatus(p);
+                    if (passStatusFilter !== 'ALL' && effective !== passStatusFilter) return false;
+                    if (passKioskFilter === 'GLOBAL' && p.kioskId) return false;
+                    if (passKioskFilter !== 'ALL' && passKioskFilter !== 'GLOBAL' && p.kioskId !== passKioskFilter) return false;
+                    if (q) {
+                      const hay = [
+                        p.code,
+                        p.customerNote || '',
+                        p.operatorName || '',
+                        p.cashierName || '',
+                        p.packageName || '',
+                        p.kioskCode || '',
+                        p.kioskName || '',
+                      ]
+                        .join(' ')
+                        .toLowerCase();
+                      if (!hay.includes(q)) return false;
+                    }
+                    return true;
+                  });
+
+                  return (
+                    <>
+                      {/* Filter Bar Audit Kode PASS */}
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+                        <div className="flex flex-wrap items-center gap-2 flex-1">
+                          <div className="relative flex-1 min-w-[200px] sm:max-w-xs">
+                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={passSearch}
+                              onChange={(e) => setPassSearch(e.target.value)}
+                              placeholder="Cari kode PASS, catatan, kasir..."
+                              className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700 text-white text-xs placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                            />
+                          </div>
+
+                          <select
+                            value={passStatusFilter}
+                            onChange={(e) => setPassStatusFilter(e.target.value as any)}
+                            className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700 text-white text-xs font-semibold focus:outline-none"
+                          >
+                            <option value="ALL">Semua Status</option>
+                            <option value="ACTIVE">Aktif (Siap Pakai)</option>
+                            <option value="USED">Sudah Dipakai</option>
+                            <option value="EXPIRED">Kedaluwarsa</option>
+                            <option value="REVOKED">Dibatalkan</option>
+                          </select>
+
+                          <select
+                            value={passKioskFilter}
+                            onChange={(e) => setPassKioskFilter(e.target.value)}
+                            className="px-3 py-2 rounded-xl bg-slate-800/80 border border-slate-700 text-white text-xs font-semibold focus:outline-none"
+                          >
+                            <option value="ALL">Semua Booth ({myKiosks.length})</option>
+                            <option value="GLOBAL">Semua Booth Cabang (Global)</option>
+                            {myKiosks.map((k) => (
+                              <option key={k.id} value={k.id}>
+                                [{k.code}] {k.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="text-xs text-slate-400 flex items-center gap-2">
+                          <span>
+                            Menampilkan <strong className="text-white">{filteredPasses.length}</strong> dari {myPasses.length} PASS
+                          </span>
+                          {(passSearch || passStatusFilter !== 'ALL' || passKioskFilter !== 'ALL') && (
+                            <button
+                              onClick={() => {
+                                setPassSearch('');
+                                setPassStatusFilter('ALL');
+                                setPassKioskFilter('ALL');
+                              }}
+                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 font-bold"
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {filteredPasses.length === 0 ? (
+                        <div className="py-10 text-center text-xs text-slate-500 space-y-2">
+                          <p>Tidak ada kode PASS yang cocok dengan filter pencarian.</p>
+                          <button
+                            onClick={() => {
+                              setPassSearch('');
+                              setPassStatusFilter('ALL');
+                              setPassKioskFilter('ALL');
+                            }}
+                            className="text-amber-400 hover:underline font-bold"
+                          >
+                            Reset Filter Pencarian
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-800 text-slate-400 font-semibold">
+                                <th className="py-2.5 px-3">Waktu Dibuat</th>
+                                <th className="py-2.5 px-3">Kode PASS</th>
+                                <th className="py-2.5 px-3">Masa Berlaku (Expired)</th>
+                                <th className="py-2.5 px-3">Booth Tujuan</th>
+                                <th className="py-2.5 px-3">Paket / Nominal</th>
+                                <th className="py-2.5 px-3">Kasir & Catatan</th>
+                                <th className="py-2.5 px-3">Status Penggunaan</th>
+                                <th className="py-2.5 px-3 text-right">Aksi</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/60">
+                              {filteredPasses.map((p) => {
+                                const createdDate = new Date(p.createdAt);
+                                const expiresDate = new Date(p.expiresAt);
+                                const effectiveStatus = getPassEffectiveStatus(p);
+                                const isExpired = effectiveStatus === 'EXPIRED';
+                                const isUsed = effectiveStatus === 'USED';
+                                const isRevoked = effectiveStatus === 'REVOKED';
 
                           // Sisa Waktu Format
                           const now = Date.now();
@@ -3204,7 +3431,9 @@ export const PartnerPortal: React.FC = () => {
                           const diffMins = Math.floor((diffMs % (3600 * 1000)) / (60 * 1000));
 
                           let countdownLabel = '';
-                          if (isUsed) {
+                          if (isRevoked) {
+                            countdownLabel = 'Dibatalkan';
+                          } else if (isUsed) {
                             countdownLabel = 'Selesai Dipakai';
                           } else if (isExpired) {
                             countdownLabel = 'Kedaluwarsa';
@@ -3245,9 +3474,10 @@ export const PartnerPortal: React.FC = () => {
                                     {p.code}
                                   </span>
                                   <button
-                                    onClick={() => {
-                                      navigator.clipboard.writeText(p.code);
-                                      showNotification(`Kode ${p.code} disalin ke clipboard!`);
+                                    onClick={async () => {
+                                      const ok = await copyToClipboard(p.code);
+                                      if (ok) showNotification(`Kode ${p.code} disalin ke clipboard!`);
+                                      else showNotification(undefined, 'Gagal menyalin kode PASS ke clipboard.');
                                     }}
                                     className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800"
                                     title="Salin Kode PASS"
@@ -3271,7 +3501,7 @@ export const PartnerPortal: React.FC = () => {
                                 </div>
                                 <div className="mt-0.5 flex items-center gap-1">
                                   <Clock className="w-3 h-3 text-slate-400" />
-                                  <span className={`text-[10px] font-bold ${isUsed
+                                  <span className={`text-[10px] font-bold ${isRevoked || isUsed
                                     ? 'text-slate-500'
                                     : isExpired
                                       ? 'text-rose-400'
@@ -3368,6 +3598,19 @@ export const PartnerPortal: React.FC = () => {
                                     <span className="hidden xl:inline">Detail</span>
                                   </button>
 
+                                  {/* Print Thermal Receipt Button */}
+                                  <button
+                                    onClick={() => {
+                                      setPartnerReceiptWidth((partnerInfo as any)?.receiptPaperWidth === 80 ? 80 : 58);
+                                      setReceiptPassModalTarget(p);
+                                    }}
+                                    className="p-1.5 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[11px] font-bold transition-all flex items-center gap-1"
+                                    title="Cetak Struk Thermal PASS"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                    <span className="hidden 2xl:inline">Struk</span>
+                                  </button>
+
                                   {/* Send WA to Operator (Without API) */}
                                   <button
                                     onClick={() => sharePassToOperator(p)}
@@ -3431,10 +3674,13 @@ export const PartnerPortal: React.FC = () => {
                             </tr>
                           );
                         })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -3467,14 +3713,15 @@ export const PartnerPortal: React.FC = () => {
 
       {/* MOBILE BOTTOM NAVIGATION DOCK (STICKY, ONLY IN MOBILE MODE) */}
       {deviceMode === 'mobile' && (
-        <div className="fixed bottom-0 left-0 right-0 z-40 backdrop-blur-2xl bg-slate-950/90 border-t border-slate-800/80 px-2 py-2 flex items-center justify-around shadow-2xl">
+        <div className="fixed bottom-0 left-0 right-0 z-40 backdrop-blur-2xl bg-slate-950/90 border-t border-slate-800/80 px-2 py-2 flex items-center justify-between gap-1 overflow-x-auto no-scrollbar shadow-2xl">
           {[
             { key: 'analytics' as TabKey, label: 'Finansial', icon: TrendingUp },
             { key: 'vouchers' as TabKey, label: 'Voucher', icon: Ticket },
             { key: 'sessions' as TabKey, label: 'Sesi', icon: Layers },
-            { key: 'packages' as TabKey, label: 'Paket', icon: Sparkles },
             { key: 'kiosks' as TabKey, label: 'Booth', icon: Printer },
             { key: 'operators' as TabKey, label: 'Kasir', icon: Users },
+            { key: 'passes' as TabKey, label: 'PASS', icon: KeyRound },
+            { key: 'receipt' as TabKey, label: 'Struk', icon: Receipt },
           ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.key;
@@ -3482,7 +3729,7 @@ export const PartnerPortal: React.FC = () => {
               <button
                 key={tab.key}
                 onClick={() => setActiveTab(tab.key)}
-                className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-xl text-[10px] font-bold transition-all ${isActive ? 'text-emerald-400 bg-emerald-500/10' : 'text-slate-400 hover:text-slate-200'
+                className={`flex-shrink-0 min-w-[52px] flex flex-col items-center justify-center py-1 px-2 rounded-xl text-[10px] font-bold transition-all ${isActive ? 'text-emerald-400 bg-emerald-500/10' : 'text-slate-400 hover:text-slate-200'
                   }`}
               >
                 <Icon className="w-4 h-4 mb-0.5" />
@@ -3497,19 +3744,21 @@ export const PartnerPortal: React.FC = () => {
       {/* MODALS                                                         */}
       {/* ============================================================== */}
 
-      {/* MODAL RINGKASAN EKSEKUTIF FINANSIAL & BAGI HASIL */}
-      <ExecutiveSummaryModal
-        isOpen={isExecutiveModalOpen}
+      {/* MODAL RINGKASAN EKSEKUTIF FINANSIAL & BAGI HASIL (Lazy-loaded saat dibuka) */}
+      {isExecutiveModalOpen && (
+        <Suspense fallback={null}>
+          <ExecutiveSummaryModal
+            isOpen={isExecutiveModalOpen}
         onClose={() => setIsExecutiveModalOpen(false)}
         periodLabel={financialData?.periodLabel || (financialPeriod === 'today' ? 'Hari Ini' : financialPeriod === 'this_month' ? 'Bulan Ini' : 'Rentang Pilihan')}
         partnerName={financialData?.partner?.name || 'Mitra Photobooth'}
         kioskName={financialKioskId === 'ALL' ? 'Semua Booth Terdaftar' : myKiosks.find((k) => k.id === financialKioskId)?.name || 'Booth'}
-        grossRevenue={financialData?.summary?.grossRevenue || 0}
-        totalDiscount={financialData?.summary?.totalDiscountGiven || 0}
-        netRevenue={
-          (financialData?.summary?.grossRevenue || 0) -
+        grossRevenue={
+          (financialData?.summary?.grossRevenue || 0) +
           (financialData?.summary?.totalDiscountGiven || 0)
         }
+        totalDiscount={financialData?.summary?.totalDiscountGiven || 0}
+        netRevenue={financialData?.summary?.grossRevenue || 0}
         totalSessions={financialData?.summary?.totalSessions || 0}
         channelBreakdown={{
           qris: financialData?.breakdown?.qris?.totalAmount || 0,
@@ -3517,17 +3766,29 @@ export const PartnerPortal: React.FC = () => {
           accessCode: financialData?.breakdown?.cashPass?.totalAmount || 0,
           extraPrints: financialData?.breakdown?.extraPrints?.totalAmount || 0,
         }}
-        kioskList={myKiosks.map((k) => ({
-          code: k.code,
-          name: k.name,
-          sessions: 0,
-          revenue: 0,
-          location: k.location,
-        }))}
+        kioskList={
+          financialData?.kiosksComparison
+            ? financialData.kiosksComparison.map((kc: any) => ({
+                code: kc.kioskCode,
+                name: kc.kioskName,
+                sessions: kc.sessionsCount || 0,
+                revenue: kc.grossRevenue || 0,
+                location: myKiosks.find((k) => k.id === kc.kioskId)?.location,
+              }))
+            : myKiosks.map((k) => ({
+                code: k.code,
+                name: k.name,
+                sessions: 0,
+                revenue: 0,
+                location: k.location,
+              }))
+        }
         defaultPartnerSharePercent={financialData?.partner?.revenueSharePct || 70}
-      />
+          />
+        </Suspense>
+      )}
 
-      {/* MODAL 1: CREATE VOUCHER */}
+      {/* MODAL 1: CREATE / EDIT VOUCHER */}
       <AnimatePresence>
         {showCreateVoucherModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
@@ -3538,7 +3799,10 @@ export const PartnerPortal: React.FC = () => {
               className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl relative"
             >
               <button
-                onClick={() => setShowCreateVoucherModal(false)}
+                onClick={() => {
+                  setShowCreateVoucherModal(false);
+                  setEditingVoucher(null);
+                }}
                 className="absolute top-4 right-4 text-slate-400 hover:text-white"
               >
                 <X className="w-5 h-5" />
@@ -3546,11 +3810,11 @@ export const PartnerPortal: React.FC = () => {
 
               <h3 className="text-base font-black text-white mb-1 flex items-center gap-2">
                 <Ticket className="w-5 h-5 text-emerald-400" />
-                <span>Buat Voucher Promosi Baru</span>
+                <span>{editingVoucher ? `Edit Voucher (${editingVoucher.code})` : 'Buat Voucher Promosi Baru'}</span>
               </h3>
               <p className="text-xs text-slate-400 mb-4">Kupon diskon akan otomatis berlaku di booth yang Anda tentukan</p>
 
-              <form onSubmit={handleCreateVoucher} className="space-y-3.5">
+              <form onSubmit={handleSaveVoucher} className="space-y-3.5">
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">
                     Kode Kupon (Contoh: LIBURAN20)
@@ -3694,7 +3958,70 @@ export const PartnerPortal: React.FC = () => {
                     className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition-all flex items-center justify-center gap-2"
                   >
                     {isCreatingVoucher ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                    <span>Terbitkan Voucher</span>
+                    <span>{editingVoucher ? 'Simpan Perubahan Voucher' : 'Terbitkan Voucher'}</span>
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* MODAL 1B: KIRIM ULANG EMAIL GALERI PELANGGAN */}
+      <AnimatePresence>
+        {resendEmailTargetSession && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="w-full max-w-md bg-slate-900 border border-amber-500/30 rounded-2xl p-6 shadow-2xl relative"
+            >
+              <button
+                onClick={() => setResendEmailTargetSession(null)}
+                className="absolute top-4 right-4 text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+
+              <h3 className="text-base font-black text-white mb-1 flex items-center gap-2">
+                <Mail className="w-5 h-5 text-amber-400" />
+                <span>Kirim Ulang Link Galeri 48 Jam</span>
+              </h3>
+              <p className="text-xs text-slate-400 mb-4">
+                Sesi <strong className="text-emerald-400 font-mono">{resendEmailTargetSession.sessionCode}</strong> ({resendEmailTargetSession.kioskName})
+              </p>
+
+              <form onSubmit={handleResendSessionEmailSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-400 uppercase mb-1">
+                    Email Pelanggan Tujuan
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={resendTargetEmail}
+                    onChange={(e) => setResendTargetEmail(e.target.value)}
+                    placeholder="pelanggan@email.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setResendEmailTargetSession(null)}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isResendingSessionEmail}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5"
+                  >
+                    {isResendingSessionEmail ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />}
+                    <span>Kirim Link Galeri</span>
                   </button>
                 </div>
               </form>
@@ -3724,10 +4051,10 @@ export const PartnerPortal: React.FC = () => {
                 <Power className="w-6 h-6" />
               </div>
 
-              <h3 className="text-base font-black text-white">Reset Darurat Booth?</h3>
+              <h3 className="text-base font-black text-white">Reset Status Cloud Booth?</h3>
               <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
-                Anda akan melakukan reset darurat pada booth <strong className="text-white">[{resetKioskTarget.code}] {resetKioskTarget.name}</strong>.
-                Jika terdapat sesi pelanggan yang sedang macet di layar atau belum selesai, sesi tersebut akan dibatalkan dan booth akan dikembalikan ke layar awal standby.
+                Anda akan membersihkan catatan sesi yang belum selesai di database Cloud untuk booth <strong className="text-white">[{resetKioskTarget.code}] {resetKioskTarget.name}</strong> dan mengembalikan status telemetrinya ke <strong className="text-white">ONLINE standby</strong>.
+                <span className="block mt-1 text-slate-400">Catatan: Layar aplikasi booth fisik tetap dikendalikan langsung pada komputer booth.</span>
               </p>
 
               <div className="flex items-center gap-3 mt-6">
@@ -3775,17 +4102,17 @@ export const PartnerPortal: React.FC = () => {
               </div>
 
               <h3 className="text-base font-black text-white flex items-center gap-2">
-                <span>Bypass Jarak Jauh Booth</span>
+                <span>Terbitkan Tiket PASS Bypass</span>
                 <span className="font-mono text-xs px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30">
                   {bypassKioskTarget.code}
                 </span>
               </h3>
               <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-                Aksi ini akan memeriksa booth <strong className="text-white">[{bypassKioskTarget.code}] {bypassKioskTarget.name}</strong>:
+                Aksi ini menerbitkan <strong>Kode PASS Bypass (Gratis Rp 0)</strong> khusus untuk booth <strong className="text-white">[{bypassKioskTarget.code}] {bypassKioskTarget.name}</strong>:
               </p>
               <ul className="text-xs text-slate-400 mt-2 space-y-1.5 list-disc list-inside bg-slate-950/50 p-3 rounded-xl border border-slate-800">
-                <li><strong className="text-amber-300">Jika sedang di layar bayar:</strong> Sesi langsung diloloskan (settled) dan booth otomatis meluncur ke kamera countdown.</li>
-                <li><strong className="text-amber-300">Jika sedang di layar awal:</strong> Sistem otomatis menerbitkan <strong>Kode PASS Bypass (Gratis Rp 0)</strong> khusus untuk booth ini.</li>
+                <li>Masukkan kode <strong className="text-amber-300">PASS-XXXX</strong> yang dihasilkan pada layar pembayaran booth untuk langsung menuju kamera.</li>
+                <li>Transaksi ini tercatat <strong className="text-amber-300">Rp 0 (Mode Test / Bypass)</strong> dan tidak masuk hitungan omzet komersial.</li>
               </ul>
 
               <div className="flex items-center gap-3 mt-6">
@@ -4218,194 +4545,7 @@ export const PartnerPortal: React.FC = () => {
         )}
       </AnimatePresence>
 
-      {/* MODAL 8: CREATE / EDIT CUSTOM PACKAGE */}
-      <AnimatePresence>
-        {showCreatePackageModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md overflow-y-auto">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-7 shadow-2xl relative my-8"
-            >
-              <button
-                onClick={() => {
-                  setShowCreatePackageModal(false);
-                  setEditingPackage(null);
-                }}
-                className="absolute top-5 right-5 text-slate-400 hover:text-white p-1 rounded-xl hover:bg-slate-800"
-              >
-                <X className="w-5 h-5" />
-              </button>
-
-              <div className="flex items-center gap-3 mb-1">
-                <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-                  <Sparkles className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-black text-white">
-                    {editingPackage ? 'Ubah Rincian Paket Khusus Mitra' : 'Buat Paket Sesi Baru (Khusus Cabang)'}
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Paket ini eksklusif untuk cabang mitra Anda dan tidak mengubah paket master pusat.
-                  </p>
-                </div>
-              </div>
-
-              <form onSubmit={handleSaveCustomPackage} className="mt-5 space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                    Nama Paket Sesi *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={pkgName}
-                    onChange={(e) => setPkgName(e.target.value)}
-                    placeholder="Contoh: Bestie Duo Exclusive"
-                    className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs placeholder-slate-500 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                    Deskripsi Singkat Paket
-                  </label>
-                  <input
-                    type="text"
-                    value={pkgDescription}
-                    onChange={(e) => setPkgDescription(e.target.value)}
-                    placeholder="Contoh: Sesi santai 2 orang, 8 jepretan, 2 cetak lembar fisik"
-                    className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs placeholder-slate-500 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                      Harga Sesi (Rp) *
-                    </label>
-                    <input
-                      type="number"
-                      required
-                      min={0}
-                      step={1000}
-                      value={pkgPrice}
-                      onChange={(e) => setPkgPrice(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                      Durasi Sesi Foto (Detik) *
-                    </label>
-                    <input
-                      type="number"
-                      required
-                      min={60}
-                      value={pkgDuration}
-                      onChange={(e) => setPkgDuration(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-amber-500"
-                    />
-                    <span className="text-[10px] text-slate-500 mt-1 block">
-                      ≈ {Math.floor((Number(pkgDuration) || 0) / 60)} Menit
-                    </span>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                      Batas Jepret Kamera (Foto) *
-                    </label>
-                    <input
-                      type="number"
-                      required
-                      min={1}
-                      max={30}
-                      value={pkgMaxShots}
-                      onChange={(e) => setPkgMaxShots(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                      Foto Pilihan Pelanggan *
-                    </label>
-                    <input
-                      type="number"
-                      required
-                      min={1}
-                      max={12}
-                      value={pkgMaxSelections}
-                      onChange={(e) => setPkgMaxSelections(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                      Lembar Cetak Bawaan (Default) *
-                    </label>
-                    <input
-                      type="number"
-                      required
-                      min={1}
-                      max={20}
-                      value={pkgTotalPrints}
-                      onChange={(e) => setPkgTotalPrints(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                      Harga Add-On per Lembar (Rp) *
-                    </label>
-                    <input
-                      type="number"
-                      required
-                      min={0}
-                      step={1000}
-                      value={pkgAdditionalPrintPrice}
-                      onChange={(e) => setPkgAdditionalPrintPrice(e.target.value)}
-                      className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
-                </div>
-
-                <div className="pt-3 border-t border-slate-800 flex items-center justify-end gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowCreatePackageModal(false);
-                      setEditingPackage(null);
-                    }}
-                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-all"
-                  >
-                    Batal
-                  </button>
-
-                  <button
-                    type="submit"
-                    disabled={isSubmittingPackage}
-                    className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 text-slate-950 font-black text-xs shadow-lg shadow-amber-500/20 flex items-center gap-2 transition-all disabled:opacity-50"
-                  >
-                    {isSubmittingPackage ? (
-                      <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
-                    ) : (
-                      <Check className="w-4 h-4 text-slate-950" />
-                    )}
-                    <span>{editingPackage ? 'Simpan Perubahan' : 'Terbitkan Paket'}</span>
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* MODAL 9: CREATE PASS ACCESS CODE */}
+      {/* MODAL 8: CREATE PASS ACCESS CODE */}
       <AnimatePresence>
         {showCreatePassModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md overflow-y-auto">
@@ -4445,10 +4585,8 @@ export const PartnerPortal: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setPassType('SESSION');
-                        const defaultPkg = packagesList[0];
-                        if (defaultPkg) {
-                          setPassPackageId(defaultPkg.id);
-                          setPassAmount(String(defaultPkg.price));
+                        if (!passAmount || passAmount === String(passExtraPrints * 15000) || passAmount === '15000') {
+                          setPassAmount('35000');
                         }
                       }}
                       className={`py-2.5 px-3 rounded-xl text-xs font-bold transition-all border flex items-center justify-center gap-2 ${passType === 'SESSION'
@@ -4462,7 +4600,7 @@ export const PartnerPortal: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setPassType('EXTRA_PRINT');
-                        setPassAmount('10000');
+                        setPassAmount(String(passExtraPrints * 15000));
                       }}
                       className={`py-2.5 px-3 rounded-xl text-xs font-bold transition-all border flex items-center justify-center gap-2 ${passType === 'EXTRA_PRINT'
                         ? 'bg-amber-500/15 border-amber-500 text-amber-300'
@@ -4474,29 +4612,30 @@ export const PartnerPortal: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Session Package or Extra Print count */}
+                {/* Preset Nominal atau Jumlah Cetak Ekstra */}
                 {passType === 'SESSION' ? (
                   <div>
                     <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                      Paket Foto Sesi *
+                      Preset Nominal Sesi (Atau isi bebas di bawah)
                     </label>
-                    <select
-                      value={passPackageId}
-                      onChange={(e) => {
-                        setPassPackageId(e.target.value);
-                        const sel = packagesList.find((p) => p.id === e.target.value);
-                        if (sel) {
-                          setPassAmount(String(sel.price));
-                        }
-                      }}
-                      className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs focus:outline-none focus:border-amber-500"
-                    >
-                      {packagesList.map((pkg) => (
-                        <option key={pkg.id} value={pkg.id}>
-                          {pkg.name} — {formatRp(pkg.price)} ({pkg.totalPrints} lbr cetak)
-                        </option>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[25000, 35000, 50000].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setPassAmount(String(preset))}
+                          className={`py-2 px-3 rounded-xl text-xs font-bold font-mono border transition-all ${Number(passAmount) === preset
+                            ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                            : 'bg-slate-800/60 border-slate-700 text-slate-300 hover:text-white'
+                            }`}
+                        >
+                          {formatRp(preset)}
+                        </button>
                       ))}
-                    </select>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1.5">
+                      Pelanggan bebas memilih paket lokal langsung di layar booth.
+                    </p>
                   </div>
                 ) : (
                   <div>
@@ -4511,7 +4650,7 @@ export const PartnerPortal: React.FC = () => {
                       onChange={(e) => {
                         const count = Math.max(1, parseInt(e.target.value, 10) || 1);
                         setPassExtraPrints(count);
-                        setPassAmount(String(count * 10000));
+                        setPassAmount(String(count * 15000));
                       }}
                       className="w-full px-4 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-amber-500"
                     />
@@ -4667,9 +4806,10 @@ export const PartnerPortal: React.FC = () => {
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(createdPassResult.code);
-                    showNotification(`Kode ${createdPassResult.code} disalin ke clipboard!`);
+                  onClick={async () => {
+                    const ok = await copyToClipboard(createdPassResult.code);
+                    if (ok) showNotification(`Kode ${createdPassResult.code} disalin ke clipboard!`);
+                    else showNotification(undefined, 'Gagal menyalin kode PASS ke clipboard.');
                   }}
                   className="mt-2 px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-bold flex items-center gap-1.5 transition-all"
                 >
@@ -4732,14 +4872,29 @@ export const PartnerPortal: React.FC = () => {
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard.writeText(createdPassResult.code);
-                      showNotification(`Kode ${createdPassResult.code} disalin ke clipboard!`);
+                      const target = createdPassResult;
+                      setPartnerReceiptWidth((partnerInfo as any)?.receiptPaperWidth === 80 ? 80 : 58);
+                      setCreatedPassResult(null);
+                      setReceiptPassModalTarget(target);
                     }}
-                    className="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs flex items-center justify-center gap-1.5 transition-all"
+                    className="flex-1 py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition-all"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Cetak Struk</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await copyToClipboard(createdPassResult.code);
+                      if (ok) showNotification(`Kode ${createdPassResult.code} disalin ke clipboard!`);
+                      else showNotification(undefined, 'Gagal menyalin kode PASS ke clipboard.');
+                    }}
+                    className="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs flex items-center justify-center gap-1.5 transition-all"
                   >
                     <Copy className="w-3.5 h-3.5 text-amber-400" />
                     <span>Salin Kode</span>
@@ -4748,7 +4903,7 @@ export const PartnerPortal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setCreatedPassResult(null)}
-                    className="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-all"
+                    className="flex-1 py-2 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs transition-all"
                   >
                     Tutup
                   </button>
@@ -4978,8 +5133,23 @@ export const PartnerPortal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard.writeText(selectedPassDetail.code);
-                      showNotification(`Kode ${selectedPassDetail.code} disalin ke clipboard!`);
+                      const target = selectedPassDetail;
+                      setPartnerReceiptWidth((partnerInfo as any)?.receiptPaperWidth === 80 ? 80 : 58);
+                      setSelectedPassDetail(null);
+                      setReceiptPassModalTarget(target);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-all flex items-center gap-1.5"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Cetak Struk</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await copyToClipboard(selectedPassDetail.code);
+                      if (ok) showNotification(`Kode ${selectedPassDetail.code} disalin ke clipboard!`);
+                      else showNotification(undefined, 'Gagal menyalin kode PASS ke clipboard.');
                     }}
                     className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold transition-all flex items-center gap-1.5"
                   >
@@ -5444,6 +5614,142 @@ export const PartnerPortal: React.FC = () => {
         )}
       </AnimatePresence>
 
+      {/* MODAL: CETAK STRUK THERMAL PASS MITRA (58mm / 80mm) */}
+      <AnimatePresence>
+        {receiptPassModalTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="w-full max-w-sm p-6 rounded-3xl bg-slate-900 border border-slate-700 shadow-2xl text-left"
+            >
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-2">
+                  <Receipt className="w-5 h-5 text-emerald-400" />
+                  <h3 className="text-sm font-bold text-white">Cetak Struk Thermal PASS</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReceiptPassModalTarget(null)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1 p-1 mb-3 rounded-xl bg-slate-800/80 border border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => setPartnerReceiptWidth(58)}
+                  className={`py-1 text-center text-[11px] font-bold rounded-lg transition ${
+                    partnerReceiptWidth === 58
+                      ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Lebar 58mm (Mini)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPartnerReceiptWidth(80)}
+                  className={`py-1 text-center text-[11px] font-bold rounded-lg transition ${
+                    partnerReceiptWidth === 80
+                      ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Lebar 80mm (POS Kasir)
+                </button>
+              </div>
+
+              <div className="max-h-[60vh] overflow-y-auto py-1">
+                <ThermalReceiptDocument
+                  ref={partnerReceiptPrintRef}
+                  paperWidth={partnerReceiptWidth}
+                  config={(partnerInfo as any)?.receiptConfig}
+                  store={{
+                    header: (partnerInfo as any)?.receiptHeader || 'MINJA PHOTOBOOTH',
+                    branchName: partnerInfo?.name || 'Mitra Resmi Minja',
+                    address: (partnerInfo as any)?.receiptAddress,
+                    phone: (partnerInfo as any)?.phone,
+                    social: (partnerInfo as any)?.receiptSocial,
+                    footer:
+                      (partnerInfo as any)?.receiptFooter ||
+                      'Terima kasih atas kunjungan Anda! Simpan struk ini sebagai bukti pembayaran.',
+                    policy: (partnerInfo as any)?.receiptPolicy,
+                  }}
+                  transaction={{
+                    orderLabel: 'NO. TIKET:',
+                    ticketCode: receiptPassModalTarget.code,
+                    createdAtText: new Date(receiptPassModalTarget.createdAt).toLocaleString('id-ID'),
+                    cashierName: receiptPassModalTarget.operatorName || receiptPassModalTarget.cashierName || partnerInfo?.name || 'Mitra',
+                    kioskLabel: receiptPassModalTarget.kioskCode
+                      ? `[${receiptPassModalTarget.kioskCode}] ${receiptPassModalTarget.kioskName || 'Booth'}`
+                      : 'Semua Booth Cabang',
+                    note: receiptPassModalTarget.customerNote,
+                    items: [
+                      {
+                        label:
+                          receiptPassModalTarget.type === 'EXTRA_PRINT'
+                            ? `Tambah Cetak (${receiptPassModalTarget.extraPrints || 1} lbr)`
+                            : `Sesi Foto (${receiptPassModalTarget.packageName || 'Tunai Kasir'})`,
+                        amountText: formatRp(receiptPassModalTarget.amount),
+                        tone: 'primary',
+                      },
+                    ],
+                    totalText: formatRp(receiptPassModalTarget.amount),
+                    paymentMethodText: 'TUNAI (KASIR)',
+                    passCode: receiptPassModalTarget.code,
+                    passValidityText: formatPassValidityLabel(
+                      receiptPassModalTarget.createdAt,
+                      receiptPassModalTarget.expiresAt
+                    ),
+                    qrValue: receiptPassModalTarget.code,
+                  }}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 mt-4">
+                <button
+                  type="button"
+                  onClick={() => setReceiptPassModalTarget(null)}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
+                >
+                  Tutup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => sharePassToCustomer(receiptPassModalTarget)}
+                  className="flex-1 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold transition flex items-center justify-center gap-1.5"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Kirim WA</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await printThermalReceiptElement(
+                      partnerReceiptPrintRef.current,
+                      partnerReceiptWidth,
+                      `Struk-${receiptPassModalTarget.code}`
+                    );
+                    if (!res.ok && res.error) {
+                      showNotification(undefined, res.error);
+                    }
+                  }}
+                  className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-md shadow-amber-500/20"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>Cetak Struk</span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {renderPwaGuideModal()}
     </div>
   );
 };

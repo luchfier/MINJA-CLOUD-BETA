@@ -1,16 +1,9 @@
 // server/src/services/sessionNameEngine.service.ts
-// Dedicated Session Naming Engine — MinjaPhotobooth V2
-// Menghasilkan nama dan kode sesi terstruktur non-random (MJA-YYYYMMDD-0001)
-// Dilengkapi proteksi concurrency, daily sequence counter, dan offline fallback persistence
+// Dedicated Session Naming & Formatting Engine — Minja Cloud
+// Memformat & mem-parsing ID sesi terstruktur (MJA-YYYYMMDD-0001) serta counter urutan in-memory + DB
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { PrismaClient } from '@prisma/client';
 import { humanLogger } from '../utils/humanLogger.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 export interface GenerateSessionIdOptions {
   date?: Date;
@@ -28,36 +21,31 @@ export interface ParsedSessionName {
   displayCode: string;
 }
 
-interface LocalCounterState {
-  date: string;
-  lastSequence: number;
-  updatedAt: string;
-}
-
 export class SessionNameEngine {
-  private baseStorageDir: string;
-  private counterFilePath: string;
+  private static readonly MAX_MEMORY_DATE_KEYS = 30;
   private lockPromise: Promise<void> = Promise.resolve();
+  private inMemorySeqByDate = new Map<string, number>();
+
+  private pruneOldDateCounters(currentDateStr: string): void {
+    if (this.inMemorySeqByDate.size <= SessionNameEngine.MAX_MEMORY_DATE_KEYS) return;
+    for (const key of this.inMemorySeqByDate.keys()) {
+      const keyDate = key.split(':')[1] || '';
+      if (keyDate && keyDate !== currentDateStr) {
+        this.inMemorySeqByDate.delete(key);
+        if (this.inMemorySeqByDate.size <= SessionNameEngine.MAX_MEMORY_DATE_KEYS) break;
+      }
+    }
+    while (this.inMemorySeqByDate.size > SessionNameEngine.MAX_MEMORY_DATE_KEYS) {
+      const oldest = this.inMemorySeqByDate.keys().next().value;
+      if (oldest === undefined) break;
+      this.inMemorySeqByDate.delete(oldest);
+    }
+  }
 
   constructor(
     private prisma?: PrismaClient,
-    customStorageDir?: string
-  ) {
-    this.baseStorageDir =
-      customStorageDir || path.resolve(__dirname, '../../storage');
-    this.counterFilePath = path.join(this.baseStorageDir, 'session-counter.json');
-    this.ensureStorageDir();
-  }
-
-  private ensureStorageDir(): void {
-    try {
-      if (!fs.existsSync(this.baseStorageDir)) {
-        fs.mkdirSync(this.baseStorageDir, { recursive: true });
-      }
-    } catch {
-      // ignore
-    }
-  }
+    _customStorageDir?: string
+  ) {}
 
   /**
    * Concurrency lock untuk menjamin tidak ada nomor urut sesi duplikat
@@ -84,96 +72,36 @@ export class SessionNameEngine {
   }
 
   /**
-   * Mengubah objek Date ke format YYYYMMDD waktu lokal
+   * Mengubah objek Date ke format YYYYMMDD waktu WIB (UTC+7) agar tidak mundur 1 hari di jam 00:00–06:59 WIB pada VPS UTC.
    */
   public formatDateToYmd(date: Date = new Date()): string {
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    const d = String(date.getDate()).padStart(2, '0');
+    const wib = new Date(date.getTime() + 7 * 3600 * 1000);
+    const y = wib.getUTCFullYear();
+    const m = String(wib.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(wib.getUTCDate()).padStart(2, '0');
     return `${y}${m}${d}`;
   }
 
   /**
-   * Membaca counter lokal dari file storage/session-counter.json
+   * Menghitung urutan sesi tertinggi hari ini dari database Prisma via 1 query findFirst terindeks (0 unbounded findMany).
    */
-  private readLocalCounter(): LocalCounterState | null {
-    try {
-      if (fs.existsSync(this.counterFilePath)) {
-        const raw = fs.readFileSync(this.counterFilePath, 'utf-8');
-        const data = JSON.parse(raw);
-        if (data && typeof data.lastSequence === 'number' && typeof data.date === 'string') {
-          return data as LocalCounterState;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  }
-
-  /**
-   * Menyimpan counter lokal ke file storage/session-counter.json
-   */
-  private saveLocalCounter(dateStr: string, seq: number): void {
-    try {
-      this.ensureStorageDir();
-      const state: LocalCounterState = {
-        date: dateStr,
-        lastSequence: seq,
-        updatedAt: new Date().toISOString(),
-      };
-      fs.writeFileSync(this.counterFilePath, JSON.stringify(state, null, 2), 'utf-8');
-    } catch (err) {
-      console.warn('[SessionNameEngine] Gagal menyimpan file counter lokal:', err);
-    }
-  }
-
-  /**
-   * Menghitung urutan sesi tertinggi hari ini dari database Prisma
-   */
-  private async getHighestSequenceFromDb(date: Date, prefix: string, dateStr: string): Promise<number> {
+  private async getHighestSequenceFromDb(_date: Date, prefix: string, dateStr: string): Promise<number> {
     if (!this.prisma) return 0;
 
     try {
-      const startOfDay = new Date(date);
-      startOfDay.setHours(0, 0, 0, 0);
-
-      const endOfDay = new Date(date);
-      endOfDay.setHours(23, 59, 59, 999);
-
-      // Cari sesi yang dibuat hari ini
-      const todaySessions = await this.prisma.session.findMany({
+      const expectedPrefix = `${prefix}-${dateStr}-`;
+      const latest = await this.prisma.session.findFirst({
         where: {
-          createdAt: {
-            gte: startOfDay,
-            lte: endOfDay,
-          },
+          id: { startsWith: expectedPrefix },
         },
-        select: {
-          id: true,
-        },
+        orderBy: { id: 'desc' },
+        select: { id: true },
       });
 
-      let maxSeq = 0;
-      const expectedPrefix = `${prefix}-${dateStr}-`;
-
-      for (const s of todaySessions) {
-        if (s.id.startsWith(expectedPrefix)) {
-          const suffix = s.id.substring(expectedPrefix.length);
-          const num = parseInt(suffix, 10);
-          if (!isNaN(num) && num > maxSeq) {
-            maxSeq = num;
-          }
-        }
-      }
-
-      // Jika ada sesi hari ini tetapi ID belum berpola (misal cuid lama),
-      // jadikan total jumlah sesi hari ini sebagai baseline
-      if (maxSeq === 0 && todaySessions.length > 0) {
-        maxSeq = todaySessions.length;
-      }
-
-      return maxSeq;
+      if (!latest?.id) return 0;
+      const suffix = latest.id.substring(expectedPrefix.length);
+      const num = parseInt(suffix, 10);
+      return Number.isFinite(num) && num > 0 ? num : 0;
     } catch (err) {
       console.warn('[SessionNameEngine] DB sequence check warning:', err);
       return 0;
@@ -181,8 +109,8 @@ export class SessionNameEngine {
   }
 
   /**
-   * ENGINE UTAMA: Menghasilkan ID Sesi Baru Non-Random Berurutan
-   * Format Standar: MJA-YYYYMMDD-0001 (misal: MJA-20261027-0001)
+   * Menghasilkan ID Sesi Baru Non-Random Berurutan (In-Memory + DB Check, Zero Disk State)
+   * Format Standar: MJA-YYYYMMDD-0001
    */
   public async generateNextSessionId(options: GenerateSessionIdOptions = {}): Promise<string> {
     return this.withLock(async () => {
@@ -190,23 +118,16 @@ export class SessionNameEngine {
       const prefix = (options.prefix || 'MJA').toUpperCase().trim();
       const padLength = options.padLength || 4;
       const dateStr = this.formatDateToYmd(targetDate);
+      const counterKey = `${prefix}:${dateStr}`;
 
-      // 1. Cek urutan tertinggi dari database
       const dbSeq = await this.getHighestSequenceFromDb(targetDate, prefix, dateStr);
+      const memSeq = this.inMemorySeqByDate.get(counterKey) || 0;
 
-      // 2. Cek counter lokal (persisten offline)
-      let localSeq = 0;
-      const localCounter = this.readLocalCounter();
-      if (localCounter && localCounter.date === dateStr) {
-        localSeq = localCounter.lastSequence;
-      }
-
-      // 3. Tentukan nomor urut berikutnya (selalu increment dan ambil yang tertinggi)
-      const currentHighest = Math.max(dbSeq, localSeq);
+      const currentHighest = Math.max(dbSeq, memSeq);
       const nextSeq = currentHighest + 1;
 
-      // 4. Update file counter lokal seketika
-      this.saveLocalCounter(dateStr, nextSeq);
+      this.inMemorySeqByDate.set(counterKey, nextSeq);
+      this.pruneOldDateCounters(dateStr);
 
       const seqStr = String(nextSeq).padStart(padLength, '0');
       const sessionId = `${prefix}-${dateStr}-${seqStr}`;
@@ -231,7 +152,6 @@ export class SessionNameEngine {
     }
 
     const clean = sessionId.trim();
-    // Pola MJA-YYYYMMDD-XXXX (contoh: MJA-20261027-0001)
     const match = clean.match(/^([A-Z0-9]+)-(\d{8})-(\d+)$/i);
 
     if (match && match[1] && match[2] && match[3]) {
@@ -265,7 +185,6 @@ export class SessionNameEngine {
 
   /**
    * Mengekstrak 4 digit nomor urut sesi murni angka (contoh: '0018', '0001')
-   * Digunakan untuk portal galeri mobile (gallery.minja.my.id), lookup, dan receipt
    */
   public formatSessionDigits(sessionId?: string | null): string {
     if (!sessionId) return '0001';
@@ -294,22 +213,18 @@ export class SessionNameEngine {
     if (!sessionId) return 'MJA-0001';
     const clean = sessionId.trim();
 
-    // Jika sudah format terstruktur lengkap MJA-YYYYMMDD-XXXX atau KIOSK-YYYYMMDD-XXXX
     if (/^[A-Z0-9]+-\d{8}-\d+$/i.test(clean)) {
       return clean.toUpperCase();
     }
 
-    // Jika ada tanda minus (misal MJA-0005)
     if (clean.includes('-')) {
       return clean.toUpperCase();
     }
 
-    // Jika format legacy CUID
     if (clean.length > 10) {
       return `MJA-${clean.slice(-4).toUpperCase()}`;
     }
 
-    // Format pendek (misal MJA01 atau angka)
     const digits = clean.replace(/\D/g, '');
     if (digits.length > 0) {
       return `MJA-${digits.padStart(4, '0').slice(-4)}`;
@@ -324,13 +239,11 @@ export class SessionNameEngine {
   public async getTodaySessionCount(date: Date = new Date()): Promise<number> {
     const dateStr = this.formatDateToYmd(date);
     const dbSeq = await this.getHighestSequenceFromDb(date, 'MJA', dateStr);
-    const local = this.readLocalCounter();
-    const localSeq = local && local.date === dateStr ? local.lastSequence : 0;
-    return Math.max(dbSeq, localSeq);
+    const memSeq = this.inMemorySeqByDate.get(`MJA:${dateStr}`) || 0;
+    return Math.max(dbSeq, memSeq);
   }
 }
 
-// Singleton instance siap pakai untuk seluruh backend
 let sharedEngineInstance: SessionNameEngine | null = null;
 
 export function getSessionNameEngine(prisma?: PrismaClient): SessionNameEngine {

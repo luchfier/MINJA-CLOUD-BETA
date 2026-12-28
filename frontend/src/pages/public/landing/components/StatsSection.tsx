@@ -10,11 +10,12 @@ interface StatsSectionProps {
 }
 
 export const StatsSection: React.FC<StatsSectionProps> = ({ t, builderConfig }) => {
+  const isId = t.nav_home === 'Beranda';
   const statsList = builderConfig?.items && builderConfig.items.length > 0 ? builderConfig.items : [
-    { id: '1', value: '18.500+', label: t.stat_smiles, sublabel: t.stat_smiles_sub },
-    { id: '2', value: '42.000+', label: t.stat_sessions, sublabel: t.stat_sessions_sub },
-    { id: '3', value: '99.8%', label: t.stat_quality, sublabel: t.stat_quality_sub },
-    { id: '4', value: '15+', label: t.stat_spots, sublabel: t.stat_spots_sub },
+    { id: '1', value: '100%', label: t.stat_quality, sublabel: t.stat_quality_sub },
+    { id: '2', value: isId ? 'Instan' : 'Instant', label: t.stat_sessions, sublabel: t.stat_sessions_sub },
+    { id: '3', value: isId ? '48 Jam' : '48 Hrs', label: t.p2_badge_left, sublabel: t.p2_desc },
+    { id: '4', value: 'Custom', label: t.p3_badge_right, sublabel: t.p3_desc },
   ];
 
   return (
@@ -22,15 +23,18 @@ export const StatsSection: React.FC<StatsSectionProps> = ({ t, builderConfig }) 
       <div className="bg-white/90 border border-zinc-200/80 rounded-3xl p-8 md:p-12 shadow-[0_12px_32px_-4px_rgba(24,24,27,0.06),0_2px_6px_rgba(24,24,27,0.03)]">
         <div className="text-center max-w-xl mx-auto mb-10">
           <span className="text-[11px] font-['JetBrains_Mono'] uppercase tracking-[0.25em] text-[#635F59] block mb-2">
-            {t.stats_tag}
+            {builderConfig?.badge || t.stats_tag}
           </span>
           <h3 className="font-['Playfair_Display',Georgia,serif] text-2xl md:text-3xl text-[#141312] font-normal">
-            {t.stats_title}
+            {builderConfig?.title || t.stats_title}
           </h3>
         </div>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-6 md:gap-8 divide-y md:divide-y-0 md:divide-x divide-[#E5DFD5]/70">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 sm:gap-6 md:gap-0 md:divide-x divide-[#E5DFD5]/70">
           {statsList.map((st: any, idx: number) => (
-            <div key={st.id || idx} className={`${idx > 0 ? 'pt-4 md:pt-0 md:px-4' : 'text-center'} text-center`}>
+            <div
+              key={st.id || idx}
+              className="p-3.5 sm:p-4 rounded-2xl bg-[#FAF9F6]/70 border border-[#E5DFD5]/60 md:p-0 md:rounded-none md:bg-transparent md:border-0 md:px-4 text-center"
+            >
               <div className="font-['Playfair_Display',Georgia,serif] text-3xl md:text-4xl text-[#141312] tracking-tight">
                 {st.value}
               </div>

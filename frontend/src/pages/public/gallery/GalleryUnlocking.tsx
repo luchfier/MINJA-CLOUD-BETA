@@ -2,7 +2,7 @@
 // Tampilan Animasi Pembuka Galeri Foto Interaktif (Zero Input Flash & Smooth Reveal)
 // Dirancang elegan dengan Framer Motion: Polaroid Card Fan-out, Shimmering Aperture, & Monospace Session Badge
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Sparkles, Camera, CheckCircle2, Image as ImageIcon } from 'lucide-react';
 
@@ -16,15 +16,17 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
   onAnimationComplete,
 }) => {
   const [progress, setProgress] = useState(15);
+  const onCompleteRef = useRef(onAnimationComplete);
+  onCompleteRef.current = onAnimationComplete;
 
   useEffect(() => {
-    // Progres bar halus 15% -> 100% dalam durasi ~1.2 detik
+    // Progres bar halus 15% -> 100% dalam durasi ~1.2 detik (stabil tanpa restart saat parent re-render)
     const timer1 = setTimeout(() => setProgress(55), 250);
     const timer2 = setTimeout(() => setProgress(88), 650);
     const timer3 = setTimeout(() => setProgress(100), 1050);
 
     const finishTimer = setTimeout(() => {
-      onAnimationComplete?.();
+      onCompleteRef.current?.();
     }, 1300);
 
     return () => {
@@ -33,7 +35,7 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
       clearTimeout(timer3);
       clearTimeout(finishTimer);
     };
-  }, [onAnimationComplete]);
+  }, []);
 
   const formattedCode = sessionCode ? `#${sessionCode.replace(/^#+/, '')}` : '#SESI';
 
@@ -46,9 +48,9 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
           initial={{ opacity: 0, scale: 0.8, rotate: 0, x: 0 }}
           animate={{ opacity: 0.85, scale: 0.95, rotate: -14, x: -38, y: -4 }}
           transition={{ type: 'spring', stiffness: 220, damping: 18, delay: 0.15 }}
-          className="absolute w-22 h-28 bg-white rounded-2xl shadow-md border border-zinc-200/90 p-2 flex flex-col justify-between"
+          className="absolute w-[88px] h-28 bg-white rounded-2xl shadow-md border border-zinc-200/90 p-2 flex flex-col justify-between"
         >
-          <div className="w-full h-18 bg-gradient-to-tr from-[#ede9fe] to-[#f4f2fd] rounded-xl flex items-center justify-center">
+          <div className="w-full h-[72px] bg-gradient-to-tr from-[#ede9fe] to-[#f4f2fd] rounded-xl flex items-center justify-center">
             <ImageIcon className="w-5 h-5 text-[#818cf8]" />
           </div>
           <div className="w-8 h-1 bg-zinc-200 rounded-full mx-auto mb-0.5" />
@@ -59,9 +61,9 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
           initial={{ opacity: 0, scale: 0.8, rotate: 0, x: 0 }}
           animate={{ opacity: 0.85, scale: 0.95, rotate: 14, x: 38, y: -4 }}
           transition={{ type: 'spring', stiffness: 220, damping: 18, delay: 0.2 }}
-          className="absolute w-22 h-28 bg-white rounded-2xl shadow-md border border-zinc-200/90 p-2 flex flex-col justify-between"
+          className="absolute w-[88px] h-28 bg-white rounded-2xl shadow-md border border-zinc-200/90 p-2 flex flex-col justify-between"
         >
-          <div className="w-full h-18 bg-gradient-to-tr from-[#fce7f3] to-[#fdf4ff] rounded-xl flex items-center justify-center">
+          <div className="w-full h-[72px] bg-gradient-to-tr from-[#fce7f3] to-[#fdf4ff] rounded-xl flex items-center justify-center">
             <Sparkles className="w-5 h-5 text-[#f472b6]" />
           </div>
           <div className="w-8 h-1 bg-zinc-200 rounded-full mx-auto mb-0.5" />
@@ -72,9 +74,9 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
           initial={{ opacity: 0, scale: 0.7, y: 20 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           transition={{ type: 'spring', stiffness: 260, damping: 20 }}
-          className="relative z-10 w-26 h-32 bg-white rounded-2xl shadow-xl border-2 border-indigo-100 p-2.5 flex flex-col justify-between"
+          className="relative z-10 w-[104px] h-32 bg-white rounded-2xl shadow-xl border-2 border-indigo-100 p-2.5 flex flex-col justify-between"
         >
-          <div className="w-full h-22 bg-gradient-to-br from-[#4648d4] to-[#6366f1] rounded-xl flex items-center justify-center relative overflow-hidden shadow-inner">
+          <div className="w-full h-[88px] bg-gradient-to-br from-[#4648d4] to-[#6366f1] rounded-xl flex items-center justify-center relative overflow-hidden shadow-inner">
             <motion.div
               animate={{ rotate: 360 }}
               transition={{ repeat: Infinity, duration: 8, ease: 'linear' }}
@@ -102,7 +104,7 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ delay: 0.25 }}
-        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#f4f2fd] border border-[#e1e0ff] mb-3 shadow-xs"
+        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#f4f2fd] border border-[#e1e0ff] mb-3 shadow-sm"
       >
         <CheckCircle2 className="w-3.5 h-3.5 text-[#4648d4]" />
         <span className="text-[12px] font-bold text-[#4648d4] font-['JetBrains_Mono']">

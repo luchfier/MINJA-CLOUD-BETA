@@ -14,9 +14,10 @@ import {
   Edit,
   Loader2,
   Check,
-  QrCode,
 } from 'lucide-react';
 import { cloudApi } from '../../../services/cloudApi';
+import { ThermalReceiptDocument } from '../../../components/common/ThermalReceiptDocument';
+import { printThermalReceiptElement } from '../../../utils/thermalPrint';
 import type { PartnerItem, OperatorItem, KioskItem } from '../../../types/api';
 
 export interface ThermalReceiptSettingsTabProps {
@@ -71,7 +72,9 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
   const [receiptShowWatermark, setReceiptShowWatermark] = useState(true);
 
   const [isSavingReceipt, setIsSavingReceipt] = useState(false);
+  const [isPrintingTest, setIsPrintingTest] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const simulatorPrintRef = useRef<HTMLDivElement | null>(null);
 
   // Sync initial values from partnerInfo
   useEffect(() => {
@@ -115,6 +118,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
   // Handle Logo Upload
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     if (file.size > 2 * 1024 * 1024) {
@@ -149,7 +153,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
           const dataUrl = canvas.toDataURL('image/png');
           setReceiptLogo(dataUrl);
           setReceiptShowLogo(true);
-          showNotification('Logo struk berhasil diunggah!');
+          showNotification('Logo dimuat ke pratinjau. Klik "Simpan Desain Struk" untuk menyimpan permanen.');
         }
       };
       img.src = event.target?.result as string;
@@ -188,21 +192,21 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
     showNotification('Desain struk dikembalikan ke pengaturan standar bawaan.');
   };
 
-  const renderDivider = () => {
-    if (receiptDividerStyle === 'dotted') {
-      return <div className="my-2 border-b border-dotted border-slate-400" />;
-    }
-    if (receiptDividerStyle === 'solid') {
-      return <div className="my-2 border-b border-slate-900" />;
-    }
-    if (receiptDividerStyle === 'stars') {
-      return (
-        <div className="my-2 text-center text-[10px] tracking-widest text-slate-500 select-none overflow-hidden leading-none">
-          * * * * * * * * * * *
-        </div>
+  const handleTestThermalPrint = async () => {
+    if (isPrintingTest) return;
+    setIsPrintingTest(true);
+    try {
+      const res = await printThermalReceiptElement(
+        simulatorPrintRef.current,
+        receiptPaperWidth,
+        `Test Struk Thermal ${receiptPaperWidth}mm - Minja`
       );
+      if (!res.ok) {
+        showNotification(undefined, res.error || 'Gagal mencetak pratinjau struk.');
+      }
+    } finally {
+      setIsPrintingTest(false);
     }
-    return <div className="my-2 border-b border-dashed border-slate-400" />;
   };
 
   const handleSaveReceiptSettings = async (e: React.FormEvent) => {
@@ -345,7 +349,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                 type="file"
                 ref={logoInputRef}
                 onChange={handleLogoUpload}
-                accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                accept="image/png,image/jpeg,image/webp"
                 className="hidden"
               />
 
@@ -763,194 +767,72 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
             </div>
             <button
               type="button"
-              onClick={() => window.print()}
-              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold flex items-center gap-1.5 border border-slate-700"
+              disabled={isPrintingTest}
+              onClick={handleTestThermalPrint}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold flex items-center gap-1.5 border border-slate-700 disabled:opacity-60 cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Cetak Test</span>
+              <span>{isPrintingTest ? 'Menyiapkan...' : 'Cetak Test'}</span>
             </button>
           </div>
 
           {/* Paper Body Preview */}
-          <div
-            className={`mx-auto bg-white text-slate-950 p-6 rounded-lg shadow-2xl font-mono text-xs border border-slate-300 select-none transition-all duration-300 ${
-              receiptPaperWidth === 58 ? 'max-w-[280px]' : 'max-w-[360px]'
-            }`}
-            style={{
-              filter: 'drop-shadow(0 20px 30px rgba(0, 0, 0, 0.45))',
+          <ThermalReceiptDocument
+            ref={simulatorPrintRef}
+            paperWidth={receiptPaperWidth}
+            withDropShadow
+            config={{
+              logoUrl: receiptLogo,
+              logoSize: receiptLogoSize,
+              tagline: receiptTaglineInput,
+              dividerStyle: receiptDividerStyle,
+              showLogo: receiptShowLogo,
+              showHeader: receiptShowHeader,
+              showTagline: receiptShowTagline,
+              showBranch: receiptShowBranch,
+              showAddress: receiptShowAddress,
+              showPhone: receiptShowPhone,
+              showSocial: receiptShowSocial,
+              showOrderId: receiptShowOrderId,
+              showDateTime: receiptShowDateTime,
+              showCashier: receiptShowCashier,
+              showKiosk: receiptShowKiosk,
+              showNote: receiptShowNote,
+              showItems: receiptShowItems,
+              showPayment: receiptShowPayment,
+              showPassBox: receiptShowPassBox,
+              showQr: receiptShowQr,
+              showFooter: receiptShowFooter,
+              showPolicy: receiptShowPolicy,
+              showWatermark: receiptShowWatermark,
             }}
-          >
-            {/* Top Logo if Enabled */}
-            {receiptShowLogo && receiptLogo && (
-              <div className="text-center pb-2">
-                <img
-                  src={receiptLogo}
-                  alt="Logo Struk"
-                  className="mx-auto filter grayscale contrast-200"
-                  style={{
-                    maxWidth:
-                      receiptLogoSize === 'small' ? '70px' : receiptLogoSize === 'large' ? '150px' : '100px',
-                    maxHeight: '70px',
-                    objectFit: 'contain',
-                  }}
-                />
-              </div>
-            )}
-
-            {/* Paper Header / Store Brand */}
-            <div className="text-center pb-2">
-              {receiptShowHeader && (
-                <p className="font-black text-sm uppercase tracking-wider">
-                  {receiptHeaderInput || 'MINJA PHOTOBOOTH'}
-                </p>
-              )}
-              {receiptShowTagline && receiptTaglineInput && (
-                <p className="text-[10px] text-slate-600 italic mt-0.5">{receiptTaglineInput}</p>
-              )}
-              {receiptShowBranch && (
-                <p className="text-[10px] text-slate-700 font-bold mt-0.5">
-                  {partnerInfo?.name || 'Cabang Resmi Mitra'}
-                </p>
-              )}
-              {receiptShowAddress && receiptAddressInput && (
-                <p className="text-[9px] text-slate-600 mt-0.5 leading-tight">{receiptAddressInput}</p>
-              )}
-              {receiptShowPhone && partnerPhoneInput && (
-                <p className="text-[9px] text-slate-600 mt-0.5">WA: {partnerPhoneInput}</p>
-              )}
-              {receiptShowSocial && receiptSocialInput && (
-                <p className="text-[9px] text-slate-600">IG/Web: {receiptSocialInput}</p>
-              )}
-            </div>
-
-            {/* Divider 1 */}
-            {renderDivider()}
-
-            {/* Transaction metadata */}
-            <div className="space-y-1 text-[10px]">
-              {receiptShowOrderId && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">NO. SESI:</span>
-                  <span className="font-bold">MJA-20261031-0001</span>
-                </div>
-              )}
-              {receiptShowDateTime && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">WAKTU:</span>
-                  <span>{new Date().toLocaleDateString('id-ID')} 15:30</span>
-                </div>
-              )}
-              {receiptShowCashier && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">KASIR:</span>
-                  <span>{myOperators[0]?.name || 'Petugas Kasir Shift'}</span>
-                </div>
-              )}
-              {receiptShowKiosk && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">BOOTH:</span>
-                  <span>
-                    [{myKiosks[0]?.code || 'MJA-01'}] {myKiosks[0]?.name || 'Booth Utama'}
-                  </span>
-                </div>
-              )}
-              {receiptShowNote && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">CATATAN:</span>
-                  <span className="text-slate-800">Meja 03 / Pelanggan</span>
-                </div>
-              )}
-            </div>
-
-            {/* Divider 2 */}
-            {receiptShowItems && renderDivider()}
-
-            {/* Items list */}
-            {receiptShowItems && (
-              <div className="space-y-1 text-[11px]">
-                <div className="flex justify-between font-bold">
-                  <span>1x Sesi Foto Bestie</span>
-                  <span>Rp 45.000</span>
-                </div>
-                <div className="flex justify-between text-slate-600 text-[10px]">
-                  <span>+ 1 Lembar Cetak Ekstra</span>
-                  <span>Rp 15.000</span>
-                </div>
-                <div className="flex justify-between text-emerald-700 text-[10px]">
-                  <span>Diskon Voucher Promo</span>
-                  <span>-Rp 5.000</span>
-                </div>
-              </div>
-            )}
-
-            {/* Divider 3 */}
-            {receiptShowPayment && renderDivider()}
-
-            {/* Total calculation */}
-            {receiptShowPayment && (
-              <div className="space-y-1 text-[11px]">
-                <div className="flex justify-between font-black text-sm">
-                  <span>TOTAL BAYAR</span>
-                  <span>Rp 55.000</span>
-                </div>
-                <div className="flex justify-between text-slate-600 text-[10px]">
-                  <span>METODE:</span>
-                  <span>TUNAI (KASIR)</span>
-                </div>
-                <div className="flex justify-between text-slate-600 text-[10px]">
-                  <span>UANG TUNAI:</span>
-                  <span>Rp 60.000</span>
-                </div>
-                <div className="flex justify-between text-slate-600 text-[10px]">
-                  <span>KEMBALIAN:</span>
-                  <span>Rp 5.000</span>
-                </div>
-              </div>
-            )}
-
-            {/* Cash Pass Highlight Box */}
-            {receiptShowPassBox && (
-              <div className="my-3 p-2.5 bg-slate-100 border border-dashed border-slate-400 rounded text-center">
-                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider block">
-                  KODE SESI TUNAI (KETIK DI LAYAR BOOTH)
-                </span>
-                <div className="text-2xl font-black tracking-widest text-slate-900 mt-1 font-mono">
-                  PASS-8921
-                </div>
-                <span className="text-[8px] text-slate-500 mt-0.5 block">Masa aktif: 24 Jam</span>
-              </div>
-            )}
-
-            {/* QR Code Validation */}
-            {receiptShowQr && (
-              <div className="my-2 p-2 text-center border-t border-b border-dashed border-slate-300">
-                <div className="w-14 h-14 bg-slate-900 text-white mx-auto flex items-center justify-center rounded">
-                  <QrCode className="w-10 h-10" />
-                </div>
-                <span className="text-[8px] text-slate-400 mt-1 block">Scan untuk Verifikasi Transaksi</span>
-              </div>
-            )}
-
-            {/* Divider 4 */}
-            {renderDivider()}
-
-            {/* Footer message & Policy */}
-            <div className="text-center pt-1 text-[10px] text-slate-600 leading-tight space-y-1">
-              {receiptShowFooter && (
-                <p className="whitespace-pre-line">
-                  {receiptFooterInput || 'Terima kasih atas kunjungan Anda!'}
-                </p>
-              )}
-              {receiptShowPolicy && receiptPolicyInput && (
-                <p className="text-[8px] text-slate-500 italic mt-1 pt-1 border-t border-dotted border-slate-300 leading-tight">
-                  {receiptPolicyInput}
-                </p>
-              )}
-              {receiptShowWatermark && (
-                <p className="pt-2 text-[8px] text-slate-400 font-mono">MinjaPhotobooth Enterprise Kiosk V2</p>
-              )}
-            </div>
-          </div>
+            store={{
+              header: receiptHeaderInput || 'MINJA PHOTOBOOTH',
+              branchName: partnerInfo?.name || 'Cabang Resmi Mitra',
+              address: receiptAddressInput,
+              phone: partnerPhoneInput,
+              social: receiptSocialInput,
+              footer: receiptFooterInput || 'Terima kasih telah berfoto bersama kami! Tag foto seru kamu di Instagram.',
+              policy: receiptPolicyInput,
+            }}
+            transaction={{
+              orderLabel: 'NO. TIKET:',
+              ticketCode: 'PASS-8921',
+              createdAtText: `${new Date().toLocaleDateString('id-ID')} 15:30`,
+              cashierName: myOperators[0]?.name || 'Petugas Kasir Shift',
+              kioskLabel: `[${myKiosks[0]?.code || 'MJA-01'}] ${myKiosks[0]?.name || 'Booth Utama'}`,
+              note: 'Meja 03 / Pelanggan',
+              items: [
+                { label: 'Sesi Foto (Tunai Kasir)', amountText: 'Rp 35.000', tone: 'primary' },
+                { label: '+ 1 Lembar Cetak Ekstra', amountText: 'Rp 15.000', tone: 'muted' },
+              ],
+              totalText: 'Rp 50.000',
+              paymentMethodText: 'TUNAI (KASIR)',
+              passCode: 'PASS-8921',
+              passValidityText: 'Masa aktif: 24 Jam',
+              qrValue: 'PASS-8921',
+            }}
+          />
         </div>
       </div>
     </div>

@@ -11,11 +11,11 @@ import fastifyStatic from '@fastify/static';
 import { PrismaClient } from '@prisma/client';
 import { loadEnv } from './config/env.js';
 import { globalErrorHandler } from './middleware/error.middleware.js';
+import { clearAllRateLimitTimers } from './middleware/rateLimit.middleware.js';
 import { humanLogger } from './utils/humanLogger.js';
 
 // Import All Routes
 import { adminAuthRoutes } from './routes/admin-auth.routes.js';
-import { packageRoutes } from './routes/package.routes.js';
 import { sessionRoutes } from './routes/session.routes.js';
 import { paymentRoutes } from './routes/payment.routes.js';
 import { systemRoutes } from './routes/system.routes.js';
@@ -26,6 +26,7 @@ import { ownerRoutes } from './routes/owner.routes.js';
 import { kioskRoutes } from './routes/kiosk.routes.js';
 import { partnerRoutes } from './routes/partner.routes.js';
 import { operatorRoutes } from './routes/operator.routes.js';
+import { DeliveryService } from './services/delivery.service.js';
 
 // Extend Fastify types
 declare module 'fastify' {
@@ -38,7 +39,8 @@ export async function buildCloudApp() {
   const env = loadEnv();
 
   const app = Fastify({
-    bodyLimit: 50 * 1024 * 1024,
+    bodyLimit: 4 * 1024 * 1024, // 4 MB cap (mencegah disk-fill DoS pada API metadata Cloud)
+    trustProxy: ['127.0.0.1', '::1'], // Hanya percaya X-Forwarded-For dari reverse proxy lokal (Nginx)
     logger: false,
   });
 
@@ -77,7 +79,42 @@ export async function buildCloudApp() {
     }
   });
 
+  let galleryCleanupTimer: NodeJS.Timeout | null = null;
+  let galleryStartupCleanupTimer: NodeJS.Timeout | null = null;
+  if (env.NODE_ENV !== 'test') {
+    const cleanupDeliveryService = new DeliveryService(prisma);
+    const runCleanup = () => {
+      cleanupDeliveryService
+        .cleanupAllExpiredGalleries(50, 10)
+        .then((res) => {
+          if (res.expiredCount > 0 || res.r2DeletedObjects > 0) {
+            humanLogger.info(
+              'CLEANUP',
+              `Pembersihan galeri 48 jam selesai: ${res.expiredCount} galeri, ${res.r2DeletedObjects} file R2 dihapus.`
+            );
+          }
+        })
+        .catch(() => {});
+    };
+
+    // Jalankan pembersihan awal 30 detik setelah startup + berkala setiap 3 jam (drain hingga 500 galeri/siklus)
+    galleryStartupCleanupTimer = setTimeout(runCleanup, 30 * 1000);
+    if (galleryStartupCleanupTimer.unref) galleryStartupCleanupTimer.unref();
+
+    galleryCleanupTimer = setInterval(runCleanup, 3 * 3600 * 1000);
+    if (galleryCleanupTimer.unref) galleryCleanupTimer.unref();
+  }
+
   app.addHook('onClose', async () => {
+    if (galleryStartupCleanupTimer) {
+      clearTimeout(galleryStartupCleanupTimer);
+      galleryStartupCleanupTimer = null;
+    }
+    if (galleryCleanupTimer) {
+      clearInterval(galleryCleanupTimer);
+      galleryCleanupTimer = null;
+    }
+    clearAllRateLimitTimers();
     try {
       await prisma.$disconnect();
     } catch {
@@ -92,8 +129,28 @@ export async function buildCloudApp() {
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   });
 
+  const allowedDomains = new Set([
+    'https://minja.my.id',
+    'https://www.minja.my.id',
+    'https://rich.minja.my.id',
+    'https://gallery.minja.my.id',
+    ...(process.env['CORS_ALLOWED_ORIGINS'] || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ]);
+
   await app.register(cors, {
-    origin: true,
+    origin: (origin, cb) => {
+      // Klien non-browser (Electron kiosk, SSR, Vitest) tidak mengirim Origin
+      if (!origin) return cb(null, true);
+      if (allowedDomains.has(origin)) return cb(null, true);
+      // Izinkan localhost/127.0.0.1 HANYA di luar production
+      if (env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+        return cb(null, true);
+      }
+      return cb(new Error('Origin tidak diizinkan oleh kebijakan CORS Minja Cloud'), false);
+    },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Booth-Key', 'X-Cloud-Key'],
     credentials: true,
@@ -125,6 +182,9 @@ export async function buildCloudApp() {
     setHeaders: (res: any, pathName: string) => {
       res.header('Access-Control-Allow-Origin', '*');
       res.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      // Sandbox ketat agar file di /storage/ tidak pernah bisa mengeksekusi script same-origin
+      res.header('X-Content-Type-Options', 'nosniff');
+      res.header('Content-Security-Policy', "default-src 'none'; sandbox");
       if (typeof pathName === 'string' && pathName.endsWith('.html')) {
         res.header('Cache-Control', 'no-cache, no-store, must-revalidate');
       } else {
@@ -135,7 +195,6 @@ export async function buildCloudApp() {
 
   // Register All Route Modules
   await app.register(adminAuthRoutes);
-  await app.register(packageRoutes);
   await app.register(sessionRoutes);
   await app.register(paymentRoutes);
   await app.register(systemRoutes);
@@ -156,10 +215,15 @@ export async function buildCloudApp() {
       decorateReply: false,
     });
 
-    // Fallback GET / for Single Page Application
+    // Fallback GET / for Single Page Application (jangan tangkap route /api atau /storage)
     app.setNotFoundHandler((request, reply) => {
       const accept = request.headers.accept || '';
-      if (accept.includes('text/html')) {
+      const isApiOrStorage =
+        request.url.startsWith('/api/') ||
+        request.url === '/api' ||
+        request.url.startsWith('/storage/') ||
+        request.url === '/storage';
+      if (!isApiOrStorage && accept.includes('text/html')) {
         return reply.sendFile('index.html', frontendDist);
       }
       reply.status(404).send({

@@ -14,6 +14,8 @@ interface LandingNavbarProps {
   t: LandingTranslations;
   whatsappUrl: string;
   galleryUrl: string;
+  brandName?: string | null;
+  logoUrl?: string | null;
 }
 
 export const LandingNavbar: React.FC<LandingNavbarProps> = ({
@@ -22,18 +24,42 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
   lang,
   onToggleLang,
   t,
+  whatsappUrl,
   galleryUrl,
+  brandName,
+  logoUrl,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
+
+  const normalizedBrand = (brandName || '').trim();
+  const displayBrand =
+    !normalizedBrand || /^minja\s*photobooth$/i.test(normalizedBrand)
+      ? 'MINJA'
+      : normalizedBrand;
+  const activeLogoSrc = (logoUrl || '').trim() || '/icons/minja-icon.png';
 
   useEffect(() => {
     const handleScroll = () => {
       setIsScrolled(window.scrollY > 20);
     };
-    window.addEventListener('scroll', handleScroll);
+    window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   const handleLinkClick = (view: LandingView) => {
     onNavigate(view);
@@ -53,12 +79,19 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             className="flex items-center gap-3 group shrink-0 text-left cursor-pointer transition-transform hover:opacity-90 active:scale-[0.98]"
           >
             <div className="w-8 h-8 flex items-center justify-center shrink-0">
-              <img src="/icons/minja-icon.png" alt="Minja Icon" className="w-full h-full object-contain" />
+              <img
+                src={activeLogoSrc}
+                alt={displayBrand}
+                onError={(e) => {
+                  e.currentTarget.src = '/icons/minja-icon.png';
+                }}
+                className="w-full h-full object-contain rounded-lg"
+              />
             </div>
             <div className="flex flex-col">
               <div className="flex items-center gap-1.5">
                 <span className="font-['Playfair_Display',Georgia,serif] tracking-[0.16em] text-sm font-semibold uppercase text-[#141312]">
-                  MINJA
+                  {displayBrand}
                 </span>
                 <span className="w-1.5 h-1.5 rounded-full bg-[#3A7D5C]"></span>
               </div>
@@ -73,7 +106,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             <button
               onClick={() => handleLinkClick('about')}
               className={`px-3.5 py-1.5 rounded-full transition-all cursor-pointer font-medium ${currentView === 'about'
-                  ? 'bg-[#141312] text-[#FAF9F6] font-semibold shadow-xs'
+                  ? 'bg-[#141312] text-[#FAF9F6] font-semibold shadow-sm'
                   : 'text-[#635F59] hover:text-[#141312] hover:bg-[#F5F3EE]'
                 }`}
             >
@@ -82,7 +115,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             <button
               onClick={() => handleLinkClick('rent')}
               className={`px-3.5 py-1.5 rounded-full transition-all cursor-pointer font-medium ${currentView === 'rent'
-                  ? 'bg-[#141312] text-[#FAF9F6] font-semibold shadow-xs'
+                  ? 'bg-[#141312] text-[#FAF9F6] font-semibold shadow-sm'
                   : 'text-[#635F59] hover:text-[#141312] hover:bg-[#F5F3EE]'
                 }`}
             >
@@ -91,7 +124,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             <button
               onClick={() => handleLinkClick('partner')}
               className={`px-3.5 py-1.5 rounded-full transition-all cursor-pointer font-medium ${currentView === 'partner'
-                  ? 'bg-[#141312] text-[#FAF9F6] font-semibold shadow-xs'
+                  ? 'bg-[#141312] text-[#FAF9F6] font-semibold shadow-sm'
                   : 'text-[#635F59] hover:text-[#141312] hover:bg-[#F5F3EE]'
                 }`}
             >
@@ -151,15 +184,30 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
 
       {/* Mobile Nav Drawer Modal */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 bg-[#141312]/40 backdrop-blur-sm pointer-events-auto transition-opacity animate-in fade-in duration-200">
-          <div className="absolute top-4 left-4 right-4 bg-[#FAF9F6] border border-[#E5DFD5] rounded-3xl p-6 shadow-2xl space-y-6">
+        <div
+          className="fixed inset-0 z-50 bg-[#141312]/40 backdrop-blur-sm pointer-events-auto transition-opacity animate-in fade-in duration-200"
+          onClick={() => setMobileMenuOpen(false)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="absolute top-4 left-4 right-4 bg-[#FAF9F6] border border-[#E5DFD5] rounded-3xl p-6 shadow-2xl space-y-6"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-[#E5DFD5]/70 pb-4">
               <div className="flex items-center gap-2.5">
                 <div className="w-7 h-7 flex items-center justify-center shrink-0">
-                  <img src="/icons/minja-icon.png" alt="Minja Icon" className="w-full h-full object-contain" />
+                  <img
+                    src={activeLogoSrc}
+                    alt={displayBrand}
+                    onError={(e) => {
+                      e.currentTarget.src = '/icons/minja-icon.png';
+                    }}
+                    className="w-full h-full object-contain rounded-md"
+                  />
                 </div>
                 <span className="font-['Playfair_Display',Georgia,serif] tracking-[0.16em] text-sm font-semibold uppercase text-[#141312]">
-                  MINJA
+                  {displayBrand}
                 </span>
               </div>
               <button
@@ -232,7 +280,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
               </button>
             </nav>
 
-            <div className="pt-2">
+            <div className="pt-2 space-y-2.5">
               <a
                 className="flex items-center justify-center gap-2 h-11 w-full rounded-full text-white text-[13px] font-medium shadow-[0_4px_16px_rgba(30,58,95,0.35)] active:translate-y-0.5 transition-all bg-[#1F2022]"
                 href={galleryUrl}
@@ -240,6 +288,15 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
                 <span className="material-symbols-outlined text-[18px]">photo_library</span>
                 <span>{t.chat_admin_btn}</span>
                 <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
+              </a>
+              <a
+                className="flex items-center justify-center gap-2 h-11 w-full rounded-full text-[#141312] text-[13px] font-semibold bg-[#F5F3EE] hover:bg-[#E5DFD5] border border-[#E5DFD5] active:translate-y-0.5 transition-all"
+                href={whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span className="material-symbols-outlined text-[18px] text-[#3A7D5C]">chat</span>
+                <span>{t.hero_cta_primary}</span>
               </a>
             </div>
           </div>

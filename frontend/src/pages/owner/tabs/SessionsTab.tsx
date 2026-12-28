@@ -2,8 +2,9 @@
 // TAB FEED SESI FOTO PELANGGAN REAL-TIME SELURUH JARINGAN
 
 import React from 'react';
-import { Cloud, Mail } from 'lucide-react';
+import { Cloud, Mail, Copy, ExternalLink } from 'lucide-react';
 import { NetworkSessionItem } from '../../../types/api';
+import { buildGalleryShareUrl } from '../../../utils/galleryUrl';
 
 export interface SessionsTabProps {
   networkSessions: NetworkSessionItem[];
@@ -17,6 +18,7 @@ export interface SessionsTabProps {
   setSessionPage: React.Dispatch<React.SetStateAction<number>>;
   sessionTotalPages: number;
   onResendEmail: (session: { id: string; code: string; email?: string }) => void;
+  onCopyGalleryLink?: (url: string, code: string) => void;
 }
 
 export const SessionsTab: React.FC<SessionsTabProps> = ({
@@ -31,6 +33,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
   setSessionPage,
   sessionTotalPages,
   onResendEmail,
+  onCopyGalleryLink,
 }) => {
   return (
     <div className="space-y-4 sm:space-y-6 animate-fade-in">
@@ -57,12 +60,18 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
             type="text"
             placeholder="Cari kode sesi / nama booth..."
             value={sessionSearch}
-            onChange={(e) => setSessionSearch(e.target.value)}
+            onChange={(e) => {
+              setSessionSearch(e.target.value);
+              setSessionPage(1);
+            }}
             className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-full sm:w-auto"
           />
           <select
             value={sessionStatus}
-            onChange={(e) => setSessionStatus(e.target.value)}
+            onChange={(e) => {
+              setSessionStatus(e.target.value);
+              setSessionPage(1);
+            }}
             className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 w-full sm:w-auto"
           >
             <option value="ALL">Semua Status</option>
@@ -141,7 +150,13 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                 <div>
                   <span className="text-[10px] text-slate-400 block">Waktu Sesi</span>
                   <span className="font-mono text-slate-300 mt-0.5 block">
-                    {new Date(s.createdAt).toLocaleTimeString('id-ID')} WIB
+                    {new Date(s.createdAt).toLocaleString('id-ID', {
+                      day: 'numeric',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}{' '}
+                    WIB
                   </span>
                 </div>
               </div>
@@ -158,7 +173,35 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                   )}
                 </div>
 
-                <div className="flex items-center gap-2 w-full sm:w-auto">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  {s.galleryToken ? (
+                    <>
+                      <button
+                        onClick={() => {
+                          const url = buildGalleryShareUrl(s.id, s.galleryToken);
+                          onCopyGalleryLink?.(url, s.sessionCode);
+                        }}
+                        className="py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 text-xs font-bold flex items-center gap-1 border border-slate-700 cursor-pointer"
+                        title="Salin Link Galeri 48 Jam"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Salin Galeri</span>
+                      </button>
+                      <a
+                        href={buildGalleryShareUrl(s.id, s.galleryToken)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="py-1.5 px-3 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 text-xs font-bold flex items-center gap-1 border border-indigo-500/30"
+                        title="Buka Galeri 48 Jam di Tab Baru"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Buka Galeri</span>
+                      </a>
+                    </>
+                  ) : (
+                    <span className="text-[11px] text-slate-500 px-2">Galeri belum tersedia</span>
+                  )}
+
                   <button
                     onClick={() =>
                       onResendEmail({
@@ -167,7 +210,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                         email: s.emailDelivery?.email || '',
                       })
                     }
-                    className="w-full sm:w-auto py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-indigo-300 text-xs font-bold flex items-center justify-center gap-1 border border-slate-700 cursor-pointer"
+                    className="py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-bold flex items-center justify-center gap-1 border border-slate-700 cursor-pointer"
                   >
                     <Mail className="w-3.5 h-3.5" />
                     <span>Kirim Ulang Email</span>

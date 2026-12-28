@@ -8,7 +8,17 @@ import { hashPin, verifyPin, signCustomToken, calculateGraduatedLockout } from '
 import { humanLogger } from '../utils/humanLogger.js';
 import { formatSessionCode } from '../utils/session.util.js';
 import { AccessCodeService } from './accessCode.service.js';
-import { persistBrandingFile } from './settings.service.js';
+import { emailService } from './email.service.js';
+import { getEnv } from '../config/env.js';
+import { persistBrandingFile, cleanupOldBrandingFile } from './settings.service.js';
+import { withNewPaperEpoch } from '../utils/kioskConfig.util.js';
+import { queueRemoteCommand } from '../utils/remoteCommandQueue.util.js';
+import { logAuditEvent } from './audit.service.js';
+import {
+  invalidateBoothAuthCache,
+  invalidatePartnerAuthCache,
+  invalidateOperatorAuthCache,
+} from '../middleware/auth.middleware.js';
 
 export interface CreatePartnerInput {
   name: string;
@@ -52,84 +62,9 @@ export interface UpdateOperatorInput {
  * Menghitung rentang tanggal presisi berbasis Waktu Indonesia Barat (WIB / UTC+7).
  * Berfungsi stabil di server mana pun (UTC VPS, Cloud, Local).
  */
-export function calculateWibDateRange(
-  period: string = 'today',
-  customStartDate?: string,
-  customEndDate?: string
-): { rangeStart: Date; rangeEnd: Date; periodLabel: string } {
-  const wibNow = new Date(Date.now() + 7 * 3600 * 1000);
-  const y = wibNow.getUTCFullYear();
-  const m = wibNow.getUTCMonth();
-  const d = wibNow.getUTCDate();
-
-  // Helper untuk membuat Date UTC yang setara dengan jam WIB
-  const makeWibDate = (year: number, month: number, day: number, hours: number, minutes: number, seconds: number, ms: number) => {
-    return new Date(Date.UTC(year, month, day, hours, minutes, seconds, ms) - 7 * 3600 * 1000);
-  };
-
-  const startOfTodayWib = makeWibDate(y, m, d, 0, 0, 0, 0);
-  const endOfTodayWib = makeWibDate(y, m, d, 23, 59, 59, 999);
-
-  if (period === 'yesterday') {
-    return {
-      rangeStart: makeWibDate(y, m, d - 1, 0, 0, 0, 0),
-      rangeEnd: makeWibDate(y, m, d - 1, 23, 59, 59, 999),
-      periodLabel: 'Kemarin',
-    };
-  }
-
-  if (period === '7d') {
-    return {
-      rangeStart: makeWibDate(y, m, d - 6, 0, 0, 0, 0),
-      rangeEnd: endOfTodayWib,
-      periodLabel: '7 Hari Terakhir',
-    };
-  }
-
-  if (period === '30d') {
-    return {
-      rangeStart: makeWibDate(y, m, d - 29, 0, 0, 0, 0),
-      rangeEnd: endOfTodayWib,
-      periodLabel: '30 Hari Terakhir',
-    };
-  }
-
-  if (period === 'this_month') {
-    const monthName = startOfTodayWib.toLocaleDateString('id-ID', { month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
-    return {
-      rangeStart: makeWibDate(y, m, 1, 0, 0, 0, 0),
-      rangeEnd: endOfTodayWib,
-      periodLabel: `Bulan Ini (${monthName})`,
-    };
-  }
-
-  if (period === 'last_month') {
-    const lastMonthStart = makeWibDate(y, m - 1, 1, 0, 0, 0, 0);
-    const monthName = lastMonthStart.toLocaleDateString('id-ID', { month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
-    return {
-      rangeStart: lastMonthStart,
-      rangeEnd: makeWibDate(y, m, 0, 23, 59, 59, 999),
-      periodLabel: `Bulan Lalu (${monthName})`,
-    };
-  }
-
-  if (period === 'custom' && customStartDate && customEndDate) {
-    const [sy, sm, sd] = customStartDate.split('-').map(Number);
-    const [ey, em, ed] = customEndDate.split('-').map(Number);
-    return {
-      rangeStart: makeWibDate(sy, (sm || 1) - 1, sd || 1, 0, 0, 0, 0),
-      rangeEnd: makeWibDate(ey, (em || 1) - 1, ed || 1, 23, 59, 59, 999),
-      periodLabel: `${customStartDate} s/d ${customEndDate}`,
-    };
-  }
-
-  // Default: 'today'
-  return {
-    rangeStart: startOfTodayWib,
-    rangeEnd: endOfTodayWib,
-    periodLabel: 'Hari Ini',
-  };
-}
+import { calculateWibDateRange, formatWibDateYmd } from '../utils/date.util.js';
+import { escapeCsvCell } from '../utils/csv.util.js';
+export { calculateWibDateRange, formatWibDateYmd };
 
 export class PartnerService {
   constructor(private prisma: PrismaClient) { }
@@ -140,7 +75,22 @@ export class PartnerService {
   async listPartners() {
     const partners = await this.prisma.partner.findMany({
       orderBy: { createdAt: 'desc' },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        revenueSharePct: true,
+        receiptHeader: true,
+        receiptFooter: true,
+        receiptAddress: true,
+        receiptSocial: true,
+        receiptPolicy: true,
+        receiptPaperWidth: true,
+        receiptConfig: true,
+        isActive: true,
+        lastLoginAt: true,
+        createdAt: true,
         kiosks: {
           select: {
             id: true,
@@ -185,11 +135,15 @@ export class PartnerService {
   }
 
   /**
-   * Super Admin: Membuat partner baru
+   * Super Admin: Membuat partner baru + catat Audit Log PARTNER_CREATED
    */
-  async createPartner(input: CreatePartnerInput) {
+  async createPartner(
+    input: CreatePartnerInput,
+    meta?: { adminId?: string | null; ipAddress?: string | null }
+  ) {
+    const normalizedEmail = input.email.toLowerCase().trim();
     const existing = await this.prisma.partner.findUnique({
-      where: { email: input.email.toLowerCase().trim() },
+      where: { email: normalizedEmail },
     });
     if (existing) {
       throw new AppError(400, ErrorCode.CONFLICT, 'Email partner sudah terdaftar.');
@@ -199,11 +153,23 @@ export class PartnerService {
     const created = await this.prisma.partner.create({
       data: {
         name: input.name.trim(),
-        email: input.email.toLowerCase().trim(),
+        email: normalizedEmail,
         passwordHash,
-        phone: input.phone?.trim(),
+        phone: input.phone?.trim() || null,
         revenueSharePct: input.revenueSharePct ?? 70,
         isActive: true,
+      },
+    });
+
+    await logAuditEvent(this.prisma, {
+      action: 'PARTNER_CREATED',
+      adminId: meta?.adminId ?? null,
+      ipAddress: meta?.ipAddress ?? null,
+      details: {
+        partnerId: created.id,
+        name: created.name,
+        email: created.email,
+        revenueSharePct: created.revenueSharePct,
       },
     });
 
@@ -213,6 +179,7 @@ export class PartnerService {
       id: created.id,
       name: created.name,
       email: created.email,
+      phone: created.phone,
       revenueSharePct: created.revenueSharePct,
       isActive: created.isActive,
       createdAt: created.createdAt.toISOString(),
@@ -220,9 +187,14 @@ export class PartnerService {
   }
 
   /**
-   * Super Admin / Mitra: Memperbarui profil mitra (nama, kontak, struk thermal, bagi hasil)
+   * Super Admin / Mitra: Memperbarui profil mitra (nama, kontak, struk thermal; bidang admin hanya jika allowAdminFields=true)
    */
-  async updatePartner(partnerId: string, input: UpdatePartnerInput) {
+  async updatePartner(
+    partnerId: string,
+    input: UpdatePartnerInput,
+    options: { allowAdminFields?: boolean } = {}
+  ) {
+    const allowAdminFields = options.allowAdminFields === true;
     const partner = await this.prisma.partner.findUnique({ where: { id: partnerId } });
     if (!partner) {
       throw new AppError(404, ErrorCode.NOT_FOUND, 'Mitra tidak ditemukan.');
@@ -231,7 +203,7 @@ export class PartnerService {
     const data: any = {};
     if (input.name) data.name = input.name.trim();
     if (input.phone !== undefined) data.phone = input.phone?.trim() || null;
-    if (input.email) {
+    if (allowAdminFields && input.email) {
       const email = input.email.toLowerCase().trim();
       if (email !== partner.email) {
         const exist = await this.prisma.partner.findUnique({ where: { email } });
@@ -239,10 +211,10 @@ export class PartnerService {
         data.email = email;
       }
     }
-    if (input.password) {
+    if (allowAdminFields && input.password) {
       data.passwordHash = await hashPin(input.password);
     }
-    if (input.revenueSharePct !== undefined) {
+    if (allowAdminFields && input.revenueSharePct !== undefined) {
       data.revenueSharePct = input.revenueSharePct;
     }
     if (input.receiptHeader !== undefined) {
@@ -264,23 +236,30 @@ export class PartnerService {
       data.receiptPaperWidth = input.receiptPaperWidth;
     }
     if (input.receiptConfig !== undefined) {
+      const prevLogoUrl = (partner as any).receiptConfig?.logoUrl as string | null | undefined;
       if (input.receiptConfig && typeof input.receiptConfig === 'object') {
-        const cleanConfig = { ...input.receiptConfig };
-        // HARD GUARDRAIL: Jika logo dikirim Base64, simpan ke file fisik disk (/storage/branding/), JANGAN simpan di DB Supabase
-        if (cleanConfig.logoUrl && typeof cleanConfig.logoUrl === 'string' && cleanConfig.logoUrl.startsWith('data:image/')) {
+        const cleanConfig: Record<string, unknown> = { ...input.receiptConfig };
+        // HARD GUARDRAIL (Rule 8): Konversi logo raster ke file fisik; tolak SVG & larang simpan Base64 di Supabase
+        if (
+          cleanConfig.logoUrl &&
+          typeof cleanConfig.logoUrl === 'string' &&
+          cleanConfig.logoUrl.trim().toLowerCase().startsWith('data:')
+        ) {
           cleanConfig.logoUrl = (await persistBrandingFile(cleanConfig.logoUrl, 'receipt_logo')) || null;
         }
         for (const [k, v] of Object.entries(cleanConfig)) {
-          if (typeof v === 'string' && (v.startsWith('data:') || v.length > 2000)) {
+          if (typeof v === 'string' && (v.trim().toLowerCase().startsWith('data:') || v.length > 2000)) {
             delete cleanConfig[k];
           }
         }
         data.receiptConfig = cleanConfig;
+        await cleanupOldBrandingFile(prevLogoUrl, (cleanConfig.logoUrl as string | null) ?? null);
       } else {
         data.receiptConfig = input.receiptConfig;
+        await cleanupOldBrandingFile(prevLogoUrl, null);
       }
     }
-    if (input.isActive !== undefined) {
+    if (allowAdminFields && input.isActive !== undefined) {
       data.isActive = input.isActive;
     }
 
@@ -288,6 +267,10 @@ export class PartnerService {
       where: { id: partnerId },
       data,
     });
+
+    if (allowAdminFields && input.isActive !== undefined) {
+      invalidatePartnerAuthCache(partnerId);
+    }
 
     humanLogger.success('PARTNER', `Profil mitra diperbarui: [${updated.name}]`);
 
@@ -311,35 +294,85 @@ export class PartnerService {
   /**
    * Super Admin: Menghapus mitra franchise dan melepaskan seluruh booth terkait kembali ke Pusat
    */
-  async deletePartner(partnerId: string) {
+  async deletePartner(partnerId: string, meta?: { adminId?: string | null; ipAddress?: string | null }) {
     const partner = await this.prisma.partner.findUnique({ where: { id: partnerId } });
     if (!partner) {
       throw new AppError(404, ErrorCode.NOT_FOUND, 'Mitra tidak ditemukan.');
     }
 
+    const prevLogoUrl = (partner as any).receiptConfig?.logoUrl as string | null | undefined;
+    let deletedVouchersCount = 0;
+    let deletedOperatorsCount = 0;
+    let detachedKiosksCount = 0;
+    let deletedUnusedPassCount = 0;
+
     await this.prisma.$transaction(async (tx) => {
       // 1. Lepaskan seluruh kiosk/booth milik partner ini kembali ke Pusat Minja (partnerId = null)
-      await tx.kiosk.updateMany({
+      const kRes = await tx.kiosk.updateMany({
         where: { partnerId },
         data: { partnerId: null },
       });
+      detachedKiosksCount = kRes?.count ?? 0;
 
-      // 2. Hapus voucher milik partner
-      await tx.voucher.deleteMany({
+      // 2. Hapus AccessCode yang BELUM dipakai agar kode tunai partner nonaktif tidak bisa ditebus
+      if (tx.accessCode?.deleteMany) {
+        const acDel = await tx.accessCode.deleteMany({
+          where: {
+            OR: [{ partnerId }, { operator: { partnerId } }],
+            status: { not: 'USED' },
+            usedSessionId: null,
+          },
+        });
+        deletedUnusedPassCount = acDel?.count ?? 0;
+      }
+
+      // 3. Putuskan FK operatorId & partnerId pada AccessCode historis (USED) BEFORE menghapus operator/partner
+      //    Mencegah error FK access_codes_operator_id_fkey sekaligus menjaga histori transaksi Pusat tetap utuh
+      if (tx.accessCode?.updateMany) {
+        await tx.accessCode.updateMany({
+          where: { OR: [{ partnerId }, { operator: { partnerId } }] },
+          data: { operatorId: null, partnerId: null },
+        });
+      }
+
+      // 4. Hapus voucher milik partner
+      const vRes = await tx.voucher.deleteMany({
         where: { partnerId },
       });
+      deletedVouchersCount = vRes?.count ?? 0;
 
-      // 3. Hapus operator kasir milik partner
-      await tx.operator.deleteMany({
+      // 5. Hapus operator kasir milik partner
+      const oRes = await tx.operator.deleteMany({
         where: { partnerId },
       });
+      deletedOperatorsCount = oRes?.count ?? 0;
 
-      // 4. Hapus entitas partner
+      // 6. Hapus entitas partner
       await tx.partner.delete({
         where: { id: partnerId },
       });
     });
 
+    // 7. Bersihkan file logo struk milik partner dari disk VPS agar tidak menumpuk
+    await cleanupOldBrandingFile(prevLogoUrl, null);
+
+    await logAuditEvent(this.prisma, {
+      action: 'PARTNER_DELETED',
+      adminId: meta?.adminId,
+      ipAddress: meta?.ipAddress,
+      details: {
+        partnerId,
+        partnerName: partner.name,
+        email: partner.email,
+        detachedKiosksCount,
+        deletedUnusedPassCount,
+        deletedVouchersCount,
+        deletedOperatorsCount,
+      },
+    });
+
+    invalidateBoothAuthCache({ partnerId });
+    invalidatePartnerAuthCache(partnerId);
     humanLogger.success('PARTNER', `Mitra [${partner.name}] berhasil dihapus & seluruh booth dikembalikan ke Pusat.`);
     return { success: true, message: `Mitra ${partner.name} berhasil dihapus.` };
   }
@@ -358,6 +391,8 @@ export class PartnerService {
       data: { partnerId },
       include: { partner: { select: { id: true, name: true, email: true } } },
     });
+
+    invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
 
     return {
       id: updated.id,
@@ -520,7 +555,7 @@ export class PartnerService {
             totalPrice: { gt: 0 },
             payments: {
               none: {
-                paymentType: { in: ['TEST_BYPASS', 'BYPASS_PARTNER'] },
+                paymentType: { in: ['TEST_BYPASS', 'test_bypass', 'BYPASS_PARTNER'] },
               },
             },
             OR: [
@@ -685,6 +720,8 @@ export class PartnerService {
       include: { kiosk: { select: { id: true, code: true, name: true } } },
     });
 
+    invalidateOperatorAuthCache(operatorId);
+
     return {
       id: updated.id,
       name: updated.name,
@@ -713,6 +750,7 @@ export class PartnerService {
         where: { id: operatorId },
         data: { isActive: false },
       });
+      invalidateOperatorAuthCache(operatorId);
       humanLogger.info('OPERATOR', `Kasir dinonaktifkan: ${op.name} (@${op.username}) karena memiliki ${op._count.accessCodes} riwayat PASS.`);
       return {
         success: true,
@@ -726,6 +764,7 @@ export class PartnerService {
     await this.prisma.operator.delete({
       where: { id: operatorId },
     });
+    invalidateOperatorAuthCache(operatorId);
     humanLogger.success('OPERATOR', `Kasir dihapus permanen: ${op.name} (@${op.username})`);
     return {
       success: true,
@@ -752,10 +791,23 @@ export class PartnerService {
     if (options?.startDate) dateFilter.gte = options.startDate;
     if (options?.endDate) dateFilter.lte = options.endDate;
 
-    const completedSessions = await this.prisma.session.findMany({
+    const eligibleSessions = await this.prisma.session.findMany({
       where: {
         kioskId: { in: kioskIds },
-        state: 'COMPLETED',
+        totalPrice: { gt: 0 },
+        payments: {
+          none: {
+            OR: [
+              { paymentType: { in: ['TEST_BYPASS', 'test_bypass', 'BYPASS_PARTNER'] } },
+              { orderId: { startsWith: 'TEST-' } },
+            ],
+          },
+        },
+        OR: [
+          { state: 'COMPLETED' },
+          { payments: { some: { transactionStatus: 'settlement' } } },
+          { accessCode: { isNot: null } },
+        ],
         ...(Object.keys(dateFilter).length > 0 ? { createdAt: dateFilter } : {}),
       },
       select: {
@@ -767,21 +819,17 @@ export class PartnerService {
       },
     });
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    const { rangeStart: startOfToday } = calculateWibDateRange('today');
+    const { rangeStart: startOfMonth } = calculateWibDateRange('this_month');
 
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-    startOfMonth.setHours(0, 0, 0, 0);
-
-    const todaySessions = completedSessions.filter((s) => s.createdAt >= startOfToday);
+    const todaySessions = eligibleSessions.filter((s) => s.createdAt >= startOfToday);
     const todayRevenue = todaySessions.reduce((acc, s) => acc + s.totalPrice, 0);
 
-    const monthSessions = completedSessions.filter((s) => s.createdAt >= startOfMonth);
+    const monthSessions = eligibleSessions.filter((s) => s.createdAt >= startOfMonth);
     const monthRevenue = monthSessions.reduce((acc, s) => acc + s.totalPrice, 0);
 
-    const totalGrossRevenue = completedSessions.reduce((acc, s) => acc + s.totalPrice, 0);
-    const totalPrints = completedSessions.reduce((acc, s) => acc + s.photosPrinted, 0);
+    const totalGrossRevenue = eligibleSessions.reduce((acc, s) => acc + s.totalPrice, 0);
+    const totalPrints = eligibleSessions.reduce((acc, s) => acc + s.photosPrinted, 0);
     const partnerShare = Math.round((totalGrossRevenue * partner.revenueSharePct) / 100);
     const minjaShare = totalGrossRevenue - partnerShare;
     const shareAmount = Math.round((monthRevenue * partner.revenueSharePct) / 100);
@@ -802,7 +850,7 @@ export class PartnerService {
         partnerShare,
         minjaShare,
         shareAmount,
-        totalSessions: completedSessions.length,
+        totalSessions: eligibleSessions.length,
         totalPrints,
       },
       kiosks: partner.kiosks,
@@ -856,26 +904,15 @@ export class PartnerService {
 
   /**
    * Partner: Mengambil seluruh log kode PASS yang diterbitkan oleh mitra & kasir-kasir di bawah mitra ini
+   * (1 query relasional langsung tanpa 2 pre-query operator/kiosk tambahan)
    */
   async getPartnerPasses(partnerId: string, limit = 100) {
-    const operators = await this.prisma.operator.findMany({
-      where: { partnerId },
-      select: { id: true },
-    });
-    const operatorIds = operators.map((o) => o.id);
-
-    const kiosks = await this.prisma.kiosk.findMany({
-      where: { partnerId },
-      select: { id: true },
-    });
-    const kioskIds = kiosks.map((k) => k.id);
-
     const passes = await (this.prisma.accessCode as any).findMany({
       where: {
         OR: [
           { partnerId },
-          { operatorId: { in: operatorIds } },
-          { kioskId: { in: kioskIds } },
+          { operator: { partnerId } },
+          { kiosk: { partnerId } },
         ],
       },
       orderBy: { createdAt: 'desc' },
@@ -928,28 +965,16 @@ export class PartnerService {
   }
 
   /**
-   * Helper: Validasi kepemilikan kode PASS oleh Mitra
+   * Helper: Validasi kepemilikan kode PASS oleh Mitra (1 query relasional langsung)
    */
   private async findPartnerPass(partnerId: string, passId: string) {
-    const operators = await this.prisma.operator.findMany({
-      where: { partnerId },
-      select: { id: true },
-    });
-    const operatorIds = operators.map((o) => o.id);
-
-    const kiosks = await this.prisma.kiosk.findMany({
-      where: { partnerId },
-      select: { id: true },
-    });
-    const kioskIds = kiosks.map((k) => k.id);
-
     const pass = await (this.prisma.accessCode as any).findFirst({
       where: {
         id: passId,
         OR: [
           { partnerId },
-          { operatorId: { in: operatorIds } },
-          { kioskId: { in: kioskIds } },
+          { operator: { partnerId } },
+          { kiosk: { partnerId } },
         ],
       },
       include: {
@@ -1118,6 +1143,9 @@ export class PartnerService {
 
     if (input.paperRemaining !== undefined) {
       updateData.paperRemaining = Math.max(0, input.paperRemaining);
+      // Stempel epoch refill Cloud agar heartbeat berikutnya tidak menimpa balik nilai refill ini
+      currentDisabled = withNewPaperEpoch(currentDisabled);
+      updateData.disabledPackageIds = currentDisabled;
     }
 
     const updated = Object.keys(updateData).length > 0
@@ -1162,13 +1190,24 @@ export class PartnerService {
     const data: any = {};
     if (input.name) data.name = input.name.trim();
     if (input.location) data.location = input.location.trim();
-    if (input.code) data.code = input.code.trim().toUpperCase();
+    // Hanya Super Admin (partnerId === null) yang boleh mengubah kode booth unik
+    if (partnerId === null && input.code) {
+      const normalizedCode = input.code.trim().toUpperCase();
+      if (!/^[A-Z0-9][A-Z0-9_-]{2,23}$/.test(normalizedCode)) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Kode booth harus 3-24 karakter alfanumerik.');
+      }
+      data.code = normalizedCode;
+    }
     if (input.paperRollCapacity) data.paperRollCapacity = input.paperRollCapacity;
 
     const updated = await this.prisma.kiosk.update({
       where: { id: kioskId },
       data,
     });
+
+    if (kiosk.apiKey) {
+      invalidateBoothAuthCache({ apiKey: kiosk.apiKey, kioskId: kiosk.id });
+    }
 
     return updated;
   }
@@ -1194,12 +1233,21 @@ export class PartnerService {
       throw new AppError(404, ErrorCode.NOT_FOUND, 'Booth tidak ditemukan.');
     }
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    const { rangeStart: startOfToday } = calculateWibDateRange('today');
 
     const [todaySessions, recentSessions, transactionsCount, packages] = await Promise.all([
       this.prisma.session.findMany({
-        where: { kioskId, createdAt: { gte: startOfToday }, state: 'COMPLETED' },
+        where: {
+          kioskId,
+          createdAt: { gte: startOfToday },
+          state: 'COMPLETED',
+          totalPrice: { gt: 0 },
+          payments: {
+            none: {
+              paymentType: { in: ['TEST_BYPASS', 'test_bypass', 'BYPASS_PARTNER'] },
+            },
+          },
+        },
         select: { id: true, totalPrice: true, photosPrinted: true, createdAt: true },
       }),
       this.prisma.session.findMany({
@@ -1209,7 +1257,7 @@ export class PartnerService {
         include: { package: { select: { id: true, name: true } } },
       }),
       this.prisma.payment.count({ where: { session: { kioskId } } }),
-      this.prisma.package.findMany({ where: { isActive: true }, orderBy: { price: 'asc' } }),
+      Promise.resolve([]),
     ]);
 
     const todayGross = todaySessions.reduce((acc, s) => acc + s.totalPrice, 0);
@@ -1241,7 +1289,7 @@ export class PartnerService {
       recentSessions: recentSessions.map((s) => ({
         id: s.id,
         sessionCode: s.id.slice(-6).toUpperCase(),
-        packageName: s.package?.name || 'Paket Standar',
+        packageName: s.package?.name || (s as any).packageName || 'Sesi Foto Booth',
         totalPrice: s.totalPrice,
         state: s.state,
         photosPrinted: s.photosPrinted,
@@ -1372,23 +1420,30 @@ export class PartnerService {
       orderBy: { createdAt: 'asc' },
     });
 
-    // Filter keluar sesi Mode Test / Bypass dari kalkulasi omzet & keuangan
-    const paidSessions = eligibleSessions.filter((s) => {
-      const isTestBypass =
-        s.totalPrice === 0 ||
-        s.payments.some((p) => p.paymentType === 'TEST_BYPASS' || p.paymentType === 'BYPASS_PARTNER');
-      return !isTestBypass;
+    // Filter keluar sesi Mode Test / Bypass dari kalkulasi omzet & keuangan (tetap sertakan promo_free untuk catatan diskon voucher & cetak)
+    const commercialSessions = eligibleSessions.filter((s) => {
+      const hasExplicitBypass = s.payments.some(
+        (p) =>
+          p.paymentType === 'TEST_BYPASS' ||
+          p.paymentType === 'test_bypass' ||
+          p.paymentType === 'BYPASS_PARTNER' ||
+          p.orderId?.startsWith('TEST-')
+      );
+      if (hasExplicitBypass) return false;
+      const isPromoFree = s.payments.some((p) => p.paymentType === 'promo_free');
+      return s.totalPrice > 0 || isPromoFree;
     });
 
+    const paidSessions = commercialSessions.filter((s) => s.totalPrice > 0);
     const grossRevenue = paidSessions.reduce((acc, s) => acc + s.totalPrice, 0);
     const totalSessions = paidSessions.length;
     const netPartnerShare = Math.round((grossRevenue * partner.revenueSharePct) / 100);
     const minjaRoyalty = grossRevenue - netPartnerShare;
     const aov = totalSessions > 0 ? Math.round(grossRevenue / totalSessions) : 0;
-    const totalPaperUsed = paidSessions.reduce((acc, s) => acc + s.photosPrinted, 0);
-    const totalExtraPrints = paidSessions.reduce((acc, s) => acc + s.additionalPrints, 0);
+    const totalPaperUsed = commercialSessions.reduce((acc, s) => acc + s.photosPrinted, 0);
+    const totalExtraPrints = commercialSessions.reduce((acc, s) => acc + s.additionalPrints, 0);
 
-    // Payment Method Breakdown (Hanya transaksi komersial riil)
+    // Payment Method Breakdown (Hanya transaksi komersial riil, tanpa double-counting cetak ekstra & mendukung multi-payment per sesi)
     let qrisAmount = 0;
     let qrisCount = 0;
     let cashDeskAmount = 0;
@@ -1397,24 +1452,72 @@ export class PartnerService {
     let cashPassCount = 0;
     let extraPrintsAmount = 0;
     let extraPrintsCount = 0;
+    let voucherCount = 0;
+    let totalDiscountGiven = 0;
 
-    for (const s of paidSessions) {
-      if (s.additionalPrints > 0 && s.additionalPrintCost > 0) {
-        extraPrintsAmount += s.additionalPrintCost;
-        extraPrintsCount += s.additionalPrints;
+    const isExtraOrderId = (orderId?: string | null) =>
+      Boolean(orderId && (orderId.includes('-EXT-') || orderId.includes('-EXTPASS-')));
+
+    for (const s of commercialSessions) {
+      const extraCost = s.additionalPrints > 0 && s.additionalPrintCost > 0 ? Math.min(s.totalPrice, s.additionalPrintCost) : 0;
+      const inferredBase = s.basePrice || s.package?.price || 0;
+      const normalBase = inferredBase > 0 ? inferredBase + extraCost : 0;
+      if (normalBase > s.totalPrice) {
+        voucherCount += 1;
+        totalDiscountGiven += normalBase - s.totalPrice;
       }
 
-      if (s.accessCode) {
-        cashPassAmount += s.totalPrice;
-        cashPassCount += 1;
+      if (s.totalPrice <= 0) continue;
+
+      const hasSplitPayments =
+        s.payments.length > 1 ||
+        s.payments.some((p) => isExtraOrderId(p.orderId) || p.paymentType === 'promo_free');
+
+      if (hasSplitPayments) {
+        let extraSheetAccounted = false;
+        for (const p of s.payments) {
+          if (p.paymentType === 'promo_free' || p.grossAmount <= 0) continue;
+          if (isExtraOrderId(p.orderId)) {
+            extraPrintsAmount += p.grossAmount;
+            extraPrintsCount += extraSheetAccounted ? 0 : s.additionalPrints || 1;
+            extraSheetAccounted = true;
+          } else if (
+            p.paymentType === 'cash_access_code' ||
+            p.paymentType === 'access_code' ||
+            p.orderId?.startsWith('CASH-CODE-')
+          ) {
+            cashPassAmount += p.grossAmount;
+            cashPassCount += 1;
+          } else if (p.paymentType === 'cash' || p.paymentType === 'CASH_DESK') {
+            cashDeskAmount += p.grossAmount;
+            cashDeskCount += 1;
+          } else {
+            qrisAmount += p.grossAmount;
+            qrisCount += 1;
+          }
+        }
       } else {
-        const cashPayment = s.payments.find((p) => p.paymentType === 'cash' || p.paymentType === 'CASH_DESK');
-        if (cashPayment) {
-          cashDeskAmount += s.totalPrice;
+        if (extraCost > 0) {
+          extraPrintsAmount += extraCost;
+          extraPrintsCount += s.additionalPrints;
+        }
+        const mainPackageNet = Math.max(0, s.totalPrice - extraCost);
+        const singleP = s.payments[0];
+        if (
+          s.accessCode &&
+          (!singleP ||
+            singleP.paymentType === 'cash_access_code' ||
+            singleP.paymentType === 'access_code' ||
+            singleP.orderId?.startsWith('CASH-CODE-'))
+        ) {
+          cashPassAmount += mainPackageNet;
+          cashPassCount += 1;
+        } else if (singleP?.paymentType === 'cash' || singleP?.paymentType === 'CASH_DESK') {
+          cashDeskAmount += mainPackageNet;
           cashDeskCount += 1;
         } else {
-          // Default to QRIS / Midtrans
-          qrisAmount += s.totalPrice;
+          // Default to QRIS (DOKU)
+          qrisAmount += mainPackageNet;
           qrisCount += 1;
         }
       }
@@ -1442,8 +1545,8 @@ export class PartnerService {
         percentage: grossRevenue > 0 ? Math.round((extraPrintsAmount / grossRevenue) * 100) : 0,
       },
       voucherPromo: {
-        count: 0,
-        discountSavings: 0,
+        count: voucherCount,
+        discountSavings: totalDiscountGiven,
       },
     };
 
@@ -1479,18 +1582,20 @@ export class PartnerService {
       dailyMap.set(dStr, curr);
     }
 
-    const dailyTrend = Array.from(dailyMap.entries()).map(([date, data]) => {
-      const dateObj = new Date(date);
-      const label = dateObj.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', timeZone: 'Asia/Jakarta' });
-      const pShare = Math.round((data.revenue * partner.revenueSharePct) / 100);
-      return {
-        date,
-        label,
-        revenue: data.revenue,
-        partnerShare: pShare,
-        sessionsCount: data.sessions,
-      };
-    });
+    const dailyTrend = Array.from(dailyMap.entries())
+      .map(([date, data]) => {
+        const dateObj = new Date(`${date}T12:00:00+07:00`);
+        const label = dateObj.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', timeZone: 'Asia/Jakarta' });
+        const pShare = Math.round((data.revenue * partner.revenueSharePct) / 100);
+        return {
+          date,
+          label,
+          revenue: data.revenue,
+          partnerShare: pShare,
+          sessionsCount: data.sessions,
+        };
+      })
+      .sort((a, b) => a.date.localeCompare(b.date));
 
     // Query Omzet Hari Ini & Bulan Ini (WIB) secara independen agar kartu ringkasan selalu akurat
     const [todayAgg, monthAgg] = await Promise.all([
@@ -1501,7 +1606,10 @@ export class PartnerService {
           totalPrice: { gt: 0 },
           payments: {
             none: {
-              paymentType: { in: ['TEST_BYPASS', 'BYPASS_PARTNER'] },
+              OR: [
+                { paymentType: { in: ['TEST_BYPASS', 'test_bypass', 'BYPASS_PARTNER'] } },
+                { orderId: { startsWith: 'TEST-' } },
+              ],
             },
           },
           OR: [
@@ -1519,7 +1627,10 @@ export class PartnerService {
           totalPrice: { gt: 0 },
           payments: {
             none: {
-              paymentType: { in: ['TEST_BYPASS', 'BYPASS_PARTNER'] },
+              OR: [
+                { paymentType: { in: ['TEST_BYPASS', 'test_bypass', 'BYPASS_PARTNER'] } },
+                { orderId: { startsWith: 'TEST-' } },
+              ],
             },
           },
           OR: [
@@ -1570,7 +1681,7 @@ export class PartnerService {
         totalPaperUsed,
         totalPrints: totalPaperUsed,
         totalExtraPrints,
-        totalDiscountGiven: 0,
+        totalDiscountGiven,
       },
       breakdown,
       kiosksComparison,
@@ -1592,6 +1703,7 @@ export class PartnerService {
       search?: string;
       page?: number;
       limit?: number;
+      allowExportLimit?: boolean;
     }
   ) {
     const partner = await this.prisma.partner.findUnique({
@@ -1618,7 +1730,8 @@ export class PartnerService {
     }
 
     const page = Math.max(1, options.page || 1);
-    const limit = Math.min(100, Math.max(1, options.limit || 20));
+    const maxCap = options.allowExportLimit ? 5000 : 100;
+    const limit = Math.min(maxCap, Math.max(1, options.limit || 20));
     const skip = (page - 1) * limit;
 
     const whereClause: any = {
@@ -1639,26 +1752,37 @@ export class PartnerService {
       };
     }
 
+    const andConditions: any[] = [];
+
     if (options.status && options.status !== 'ALL') {
-      if (options.status === 'SETTLED' || options.status === 'COMPLETED' || options.status === 'LUNAS') {
-        whereClause.OR = [
-          { state: 'COMPLETED' },
-          { payments: { some: { transactionStatus: 'settlement' } } },
-          { accessCode: { isNot: null } },
-        ];
+      if (options.status === 'SETTLED' || options.status === 'SETTLEMENT' || options.status === 'COMPLETED' || options.status === 'LUNAS') {
+        andConditions.push({
+          OR: [
+            { state: 'COMPLETED' },
+            { payments: { some: { transactionStatus: 'settlement' } } },
+            { accessCode: { isNot: null } },
+          ],
+        });
       } else {
         whereClause.state = options.status;
       }
     }
 
-    if (options.search) {
+    if (options.search && options.search.trim()) {
       const q = options.search.trim();
-      whereClause.OR = [
-        { id: { contains: q, mode: 'insensitive' } },
-        { package: { name: { contains: q, mode: 'insensitive' } } },
-        { accessCode: { code: { contains: q, mode: 'insensitive' } } },
-        { payments: { some: { orderId: { contains: q, mode: 'insensitive' } } } },
-      ];
+      andConditions.push({
+        OR: [
+          { id: { contains: q, mode: 'insensitive' } },
+          { packageName: { contains: q, mode: 'insensitive' } },
+          { package: { name: { contains: q, mode: 'insensitive' } } },
+          { accessCode: { code: { contains: q, mode: 'insensitive' } } },
+          { payments: { some: { orderId: { contains: q, mode: 'insensitive' } } } },
+        ],
+      });
+    }
+
+    if (andConditions.length > 0) {
+      whereClause.AND = andConditions;
     }
 
     const [total, sessions] = await Promise.all([
@@ -1673,7 +1797,6 @@ export class PartnerService {
           kiosk: { select: { id: true, code: true, name: true } },
           accessCode: { select: { id: true, code: true, type: true, cashierName: true, customerNote: true } },
           payments: {
-            take: 1,
             orderBy: { createdAt: 'desc' },
             select: { id: true, orderId: true, paymentType: true, transactionStatus: true, grossAmount: true },
           },
@@ -1683,9 +1806,11 @@ export class PartnerService {
 
     const items = sessions.map((s) => {
       const p = s.payments[0];
-      const isTestBypass =
-        s.totalPrice === 0 ||
-        s.payments.some((pm) => pm.paymentType === 'TEST_BYPASS' || pm.paymentType === 'BYPASS_PARTNER');
+      const hasExplicitBypass = s.payments.some(
+        (pm) => pm.paymentType === 'TEST_BYPASS' || pm.paymentType === 'test_bypass' || pm.paymentType === 'BYPASS_PARTNER'
+      );
+      const isPromoFree = !hasExplicitBypass && s.payments.some((pm) => pm.paymentType === 'promo_free');
+      const isTestBypass = hasExplicitBypass || (s.totalPrice === 0 && !isPromoFree && !s.accessCode);
 
       const isSettled =
         s.state === 'COMPLETED' ||
@@ -1695,6 +1820,8 @@ export class PartnerService {
       let method = 'QRIS';
       if (isTestBypass) {
         method = 'Bypass (Mode Test)';
+      } else if (isPromoFree) {
+        method = 'Voucher Promo (100%)';
       } else if (s.accessCode) {
         method = 'Kode PASS';
       } else if (p?.paymentType === 'cash' || p?.paymentType === 'CASH_DESK') {
@@ -1713,7 +1840,9 @@ export class PartnerService {
         kioskId: s.kioskId,
         kioskCode: s.kiosk?.code || '-',
         kioskName: s.kiosk?.name || '-',
-        packageName: isTestBypass ? `${s.package?.name || 'Paket Foto'} (Test)` : (s.package?.name || 'Paket Standar'),
+        packageName: isTestBypass
+          ? `${s.package?.name || (s as any).packageName || 'Sesi Foto Booth'} (Test)`
+          : (s.package?.name || (s as any).packageName || 'Sesi Foto Booth'),
         additionalPrints: s.additionalPrints,
         grossAmount,
         partnerShare,
@@ -1721,7 +1850,15 @@ export class PartnerService {
         paymentMethod: method,
         isTest: isTestBypass,
         state: isTestBypass ? 'MODE_TEST' : s.state,
-        statusLabel: isTestBypass ? 'Mode Test (Rp 0)' : (isSettled ? 'Lunas' : s.state === 'CANCELLED' ? 'Dibatalkan' : 'Menunggu'),
+        statusLabel: isTestBypass
+          ? 'Mode Test (Rp 0)'
+          : isPromoFree
+          ? 'Lunas (Gratis 100%)'
+          : isSettled
+          ? 'Lunas'
+          : s.state === 'CANCELLED'
+          ? 'Dibatalkan'
+          : 'Menunggu',
         photosPrinted: s.photosPrinted,
         cashierName: s.accessCode?.cashierName || '-',
         customerNote: s.accessCode?.customerNote || '-',
@@ -1758,6 +1895,7 @@ export class PartnerService {
       ...options,
       page: 1,
       limit: 5000,
+      allowExportLimit: true,
     });
 
     const headers = [
@@ -1776,29 +1914,27 @@ export class PartnerService {
       'Kasir / Catatan',
     ];
 
-    const escapeCsv = (str: any) => {
-      if (str === null || str === undefined) return '""';
-      const s = String(str).replace(/"/g, '""');
-      return `"${s}"`;
-    };
-
     const rows = result.items.map((item, index) => {
       const d = new Date(item.createdAt);
-      const timeStr = d.toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+      const timeStr = d.toLocaleString('id-ID', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone: 'Asia/Jakarta',
+      });
       return [
         index + 1,
-        escapeCsv(timeStr),
-        escapeCsv(`[${item.kioskCode}] ${item.kioskName}`),
-        escapeCsv(item.sessionCode),
-        escapeCsv(item.orderId),
-        escapeCsv(item.packageName),
+        escapeCsvCell(timeStr),
+        escapeCsvCell(`[${item.kioskCode}] ${item.kioskName}`),
+        escapeCsvCell(item.sessionCode),
+        escapeCsvCell(item.orderId),
+        escapeCsvCell(item.packageName),
         item.additionalPrints,
-        escapeCsv(item.paymentMethod),
+        escapeCsvCell(item.paymentMethod),
         item.grossAmount,
         item.partnerShare,
         item.minjaRoyalty,
-        escapeCsv(item.statusLabel),
-        escapeCsv(item.cashierName !== '-' ? item.cashierName : item.customerNote),
+        escapeCsvCell(item.statusLabel),
+        escapeCsvCell(item.cashierName !== '-' ? item.cashierName : item.customerNote),
       ].join(',');
     });
 
@@ -1842,15 +1978,18 @@ export class PartnerService {
     };
 
     if (options.startDate || options.endDate) {
-      whereClause.createdAt = {};
-      if (options.startDate) whereClause.createdAt.gte = new Date(options.startDate);
-      if (options.endDate) whereClause.createdAt.lte = new Date(options.endDate);
+      const { rangeStart, rangeEnd } = calculateWibDateRange('custom', options.startDate, options.endDate);
+      whereClause.createdAt = {
+        gte: rangeStart,
+        lte: rangeEnd,
+      };
     }
 
     if (options.search) {
       const q = options.search.trim();
       whereClause.OR = [
         { id: { contains: q, mode: 'insensitive' } },
+        { packageName: { contains: q, mode: 'insensitive' } },
         { package: { name: { contains: q, mode: 'insensitive' } } },
       ];
     }
@@ -1877,7 +2016,7 @@ export class PartnerService {
       kioskId: s.kioskId,
       kioskCode: s.kiosk?.code || '-',
       kioskName: s.kiosk?.name || '-',
-      packageName: s.package?.name || 'Paket Standar',
+      packageName: s.package?.name || (s as any).packageName || 'Sesi Foto Booth',
       totalPrice: s.totalPrice,
       photosPrinted: s.photosPrinted,
       totalPrints: s.totalPrints,
@@ -1887,6 +2026,7 @@ export class PartnerService {
       hasGallery: !!s.gallery,
       galleryToken: s.gallery?.token || null,
       emailDeliveryStatus: s.deliveryJobs.find((d) => d.channel === 'email')?.status || null,
+      customerEmail: s.deliveryJobs.find((d) => d.channel === 'email')?.email || null,
       createdAt: s.createdAt.toISOString(),
       completedAt: s.completedAt ? s.completedAt.toISOString() : null,
     }));
@@ -1903,282 +2043,67 @@ export class PartnerService {
   }
 
   /**
-   * Partner: Mengambil daftar paket foto (master pusat + paket khusus mitra) dan status aktif/nonaktif per booth
+   * Partner: Mengirim ulang link galeri 48 jam via email untuk sesi di booth milik mitra
    */
-  async getPartnerPackages(partnerId: string) {
-    const partner = await this.prisma.partner.findUnique({
-      where: { id: partnerId },
+  async resendSessionEmail(
+    partnerId: string,
+    sessionId: string,
+    targetEmail?: string
+  ): Promise<{ sent: boolean; recipientEmail: string; message: string }> {
+    const session = await this.prisma.session.findUnique({
+      where: { id: sessionId },
       include: {
-        kiosks: {
-          select: {
-            id: true,
-            code: true,
-            name: true,
-            disabledPackageIds: true,
-          },
-        },
+        kiosk: { select: { partnerId: true, name: true } },
+        gallery: { select: { token: true, expiresAt: true } },
+        deliveryJobs: { select: { email: true, channel: true } },
       },
     });
 
-    if (!partner) throw new AppError(404, ErrorCode.NOT_FOUND, 'Mitra tidak ditemukan.');
-
-    // Periksa apakah mitra sudah memiliki paket khusus cabang sendiri
-    let partnerPackages = await (this.prisma.package as any).findMany({
-      where: {
-        partnerId,
-        isActive: true,
-      },
-      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
-    });
-
-    // Jika mitra baru pertama kali membuka katalog atau belum punya paket cabang, otomatis duplikasi (override) paket master pusat
-    if (partnerPackages.length === 0) {
-      const masterPackages = await (this.prisma.package as any).findMany({
-        where: { partnerId: null, isActive: true },
-        orderBy: { sortOrder: 'asc' },
-      });
-
-      if (masterPackages.length > 0) {
-        for (const mp of masterPackages) {
-          await (this.prisma.package as any).create({
-            data: {
-              partnerId,
-              name: mp.name,
-              description: mp.description || `Paket Cabang ${partner.name}`,
-              price: mp.price,
-              durationSeconds: mp.durationSeconds,
-              maxShots: mp.maxShots,
-              maxSelections: mp.maxSelections,
-              defaultPrints: mp.defaultPrints,
-              additionalPrintPrice: mp.additionalPrintPrice,
-              isActive: true,
-              sortOrder: mp.sortOrder,
-            },
-          });
-        }
-
-        // Ambil kembali daftar paket setelah duplikasi
-        partnerPackages = await (this.prisma.package as any).findMany({
-          where: {
-            partnerId,
-            isActive: true,
-          },
-          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
-        });
-      }
+    if (!session || session.kiosk?.partnerId !== partnerId) {
+      throw new AppError(404, ErrorCode.NOT_FOUND, 'Sesi tidak ditemukan di booth cabang Anda.');
     }
 
+    if (!session.gallery) {
+      throw new AppError(400, ErrorCode.NOT_FOUND, 'Galeri digital belum tersedia untuk sesi ini.');
+    }
+
+    if (session.gallery.expiresAt && new Date() > session.gallery.expiresAt) {
+      throw new AppError(
+        410,
+        ErrorCode.GALLERY_EXPIRED,
+        'Masa aktif galeri foto 48 jam telah berakhir sehingga tautan tidak dapat dikirim ulang.'
+      );
+    }
+
+    const emailToSend =
+      targetEmail?.trim() ||
+      session.deliveryJobs.find((j) => j.channel === 'email' && j.email)?.email ||
+      session.deliveryJobs.find((j) => j.email)?.email;
+
+    if (!emailToSend) {
+      throw new AppError(400, ErrorCode.EMAIL_INVALID_ADDRESS, 'Alamat email tujuan wajib diisi.');
+    }
+
+    const baseUrl = (getEnv().GALLERY_BASE_URL || 'https://gallery.minja.my.id').replace(/\/+$/, '');
+    const tokenQuery = session.gallery.token ? `?token=${encodeURIComponent(session.gallery.token)}` : '';
+    const galleryUrl = `${baseUrl}/s/${encodeURIComponent(session.id)}${tokenQuery}`;
+    const boothName = session.kiosk?.name || 'Minja Photobooth';
+    const sessionCode = formatSessionCode(session.id);
+
+    const mailRes = await emailService.sendGalleryNotification(emailToSend, galleryUrl, boothName, sessionCode);
+    if (!mailRes.sent) {
+      throw new AppError(
+        502,
+        ErrorCode.EMAIL_DELIVERY_FAILED,
+        'Layanan pengiriman email (Resend / SMTP) belum dikonfigurasi atau gagal mengirim.'
+      );
+    }
+
+    humanLogger.email(`Partner resend email galeri berhasil ke: ${emailToSend} (Sesi: ${sessionCode})`);
     return {
-      packages: partnerPackages.map((pkg: any) => ({
-        id: pkg.id,
-        name: pkg.name,
-        description: pkg.description,
-        price: pkg.price,
-        durationSeconds: pkg.durationSeconds,
-        maxShots: pkg.maxShots,
-        maxSelections: pkg.maxSelections,
-        totalPrints: pkg.defaultPrints,
-        additionalPrintPrice: pkg.additionalPrintPrice,
-        isCustom: true, // 100% hak milik mitra: full edit & deleteable
-        partnerId: pkg.partnerId,
-        isActive: pkg.isActive,
-      })),
-      kiosks: partner.kiosks.map((k) => ({
-        id: k.id,
-        code: k.code,
-        name: k.name,
-        disabledPackageIds: ((k.disabledPackageIds as string[]) || []).filter((id) => !id.startsWith('__CFG:')),
-      })),
-    };
-  }
-
-  /**
-   * Partner: Membuat paket sesi custom baru khusus untuk cabang mitra
-   */
-  async createPartnerPackage(
-    partnerId: string,
-    input: {
-      name: string;
-      description?: string;
-      price: number;
-      durationSeconds?: number;
-      maxShots?: number;
-      maxSelections?: number;
-      defaultPrints?: number;
-      additionalPrintPrice?: number;
-    }
-  ) {
-    const partner = await this.prisma.partner.findUnique({ where: { id: partnerId } });
-    if (!partner) throw new AppError(404, ErrorCode.NOT_FOUND, 'Mitra tidak ditemukan.');
-
-    const created = await (this.prisma.package as any).create({
-      data: {
-        partnerId,
-        name: input.name.trim(),
-        description: input.description?.trim() || `Paket Khusus Mitra ${partner.name}`,
-        price: input.price,
-        durationSeconds: input.durationSeconds ?? 300,
-        maxShots: input.maxShots ?? 8,
-        maxSelections: input.maxSelections ?? 4,
-        defaultPrints: input.defaultPrints ?? 2,
-        additionalPrintPrice: input.additionalPrintPrice ?? 10000,
-        isActive: true,
-        sortOrder: 50,
-      },
-    });
-
-    humanLogger.success('PACKAGE', `Mitra [${partner.name}] membuat paket sesi baru: "${created.name}" (Rp ${created.price.toLocaleString('id-ID')})`);
-
-    return {
-      id: created.id,
-      name: created.name,
-      description: created.description,
-      price: created.price,
-      durationSeconds: created.durationSeconds,
-      maxShots: created.maxShots,
-      maxSelections: created.maxSelections,
-      totalPrints: created.defaultPrints,
-      additionalPrintPrice: created.additionalPrintPrice,
-      isCustom: true,
-      partnerId,
-      isActive: created.isActive,
-    };
-  }
-
-  /**
-   * Partner: Memperbarui paket sesi custom milik mitra
-   */
-  async updatePartnerPackage(
-    partnerId: string,
-    packageId: string,
-    input: {
-      name?: string;
-      description?: string;
-      price?: number;
-      durationSeconds?: number;
-      maxShots?: number;
-      maxSelections?: number;
-      defaultPrints?: number;
-      additionalPrintPrice?: number;
-      isActive?: boolean;
-    }
-  ) {
-    const pkg = await (this.prisma.package as any).findFirst({
-      where: { id: packageId, partnerId },
-    });
-    if (!pkg) {
-      throw new AppError(403, ErrorCode.FORBIDDEN, 'Paket tidak ditemukan atau merupakan paket master pusat yang tidak dapat diedit mitra.');
-    }
-
-    const data: any = {};
-    if (input.name) data.name = input.name.trim();
-    if (input.description !== undefined) data.description = input.description?.trim() || null;
-    if (input.price !== undefined) data.price = input.price;
-    if (input.durationSeconds !== undefined) data.durationSeconds = input.durationSeconds;
-    if (input.maxShots !== undefined) data.maxShots = input.maxShots;
-    if (input.maxSelections !== undefined) data.maxSelections = input.maxSelections;
-    if (input.defaultPrints !== undefined) data.defaultPrints = input.defaultPrints;
-    if (input.additionalPrintPrice !== undefined) data.additionalPrintPrice = input.additionalPrintPrice;
-    if (input.isActive !== undefined) data.isActive = input.isActive;
-
-    const updated = await (this.prisma.package as any).update({
-      where: { id: packageId },
-      data,
-    });
-
-    return {
-      id: updated.id,
-      name: updated.name,
-      description: updated.description,
-      price: updated.price,
-      durationSeconds: updated.durationSeconds,
-      maxShots: updated.maxShots,
-      maxSelections: updated.maxSelections,
-      totalPrints: updated.defaultPrints,
-      additionalPrintPrice: updated.additionalPrintPrice,
-      isCustom: true,
-      partnerId,
-      isActive: updated.isActive,
-    };
-  }
-
-  /**
-   * Partner: Menghapus paket sesi milik mitra
-   */
-  async deletePartnerPackage(partnerId: string, packageId: string) {
-    const pkg = await (this.prisma.package as any).findFirst({
-      where: { id: packageId, partnerId },
-    });
-    if (!pkg) {
-      throw new AppError(404, ErrorCode.NOT_FOUND, 'Paket tidak ditemukan di cabang Anda.');
-    }
-
-    // Periksa apakah paket pernah dipakai di sesi pelanggan atau kode akses tunai
-    const [sessionsCount, passCount] = await Promise.all([
-      this.prisma.session.count({ where: { packageId } }),
-      this.prisma.accessCode.count({ where: { packageId } }),
-    ]);
-
-    if (sessionsCount > 0 || passCount > 0) {
-      // Soft-delete agar riwayat transaksi finansial & audit log tidak rusak
-      await (this.prisma.package as any).update({
-        where: { id: packageId },
-        data: { isActive: false },
-      });
-    } else {
-      // Hard-delete bila belum ada transaksi
-      await (this.prisma.package as any).delete({
-        where: { id: packageId },
-      });
-    }
-
-    // Bersihkan dari daftar disabledPackageIds di seluruh booth mitra ini
-    const kiosks = await this.prisma.kiosk.findMany({ where: { partnerId } });
-    for (const k of kiosks) {
-      const disabled = (k.disabledPackageIds as string[]) || [];
-      if (disabled.includes(packageId)) {
-        await this.prisma.kiosk.update({
-          where: { id: k.id },
-          data: { disabledPackageIds: disabled.filter((id) => id !== packageId) },
-        });
-      }
-    }
-
-    humanLogger.info('PACKAGE', `Mitra menghapus paket [${pkg.name}]`);
-
-    return { success: true, message: `Paket ${pkg.name} berhasil dihapus dari booth Anda.` };
-  }
-
-  /**
-   * Partner: Mengaktifkan/menonaktifkan paket tertentu pada booth miliknya
-   */
-  async updateKioskPackages(partnerId: string, kioskId: string, disabledPackageIds: string[]) {
-    const kiosk = await this.prisma.kiosk.findFirst({
-      where: { id: kioskId, partnerId },
-    });
-
-    if (!kiosk) throw new AppError(404, ErrorCode.NOT_FOUND, 'Booth tidak ditemukan di akun Anda.');
-
-    const CONFIG_KEY = '__CFG:PAPER_TRACKING_ON__';
-    const hadTracking = Array.isArray(kiosk.disabledPackageIds) &&
-      kiosk.disabledPackageIds.includes(CONFIG_KEY);
-
-    let finalDisabled = disabledPackageIds.filter((id) => !id.startsWith('__CFG:'));
-    if (hadTracking) {
-      finalDisabled.push(CONFIG_KEY);
-    }
-
-    const updated = await this.prisma.kiosk.update({
-      where: { id: kioskId },
-      data: { disabledPackageIds: finalDisabled },
-    });
-
-    humanLogger.info('KIOSK', `Mitra memperbarui paket booth [${updated.code}], ${disabledPackageIds.length} paket dinonaktifkan.`);
-
-    return {
-      kioskId: updated.id,
-      code: updated.code,
-      disabledPackageIds: ((updated.disabledPackageIds as string[]) || []).filter((id) => !id.startsWith('__CFG:')),
+      sent: true,
+      recipientEmail: emailToSend,
+      message: `Link galeri 48 jam berhasil dikirim ke ${emailToSend}`,
     };
   }
 
@@ -2229,6 +2154,14 @@ export class PartnerService {
       },
     });
 
+    queueRemoteCommand(kioskId, {
+      id: `cmd_reset_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: 'RESET_SESSION',
+      reason: 'Direset dari jarak jauh oleh Mitra',
+      requestedBy: 'Mitra',
+      createdAt: new Date().toISOString(),
+    });
+
     humanLogger.info('KIOSK', `Mitra melakukan reset darurat pada booth [${updated.code}]`);
 
     return {
@@ -2265,10 +2198,12 @@ export class PartnerService {
       },
     });
 
-    if (!activeSession && cleanCode) {
+    // Fallback hanya boleh mencocokkan sesi yatim (kioskId: null) dengan prefix persis "<CODE>-" agar tidak pernah membajak sesi booth mitra lain
+    if (!activeSession && cleanCode.length >= 3) {
       activeSession = await this.prisma.session.findFirst({
         where: {
-          id: { startsWith: cleanCode },
+          kioskId: null,
+          id: { startsWith: `${cleanCode}-` },
           state: 'AWAITING_PAYMENT',
         },
         orderBy: { createdAt: 'desc' },
@@ -2317,6 +2252,14 @@ export class PartnerService {
         },
       });
 
+      queueRemoteCommand(kiosk.id, {
+        id: `cmd_bypass_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'BYPASS_PAYMENT',
+        reason: 'Bypass pembayaran jarak jauh oleh Mitra (Mode Test)',
+        requestedBy: kiosk.partner.name,
+        createdAt: new Date().toISOString(),
+      });
+
       humanLogger.success('KIOSK', `Mitra [${kiosk.partner.name}] meloloskan pembayaran (Bypass Mode Test) sesi aktif [${activeSession.id.slice(-6).toUpperCase()}] di booth [${kiosk.code}] (Gross Rp 0)`);
 
       return {
@@ -2327,20 +2270,19 @@ export class PartnerService {
       };
     }
 
-    // 2. Jika tidak ada sesi aktif, buatkan tiket PASS bypass sesi gratis 100% khusus booth ini
-    const accessCodeService = new AccessCodeService(this.prisma);
-    const defaultPackage = await this.prisma.package.findFirst({
-      where: {
-        OR: [
-          { partnerId, isActive: true },
-          { partnerId: null, isActive: true },
-        ],
-      },
-      orderBy: { sortOrder: 'asc' },
+    // 2. Jika tidak ada sesi aktif di DB Cloud (termasuk sesi QRIS/Cash Local-First), kirim sinyal bypass langsung via heartbeat sekaligus siapkan PASS bypass cadangan
+    queueRemoteCommand(kiosk.id, {
+      id: `cmd_bypass_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: 'BYPASS_PAYMENT',
+      reason: 'Bypass pembayaran jarak jauh oleh Mitra (Mode Test)',
+      requestedBy: kiosk.partner.name,
+      createdAt: new Date().toISOString(),
     });
 
+    const accessCodeService = new AccessCodeService(this.prisma);
+
     const createdPass = await accessCodeService.createAccessCode({
-      packageId: defaultPackage?.id || null,
+      packageId: null,
       type: 'SESSION',
       extraPrints: 0,
       kioskId: kiosk.id,
@@ -2380,6 +2322,7 @@ export class PartnerService {
       },
     });
 
+    invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
     humanLogger.info('KIOSK', `Mitra ${isLocked ? 'MENGUNCI' : 'MEMBUKA'} booth [${updated.code}]`);
 
     return {
