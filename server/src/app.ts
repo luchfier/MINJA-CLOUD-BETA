@@ -123,9 +123,66 @@ export async function buildCloudApp() {
     humanLogger.database('Koneksi database PostgreSQL VPS terputus', false);
   });
 
-  // Security & CORS
+  // Security & CORS: Aktifkan Helmet CSP eksplisit (script-src 'self' tanpa unsafe-inline/unsafe-eval)
+  const extraMediaOrigins: string[] = [];
+  for (const candidateUrl of [env.R2_PUBLIC_DOMAIN, env.S3_ENDPOINT]) {
+    if (candidateUrl && candidateUrl.trim()) {
+      try {
+        const origin = new URL(candidateUrl.trim()).origin;
+        if (origin && !extraMediaOrigins.includes(origin)) {
+          extraMediaOrigins.push(origin);
+        }
+      } catch {
+        // Abaikan URL env yang tidak valid
+      }
+    }
+  }
+
+  const devConnectOrigins =
+    env.NODE_ENV !== 'production'
+      ? ['http://localhost:*', 'http://127.0.0.1:*', 'ws://localhost:*', 'ws://127.0.0.1:*']
+      : [];
+
   await app.register(helmet, {
-    contentSecurityPolicy: false,
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+        imgSrc: [
+          "'self'",
+          'data:',
+          'blob:',
+          'https://*.minja.my.id',
+          'https://*.r2.cloudflarestorage.com',
+          'https://*.r2.dev',
+          ...extraMediaOrigins,
+        ],
+        mediaSrc: [
+          "'self'",
+          'blob:',
+          'https://*.minja.my.id',
+          'https://*.r2.cloudflarestorage.com',
+          'https://*.r2.dev',
+          ...extraMediaOrigins,
+        ],
+        connectSrc: [
+          "'self'",
+          'https://*.minja.my.id',
+          'https://*.r2.cloudflarestorage.com',
+          'https://*.r2.dev',
+          ...extraMediaOrigins,
+          ...devConnectOrigins,
+        ],
+        workerSrc: ["'self'", 'blob:'],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
+        frameAncestors: ["'self'"],
+        ...(env.NODE_ENV === 'production' ? {} : { upgradeInsecureRequests: null }),
+      },
+    },
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   });
 
@@ -149,7 +206,8 @@ export async function buildCloudApp() {
       if (env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
         return cb(null, true);
       }
-      return cb(new Error('Origin tidak diizinkan oleh kebijakan CORS Minja Cloud'), false);
+      // Penolakan CORS standar tanpa melempar HTTP 500 ke globalErrorHandler
+      return cb(null, false);
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Booth-Key', 'X-Cloud-Key'],
@@ -215,22 +273,24 @@ export async function buildCloudApp() {
       decorateReply: false,
     });
 
-    // Fallback GET / for Single Page Application (jangan tangkap route /api atau /storage)
+    // Fallback GET/HEAD untuk Single Page Application (tolak method non-GET dan strip query string untuk /api?x & /storage?x)
     app.setNotFoundHandler((request, reply) => {
+      const method = request.method.toUpperCase();
+      const urlPath = (request.url || '/').split('?')[0];
       const accept = request.headers.accept || '';
       const isApiOrStorage =
-        request.url.startsWith('/api/') ||
-        request.url === '/api' ||
-        request.url.startsWith('/storage/') ||
-        request.url === '/storage';
-      if (!isApiOrStorage && accept.includes('text/html')) {
+        urlPath.startsWith('/api/') ||
+        urlPath === '/api' ||
+        urlPath.startsWith('/storage/') ||
+        urlPath === '/storage';
+      if ((method === 'GET' || method === 'HEAD') && !isApiOrStorage && accept.includes('text/html')) {
         return reply.sendFile('index.html', frontendDist);
       }
       reply.status(404).send({
         success: false,
         error: {
           code: 'NOT_FOUND',
-          message: `Endpoint ${request.method} ${request.url} tidak ditemukan di Minja Cloud.`,
+          message: `Endpoint ${request.method} ${urlPath} tidak ditemukan di Minja Cloud.`,
         },
       });
     });

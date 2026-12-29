@@ -102,10 +102,10 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
               value={sessionNumber}
               onChange={(e) => {
                 const raw = e.target.value.trim();
-                // Dukung paste kode sesi lengkap (mis. MJA-20261124-0018 atau #0018) tanpa memotong 4 digit akhir
-                const fullCodeMatch = raw.match(/^[A-Za-z0-9]+-\d{6,8}-(\d{1,8})$/);
+                // Dukung paste kode sesi lengkap (mis. MJA-20261124-0018) secara utuh untuk mencegah kolisi antar-booth
+                const fullCodeMatch = raw.match(/^[A-Za-z0-9]+-\d{6,8}-\d{1,8}$/);
                 if (fullCodeMatch) {
-                  setSessionNumber(fullCodeMatch[1]);
+                  setSessionNumber(raw.toUpperCase());
                   pinInputRef.current?.focus();
                   return;
                 }

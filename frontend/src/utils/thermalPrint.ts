@@ -67,19 +67,30 @@ export async function printThermalReceiptElement(
   iframe.style.pointerEvents = 'none';
   document.body.appendChild(iframe);
 
-  const cleanup = () => {
-    setTimeout(() => {
-      if (iframe.parentNode) {
-        iframe.parentNode.removeChild(iframe);
-      }
-    }, 1000);
+  let cleaned = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const removeIframe = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (iframe.parentNode) {
+      iframe.parentNode.removeChild(iframe);
+    }
+  };
+  const scheduleSafeFallbackCleanup = () => {
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    // Jaga iframe tetap hidup hingga dialog print selesai (onafterprint), dengan batas aman 60 detik
+    fallbackTimer = setTimeout(removeIframe, 60_000);
   };
 
   try {
     const doc = iframe.contentDocument || iframe.contentWindow?.document;
     const win = iframe.contentWindow;
     if (!doc || !win) {
-      cleanup();
+      removeIframe();
       return { ok: false, error: 'Browser memblokir jendela cetak sementara.' };
     }
 
@@ -237,13 +248,14 @@ export async function printThermalReceiptElement(
       )
     );
 
-    win.onafterprint = cleanup;
+    win.addEventListener?.('afterprint', removeIframe, { once: true });
+    win.onafterprint = removeIframe;
+    scheduleSafeFallbackCleanup();
     win.focus();
     win.print();
-    cleanup();
     return { ok: true };
   } catch (err: any) {
-    cleanup();
+    removeIframe();
     return { ok: false, error: err?.message || 'Gagal membuka dialog cetak printer thermal.' };
   }
 }

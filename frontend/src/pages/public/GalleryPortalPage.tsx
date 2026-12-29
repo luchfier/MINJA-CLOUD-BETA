@@ -82,6 +82,8 @@ export const GalleryPortalPage: React.FC = () => {
   const [expiresAt, setExpiresAt] = useState<string>('');
   const [createdAt, setCreatedAt] = useState<string>('');
   const [studioAddress, setStudioAddress] = useState<string>('');
+  const [retentionHours, setRetentionHours] = useState<number>(48);
+  const [livePhotoEnabled, setLivePhotoEnabled] = useState<boolean | undefined>(undefined);
   const [items, setItems] = useState<GalleryItem[]>([]);
   const [initialProcessingState, setInitialProcessingState] =
     useState<GalleryInitialProcessingState | null>(null);
@@ -125,6 +127,8 @@ export const GalleryPortalPage: React.FC = () => {
     setExpiresAt('');
     setCreatedAt('');
     setStudioAddress('');
+    setRetentionHours(48);
+    setLivePhotoEnabled(undefined);
     setItems([]);
     setInitialProcessingState(null);
     setErrorMessage(nextError);
@@ -215,6 +219,8 @@ export const GalleryPortalPage: React.FC = () => {
           setToken(resolvedToken);
           setExpiresAt(d.expiresAt || '');
           setStudioAddress(d.studioAddress || '');
+          if (typeof d.retentionHours === 'number' && d.retentionHours > 0) setRetentionHours(d.retentionHours);
+          if (typeof d.livePhotoEnabled === 'boolean') setLivePhotoEnabled(d.livePhotoEnabled);
           if (d.createdAt) setCreatedAt(d.createdAt);
           syncSessionAddressBar(resolvedId, resolvedToken);
 
@@ -304,6 +310,8 @@ export const GalleryPortalPage: React.FC = () => {
           setToken(resolvedToken);
           setExpiresAt(d.expiresAt || '');
           setStudioAddress(d.studioAddress || '');
+          if (typeof d.retentionHours === 'number' && d.retentionHours > 0) setRetentionHours(d.retentionHours);
+          if (typeof d.livePhotoEnabled === 'boolean') setLivePhotoEnabled(d.livePhotoEnabled);
           if (d.createdAt) setCreatedAt(d.createdAt);
           // Sinkronkan URL browser agar Refresh & Salin Tautan Galeri berfungsi 100%
           syncSessionAddressBar(d.sessionId, resolvedToken);
@@ -370,6 +378,8 @@ export const GalleryPortalPage: React.FC = () => {
         setToken(resolvedToken);
         setExpiresAt(d.expiresAt || expiresAt);
         setStudioAddress(d.studioAddress || studioAddress);
+        if (typeof d.retentionHours === 'number' && d.retentionHours > 0) setRetentionHours(d.retentionHours);
+        if (typeof d.livePhotoEnabled === 'boolean') setLivePhotoEnabled(d.livePhotoEnabled);
         if (d.createdAt) setCreatedAt(d.createdAt);
         syncSessionAddressBar(resolvedId, resolvedToken);
 
@@ -399,6 +409,12 @@ export const GalleryPortalPage: React.FC = () => {
         if (resolvedToken) setToken(resolvedToken);
         if (readyData.expiresAt) setExpiresAt(readyData.expiresAt);
         if (readyData.studioAddress) setStudioAddress(readyData.studioAddress);
+        if (typeof readyData.retentionHours === 'number' && readyData.retentionHours > 0) {
+          setRetentionHours(readyData.retentionHours);
+        }
+        if (typeof readyData.livePhotoEnabled === 'boolean') {
+          setLivePhotoEnabled(readyData.livePhotoEnabled);
+        }
         if (readyData.createdAt) setCreatedAt(readyData.createdAt);
         if (resolvedId) syncSessionAddressBar(resolvedId, resolvedToken);
         setInitialProcessingState(null);
@@ -556,6 +572,8 @@ export const GalleryPortalPage: React.FC = () => {
             expiresAt={expiresAt}
             createdAt={createdAt}
             studioAddress={studioAddress || branding.studioAddress}
+            retentionHours={retentionHours}
+            livePhotoEnabled={livePhotoEnabled}
             items={items}
             onExpired={handleSessionExpired}
           />

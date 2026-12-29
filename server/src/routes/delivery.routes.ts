@@ -293,7 +293,7 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const queryPart = token ? `?token=${encodeURIComponent(token)}` : '';
-    return reply.redirect(302, `https://gallery.minja.my.id/s/${encodeURIComponent(sessionId)}${queryPart}`);
+    return reply.redirect(`https://gallery.minja.my.id/s/${encodeURIComponent(sessionId)}${queryPart}`, 302);
   };
 
   const galleryHtmlRateLimiter = createRateLimiter({
@@ -351,17 +351,61 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
                   : ext === '.webp'
                     ? 'image/webp'
                     : 'image/jpeg';
+
+        // Pastikan stream R2 langsung dihancurkan bila klien memutus koneksi di tengah unduhan
+        reply.raw.once('close', () => {
+          if (!reply.raw.writableEnded && typeof stream?.destroy === 'function') {
+            stream.destroy();
+          }
+        });
+        stream.once('error', (streamErr: any) => {
+          console.warn(`[DeliveryRoutes] Download stream error (${safeSessionId}/${safeFileName}):`, streamErr?.message || streamErr);
+          if (!reply.raw.writableEnded) {
+            reply.raw.destroy();
+          }
+        });
+
         reply.header('Content-Type', mime);
         reply.header('Content-Disposition', buildContentDisposition(safeFileName));
+        const contentLength = (stream as any)._contentLength;
+        if (typeof contentLength === 'number' && Number.isFinite(contentLength) && contentLength >= 0) {
+          reply.header('Content-Length', String(contentLength));
+        }
         reply.header('Cache-Control', 'private, max-age=3600');
         reply.header('X-Accel-Buffering', 'no');
-        reply.header('Access-Control-Allow-Origin', '*');
         return reply.send(stream);
       }
 
       return reply.status(404).send({
         success: false,
         error: { code: 'FILE_NOT_FOUND', message: 'Berkas tidak ditemukan di penyimpanan Cloud R2.' },
+      });
+    }
+  );
+
+  /**
+   * GET /api/public/gallery/:sessionId/download-zip/preflight
+   * Validasi ketersediaan slot ZIP, masa berlaku, dan batas 150 MB sebelum browser memicu navigasi download
+   */
+  app.get(
+    '/api/public/gallery/:sessionId/download-zip/preflight',
+    { preHandler: [galleryDownloadRateLimiter] },
+    async (request, reply) => {
+      const { sessionId } = request.params as { sessionId: string };
+      const query = (request.query || {}) as { token?: string };
+      const token = query.token;
+
+      if (!token) {
+        return reply.status(401).send({
+          success: false,
+          error: { code: 'UNAUTHORIZED', message: 'Token verifikasi galeri wajib disertakan.' },
+        });
+      }
+
+      const info = await deliveryService.checkGalleryZipAvailability(sessionId, token);
+      return reply.status(200).send({
+        success: true,
+        data: info,
       });
     }
   );
@@ -399,7 +443,6 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
         reply.header('Content-Disposition', buildContentDisposition(zipFileName));
         reply.header('Cache-Control', 'no-store');
         reply.header('X-Accel-Buffering', 'no');
-        reply.header('Access-Control-Allow-Origin', '*');
 
         return reply.send(archive);
       } catch (err: any) {

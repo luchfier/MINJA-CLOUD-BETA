@@ -32,24 +32,60 @@ const baseVoucherSchema = z.object({
   kioskId: z.string().optional().nullable(),
 });
 
-export const createVoucherSchema = baseVoucherSchema.refine(
-  (data) => data.discountType !== 'percentage' || data.discountValue <= 100,
-  {
-    message: 'Diskon persentase tidak boleh melebihi 100%.',
-    path: ['discountValue'],
+function parseVoucherSchemaDate(raw: string, boundary: 'start' | 'end'): number {
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return Date.parse(boundary === 'start' ? `${trimmed}T00:00:00.000+07:00` : `${trimmed}T23:59:59.999+07:00`);
   }
-);
+  return Date.parse(trimmed);
+}
 
-export const updateVoucherSchema = baseVoucherSchema.partial().refine(
-  (data) =>
-    data.discountType !== 'percentage' ||
-    data.discountValue === undefined ||
-    data.discountValue <= 100,
-  {
-    message: 'Diskon persentase tidak boleh melebihi 100%.',
-    path: ['discountValue'],
-  }
-);
+export const createVoucherSchema = baseVoucherSchema
+  .refine(
+    (data) => data.discountType !== 'percentage' || data.discountValue <= 100,
+    {
+      message: 'Diskon persentase tidak boleh melebihi 100%.',
+      path: ['discountValue'],
+    }
+  )
+  .refine(
+    (data) => {
+      const endMs = parseVoucherSchemaDate(data.validUntil, 'end');
+      if (Number.isNaN(endMs)) return false;
+      if (!data.validFrom) return true;
+      const startMs = parseVoucherSchemaDate(data.validFrom, 'start');
+      return !Number.isNaN(startMs) && endMs >= startMs;
+    },
+    {
+      message: 'Tanggal berlaku voucher tidak valid atau tanggal akhir lebih awal dari tanggal mulai.',
+      path: ['validUntil'],
+    }
+  );
+
+export const updateVoucherSchema = baseVoucherSchema
+  .partial()
+  .refine(
+    (data) =>
+      data.discountType !== 'percentage' ||
+      data.discountValue === undefined ||
+      data.discountValue <= 100,
+    {
+      message: 'Diskon persentase tidak boleh melebihi 100%.',
+      path: ['discountValue'],
+    }
+  )
+  .refine(
+    (data) => {
+      if (!data.validFrom || !data.validUntil) return true;
+      const startMs = parseVoucherSchemaDate(data.validFrom, 'start');
+      const endMs = parseVoucherSchemaDate(data.validUntil, 'end');
+      return !Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs >= startMs;
+    },
+    {
+      message: 'Tanggal akhir berlaku voucher tidak boleh lebih awal dari tanggal mulai.',
+      path: ['validUntil'],
+    }
+  );
 
 export const consumeVoucherSchema = z.object({
   code: z.string().trim().min(1, 'Kode voucher wajib disertakan.'),

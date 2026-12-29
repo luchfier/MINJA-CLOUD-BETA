@@ -44,13 +44,19 @@ export class AccessCodeService {
     let finalAmount = dto.amount || 0;
     let packageName = dto.type === 'EXTRA_PRINT' ? `Cetak Tambahan (${dto.extraPrints || 1} Lembar)` : 'Custom Nominal';
 
-    // Jika packageId diberikan, gunakan harga resmi dari database (Server-Side Price Authority)
+    // Jika packageId diberikan, gunakan harga resmi dari database (Server-Side Price Authority + Isolasi Mitra)
     if (dto.packageId) {
       const pkg = await this.prisma.package.findUnique({
         where: { id: dto.packageId },
       });
       if (!pkg) {
-        throw new Error('Paket foto tidak ditemukan');
+        throw new AppError(404, ErrorCode.NOT_FOUND, 'Paket foto tidak ditemukan.');
+      }
+      if (!pkg.isActive) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Paket foto sedang tidak aktif.');
+      }
+      if (dto.partnerId && pkg.partnerId && pkg.partnerId !== dto.partnerId) {
+        throw new AppError(403, ErrorCode.FORBIDDEN, 'Paket foto bukan milik mitra Anda.');
       }
       finalAmount = pkg.price;
       packageName = pkg.name;
@@ -197,11 +203,23 @@ export class AccessCodeService {
         );
       }
 
-      // Update paket sesi jika kode akses terikat ke paket tertentu
+      // Update paket sesi & seluruh kuotanya secara konsisten jika kode akses terikat ke paket tertentu
       let finalPackageId = session.packageId;
-      if (accessCode.packageId && accessCode.packageId !== session.packageId) {
+      const packageChanged = Boolean(accessCode.packageId && accessCode.packageId !== session.packageId);
+      if (packageChanged) {
         finalPackageId = accessCode.packageId;
       }
+      const pkg = accessCode.package;
+      const packageSyncFields: Record<string, unknown> =
+        packageChanged && pkg
+          ? {
+              ...(pkg.name ? { packageName: pkg.name } : {}),
+              ...(typeof pkg.maxShots === 'number' ? { maxShots: pkg.maxShots } : {}),
+              ...(typeof pkg.maxSelections === 'number' ? { maxSelections: pkg.maxSelections } : {}),
+              ...(typeof pkg.defaultPrints === 'number' ? { totalPrints: pkg.defaultPrints } : {}),
+              ...(typeof pkg.durationSeconds === 'number' ? { durationSeconds: pkg.durationSeconds } : {}),
+            }
+          : {};
 
       // 3. Ubah status kode akses menjadi USED secara ATOMIC (cegah 2 request paralel menebus 1 PASS)
       const claimed = await tx.accessCode.updateMany({
@@ -240,13 +258,21 @@ export class AccessCodeService {
         },
       });
 
-      // 5. Update status Sesi Kiosk menjadi PAYMENT_CONFIRMED & LUNAS
+      // 5. Update status Sesi Kiosk menjadi PAYMENT_CONFIRMED & LUNAS (selaraskan kuota paket PASS)
+      const resolvedBasePrice =
+        packageChanged && pkg && typeof pkg.price === 'number' && pkg.price > 0
+          ? pkg.price
+          : session.basePrice > 0
+            ? session.basePrice
+            : accessCode.amount;
+
       const updatedSession = await tx.session.update({
         where: { id: sessionId },
         data: {
           packageId: finalPackageId,
+          ...packageSyncFields,
           state: 'PAYMENT_CONFIRMED',
-          basePrice: session.basePrice > 0 ? session.basePrice : accessCode.amount,
+          basePrice: resolvedBasePrice,
           totalPrice: accessCode.amount,
         },
         include: {
@@ -411,13 +437,10 @@ export class AccessCodeService {
         });
       }
 
-      // Hindari tabrakan unique constraint jika sesi sudah terikat kode sesi awal
-      const hasExistingPassLink = await tx.accessCode.findFirst({
-        where: { usedSessionId: sessionId },
-      });
-      const safeUsedSessionId = hasExistingPassLink ? null : sessionId;
-
-      // 3. Ubah status kode akses menjadi USED secara ATOMIC (cegah double-redemption paralel)
+      // Jangan mengikat kolom unique 1:1 `usedSessionId` pada tiket EXTRA_PRINT agar:
+      // 1) Dua penebusan cetak tambahan paralel pada sesi yang sama tidak memicu error P2002,
+      // 2) Sesi QRIS yang menebus extra print tidak salah diklasifikasikan sebagai sesi CASH_PASS.
+      // Tautan sesi tetap tercatat penuh pada tabel Payment.sessionId & AuditLog.details.sessionId.
       const claimedExtra = await tx.accessCode.updateMany({
         where: {
           id: accessCode.id,
@@ -427,7 +450,7 @@ export class AccessCodeService {
         data: {
           status: AccessCodeStatus.USED,
           usedAt: now,
-          usedSessionId: safeUsedSessionId,
+          usedSessionId: null,
         },
       });
 
@@ -454,13 +477,13 @@ export class AccessCodeService {
         },
       });
 
-      // 5. Update kuota & biaya lembar cetak tambahan sesi
+      // 5. Update kuota & biaya lembar cetak tambahan sesi secara ATOMIC ({ increment } — anti lost-update)
       const updatedSession = await tx.session.update({
         where: { id: sessionId },
         data: {
-          additionalPrints: (session.additionalPrints || 0) + grantedPrints,
-          additionalPrintCost: (session.additionalPrintCost || 0) + accessCode.amount,
-          totalPrice: (session.totalPrice || 0) + accessCode.amount,
+          additionalPrints: { increment: grantedPrints },
+          additionalPrintCost: { increment: accessCode.amount },
+          totalPrice: { increment: accessCode.amount },
         },
         include: {
           package: true,

@@ -39,15 +39,20 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   });
 
   useEffect(() => {
-    // Portal manajemen (/owner, /partner, /operator di rich.minja.my.id) tidak memakai tema publik -> hemat egress /api/settings (20+ KB JSON)
+    // Portal manajemen (rich.minja.my.id atau rute manajemen di localhost) tidak memakai tema publik -> hemat egress /api/settings.
+    // Khusus minja.my.id/partner (halaman publik Kemitraan Kafe), tetap memuat branding publik!
     if (typeof window !== 'undefined') {
       const host = window.location.hostname.toLowerCase();
       const pathname = window.location.pathname.toLowerCase();
+      const isMainBrandDomain = host === 'minja.my.id' || host === 'www.minja.my.id';
+      const isRichHost = host.startsWith('rich.');
       const isManagementPortal =
-        host === 'rich.minja.my.id' ||
-        pathname.startsWith('/owner') ||
-        pathname.startsWith('/partner') ||
-        pathname.startsWith('/operator');
+        isRichHost ||
+        (!isMainBrandDomain &&
+          (pathname.startsWith('/owner') ||
+            pathname.startsWith('/partner') ||
+            pathname.startsWith('/operator') ||
+            pathname.startsWith('/kasir')));
       if (isManagementPortal) {
         return;
       }

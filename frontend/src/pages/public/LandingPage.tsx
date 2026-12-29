@@ -19,10 +19,12 @@ import { AboutMinjaView } from './landing/views/AboutMinjaView';
 import { RentEventView } from './landing/views/RentEventView';
 import { PartnerCafeView } from './landing/views/PartnerCafeView';
 
-function sanitizeWhatsappNumber(raw?: string | null): string {
+export function sanitizeWhatsappNumber(raw?: string | null): string {
   const digits = (raw || '').replace(/\D/g, '');
   if (!digits) return '6281321699090';
+  if (digits.startsWith('0062')) return `62${digits.slice(4)}`;
   if (digits.startsWith('0')) return `62${digits.slice(1)}`;
+  if (digits.startsWith('8')) return `62${digits}`;
   return digits;
 }
 

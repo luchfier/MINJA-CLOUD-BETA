@@ -139,6 +139,7 @@ export const OperatorPortal: React.FC = () => {
     setOperatorToken(null);
     setOperatorInfo(null);
     setPin('');
+    sessionStorage.removeItem('minja_operator_kiosk_id');
     selectedKioskIdRef.current = '';
     setSelectedKioskId('');
     setKioskStatus(null);
@@ -147,6 +148,9 @@ export const OperatorPortal: React.FC = () => {
     setShiftSummary(null);
     setGeneratedPassResult(null);
     setReceiptPassData(null);
+    setPassToRevoke(null);
+    setShowClosingShiftModal(false);
+    setShowPaperModal(false);
     setSelectedSessionForReprint(null);
     setSessionToEmail(null);
   }, []);
@@ -181,6 +185,8 @@ export const OperatorPortal: React.FC = () => {
   const [shiftSummary, setShiftSummary] = useState<{
     todayDate: string;
     totalCashAmount: number;
+    sessionCashAmount?: number;
+    extraPrintCashAmount?: number;
     totalPasses: number;
     usedPasses: number;
     activePasses: number;
@@ -300,7 +306,9 @@ export const OperatorPortal: React.FC = () => {
       kioskStatus?.receiptHeader ||
       operatorInfo?.partnerName ||
       'MinjaPhotobooth';
-    const boothName = `[${kioskStatus?.code || 'BOOTH'}] ${kioskStatus?.name || 'Kiosk'}`;
+    const passBoothCode = passItem.kioskCode || kioskStatus?.code || 'BOOTH';
+    const passBoothTitle = passItem.kioskName || kioskStatus?.name || 'Kiosk';
+    const boothName = `[${passBoothCode}] ${passBoothTitle}`;
     const serviceName =
       passItem.type === 'EXTRA_PRINT'
         ? `Tambah Cetak (${passItem.extraPrints || 1} Lembar)`
@@ -352,15 +360,21 @@ export const OperatorPortal: React.FC = () => {
   const activeTabRef = useRef<'generator' | 'history' | 'reprint'>('generator');
   activeTabRef.current = activeTab;
   const isFetchingOperatorRef = useRef(false);
+  const operatorFetchSeqRef = useRef(0);
   const lastOperatorFetchAtRef = useRef(0);
 
-  // Load Kiosk Status, Recent Sessions, Operator Passes & Shift Summary (in-flight guard + tab-aware pada silent poll + auto-recovery stale kioskId)
+  // Load Kiosk Status, Recent Sessions, Operator Passes & Shift Summary
+  // Memakai sequence counter agar pergantian multi-booth & refresh pasca-mutasi TIDAK pernah ter-drop oleh background poll,
+  // dan respons lama tidak menimpa state booth terbaru.
   const fetchAllOperatorData = useCallback(async (
     silent = false,
     overrideKioskId?: string,
-    hasRetriedStaleKiosk = false
+    hasRetriedStaleKiosk = false,
+    force = false
   ): Promise<void> => {
-    if (!operatorToken || isFetchingOperatorRef.current) return;
+    if (!operatorToken) return;
+    if (silent && !force && isFetchingOperatorRef.current) return;
+    const reqSeq = ++operatorFetchSeqRef.current;
     isFetchingOperatorRef.current = true;
     lastOperatorFetchAtRef.current = Date.now();
     if (!silent) setIsLoading(true);
@@ -369,7 +383,7 @@ export const OperatorPortal: React.FC = () => {
         ? overrideKioskId || undefined
         : selectedKioskIdRef.current || undefined;
     const currentTab = activeTabRef.current;
-    const fetchAll = !silent;
+    const fetchAll = !silent || force;
     let didDelegateRetry = false;
     try {
       const [kioskRes, sessionsRes, passesRes, shiftRes] = await Promise.all([
@@ -384,6 +398,9 @@ export const OperatorPortal: React.FC = () => {
           ? cloudApi.getOperatorShiftSummary(operatorToken)
           : Promise.resolve(null),
       ]);
+
+      // Abaikan hasil request yang sudah kedaluwarsa (tertimpa switch booth / refresh yang lebih baru)
+      if (reqSeq !== operatorFetchSeqRef.current) return;
 
       if (kioskRes.success && kioskRes.data) {
         const kioskObj = kioskRes.data.kiosk || kioskRes.data;
@@ -414,7 +431,7 @@ export const OperatorPortal: React.FC = () => {
           setSelectedKioskId('');
           didDelegateRetry = true;
           isFetchingOperatorRef.current = false;
-          await fetchAllOperatorData(silent, '', true);
+          await fetchAllOperatorData(silent, '', true, true);
           return;
         }
 
@@ -435,14 +452,14 @@ export const OperatorPortal: React.FC = () => {
         setShiftSummary(shiftRes.data);
       }
     } catch (err: any) {
-      if (!silent) {
+      if (reqSeq === operatorFetchSeqRef.current && !silent) {
         setStatusMessage({
           type: 'error',
           text: err?.message || 'Koneksi ke server terganggu. Coba segarkan kembali.',
         });
       }
     } finally {
-      if (!didDelegateRetry) {
+      if (!didDelegateRetry && reqSeq === operatorFetchSeqRef.current) {
         isFetchingOperatorRef.current = false;
         if (!silent) setIsLoading(false);
       }
@@ -555,7 +572,7 @@ export const OperatorPortal: React.FC = () => {
     selectedKioskIdRef.current = nextKioskId;
     setSelectedKioskId(nextKioskId);
     sessionStorage.setItem('minja_operator_kiosk_id', nextKioskId);
-    void fetchAllOperatorData(false, nextKioskId);
+    void fetchAllOperatorData(false, nextKioskId, false, true);
   };
 
   const handleExtraPrintsChange = (prints: number) => {
@@ -591,6 +608,14 @@ export const OperatorPortal: React.FC = () => {
         : extraPrints * 15000
       : Math.max(0, parsedRaw);
 
+    if (finalAmount === 0 && passNote.trim().length < 5) {
+      setStatusMessage({
+        type: 'error',
+        text: 'Tiket gratis / komplimen (Rp 0) wajib menyertakan alasan di kolom catatan (minimal 5 karakter).',
+      });
+      return;
+    }
+
     setIsGeneratingPass(true);
     try {
       const res = await cloudApi.operatorGeneratePass(operatorToken, {
@@ -610,7 +635,7 @@ export const OperatorPortal: React.FC = () => {
           type: 'success',
           text: `Kode akses tunai ${res.data.code} berhasil digenerate!`,
         });
-        fetchAllOperatorData(true);
+        void fetchAllOperatorData(true, undefined, false, true);
         if (autoPrintOnGenerate) {
           pendingAutoPrintRef.current = true;
           setReceiptPassData(res.data);
@@ -901,7 +926,7 @@ export const OperatorPortal: React.FC = () => {
 
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                PIN Kasir (4–8 Digit)
+                PIN Kasir (4–12 Karakter)
               </label>
               <div className="relative">
                 <input
@@ -909,7 +934,7 @@ export const OperatorPortal: React.FC = () => {
                   inputMode="numeric"
                   required
                   minLength={4}
-                  maxLength={8}
+                  maxLength={12}
                   value={pin}
                   onChange={(e) => setPin(e.target.value)}
                   placeholder="••••••"
@@ -965,12 +990,16 @@ export const OperatorPortal: React.FC = () => {
   const paperPct = Math.min(100, Math.max(0, Math.round((paperRemaining / paperRollCapacity) * 100)));
   const isLowPaper = paperRemaining <= 50;
   const isBoothOnline = Boolean(kioskStatus && kioskStatus.status !== 'OFFLINE');
-  const sessionCashToday = validTodayPasses
-    .filter((p) => p.type !== 'EXTRA_PRINT')
-    .reduce((sum, p) => sum + (p.amount || 0), 0);
-  const extraPrintCashToday = validTodayPasses
-    .filter((p) => p.type === 'EXTRA_PRINT')
-    .reduce((sum, p) => sum + (p.amount || 0), 0);
+  const sessionCashToday =
+    shiftSummary?.sessionCashAmount ??
+    validTodayPasses
+      .filter((p) => p.type !== 'EXTRA_PRINT')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
+  const extraPrintCashToday =
+    shiftSummary?.extraPrintCashAmount ??
+    validTodayPasses
+      .filter((p) => p.type === 'EXTRA_PRINT')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
   const shiftCashTotal = shiftSummary?.totalCashAmount ?? validTodayPasses.reduce((sum, p) => sum + (p.amount || 0), 0);
   const shiftTotalPasses = shiftSummary?.totalPasses ?? validTodayPasses.length;
   const shiftUsedPasses = shiftSummary?.usedPasses ?? validTodayPasses.filter((p) => getEffectivePassStatus(p) === 'USED').length;
@@ -2167,7 +2196,7 @@ export const OperatorPortal: React.FC = () => {
                       kioskStatus?.receiptHeader ||
                       operatorInfo?.receiptHeader ||
                       'MINJA PHOTOBOOTH',
-                    branchName: `[${kioskStatus?.code || 'BOOTH-1'}] ${kioskStatus?.name || 'Kiosk'}`,
+                    branchName: `[${receiptPassData.kioskCode || kioskStatus?.code || 'BOOTH-1'}] ${receiptPassData.kioskName || kioskStatus?.name || 'Kiosk'}`,
                     address: kioskStatus?.receiptAddress || kioskStatus?.receiptConfig?.address,
                     phone: kioskStatus?.partnerPhone || kioskStatus?.receiptConfig?.phone,
                     social: kioskStatus?.receiptSocial || kioskStatus?.receiptConfig?.social,
@@ -2184,7 +2213,7 @@ export const OperatorPortal: React.FC = () => {
                     ticketCode: receiptPassData.code,
                     createdAtText: new Date(receiptPassData.createdAt).toLocaleString('id-ID'),
                     cashierName: operatorInfo?.name || receiptPassData.cashierName || 'Petugas',
-                    kioskLabel: `[${kioskStatus?.code || 'BOOTH-1'}] ${kioskStatus?.name || 'Kiosk'}`,
+                    kioskLabel: `[${receiptPassData.kioskCode || kioskStatus?.code || 'BOOTH-1'}] ${receiptPassData.kioskName || kioskStatus?.name || 'Kiosk'}`,
                     note: receiptPassData.customerNote,
                     items: [
                       {

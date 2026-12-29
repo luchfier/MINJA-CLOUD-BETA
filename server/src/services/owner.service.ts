@@ -38,7 +38,7 @@ export class OwnerService {
       include: {
         deliveryJobs: true,
         kiosk: { select: { name: true } },
-        gallery: { select: { token: true } },
+        gallery: { select: { token: true, expiresAt: true } },
       },
     });
 
@@ -48,6 +48,14 @@ export class OwnerService {
 
     if (!session.gallery) {
       throw new AppError(400, ErrorCode.GALLERY_NOT_FOUND, 'Galeri foto digital belum tersedia untuk sesi ini.');
+    }
+
+    if (session.gallery.expiresAt && new Date() > new Date(session.gallery.expiresAt)) {
+      throw new AppError(
+        410,
+        ErrorCode.GALLERY_EXPIRED,
+        'Masa aktif galeri foto telah berakhir sehingga tautan tidak dapat dikirim ulang.'
+      );
     }
 
     const emailToSend =
@@ -172,6 +180,7 @@ export class OwnerService {
           lastHeartbeat: true,
           paperRemaining: true,
           paperRollCapacity: true,
+          disabledPackageIds: true,
           partnerId: true,
           partner: {
             select: { id: true, name: true, revenueSharePct: true },
@@ -231,7 +240,7 @@ export class OwnerService {
           select: {
             kioskId: true,
             basePrice: true,
-            accessCode: { select: { id: true } },
+            accessCode: { select: { id: true, type: true } },
           },
         },
       },
@@ -373,13 +382,19 @@ export class OwnerService {
           kioskRevenueMap.set(kioskId, kr);
         }
 
-        // Channel categorization
+        // Channel categorization: jangan salah golongkan sesi QRIS sebagai CASH_PASS hanya karena menebus EXTRA_PRINT
+        const normalizedPayType = String(p.paymentType || '').toLowerCase();
+        const isExplicitQris = normalizedPayType === 'qris' || normalizedPayType === 'doku_qris';
+        const hasSessionPass = Boolean(
+          p.session?.accessCode && (p.session.accessCode as any).type !== 'EXTRA_PRINT'
+        );
         const isCashPass =
-          p.paymentType === 'cash_access_code' ||
-          p.paymentType === 'access_code' ||
-          p.orderId.startsWith('CASH-CODE-') ||
-          Boolean(p.session?.accessCode);
-        const isCashDesk = p.paymentType === 'cash' && !isCashPass;
+          !isExplicitQris &&
+          (normalizedPayType === 'cash_access_code' ||
+            normalizedPayType === 'access_code' ||
+            p.orderId.startsWith('CASH-CODE-') ||
+            (hasSessionPass && normalizedPayType !== 'cash'));
+        const isCashDesk = normalizedPayType === 'cash' && !isCashPass;
 
         if (isExtra) {
           extraPrintsCount++;
@@ -873,7 +888,7 @@ export class OwnerService {
     const pinHash = await hashPin(newPin.trim());
     await this.prisma.operator.update({
       where: { id: operatorId },
-      data: { pinHash },
+      data: { pinHash, failedAttempts: 0, lockedUntil: null },
     });
 
     await this.prisma.auditLog.create({

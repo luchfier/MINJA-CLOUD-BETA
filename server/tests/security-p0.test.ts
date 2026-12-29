@@ -187,7 +187,7 @@ describe('Minja Cloud P0 Security Hardening', () => {
 
       const fileExpiredRes = await app.inject({
         method: 'GET',
-        url: '/api/public/gallery/MJA-20261115-0099/download/design_1.jpg?token=5555',
+        url: '/api/public/gallery/MJA-20261115-0099/download/design_1.jpg?token=5555-expiredtoken123456789012',
       });
       expect(fileExpiredRes.statusCode).toBe(410);
 

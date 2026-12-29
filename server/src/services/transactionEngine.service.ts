@@ -166,7 +166,9 @@ export class TransactionEngineService {
     periodLabel: string;
   } {
     const now = new Date();
-    if (filters?.dateMode === 'today' || filters?.isTodayOnly) {
+    const explicitMode = filters?.dateMode;
+
+    const resolveToday = () => {
       const { rangeStart: start, rangeEnd: end } = filters?.selectedDate
         ? calculateWibDateRange('custom', filters.selectedDate, filters.selectedDate)
         : calculateWibDateRange('today');
@@ -181,9 +183,9 @@ export class TransactionEngineService {
           timeZone: 'Asia/Jakarta',
         })})`,
       };
-    }
+    };
 
-    if (filters?.dateMode === 'monthly' || filters?.selectedMonth) {
+    const resolveMonthly = () => {
       const wibNow = new Date(Date.now() + 7 * 3600 * 1000);
       const defaultMonth = `${wibNow.getUTCFullYear()}-${String(wibNow.getUTCMonth() + 1).padStart(2, '0')}`;
       const monthStr = filters?.selectedMonth || defaultMonth;
@@ -198,9 +200,9 @@ export class TransactionEngineService {
         timeZone: 'Asia/Jakarta',
       });
       return { start, end, periodLabel: `Bulan ${monthName}` };
-    }
+    };
 
-    if (filters?.dateMode === 'custom' || filters?.startDate || filters?.endDate) {
+    const resolveCustom = () => {
       let start: Date | undefined;
       let end: Date | undefined;
       if (filters?.startDate && filters?.endDate) {
@@ -231,7 +233,25 @@ export class TransactionEngineService {
           })
         : 'Hari Ini';
       return { start, end, periodLabel: `Rentang (${s} - ${e})` };
+    };
+
+    // Mode eksplisit selalu menang penuh (mencegah selectedMonth membajak mode 'custom' atau 'all')
+    if (explicitMode) {
+      switch (explicitMode) {
+        case 'today':
+          return resolveToday();
+        case 'monthly':
+          return resolveMonthly();
+        case 'custom':
+          return resolveCustom();
+        case 'all':
+          return { periodLabel: 'Semua Waktu' };
+      }
     }
+
+    if (filters?.isTodayOnly) return resolveToday();
+    if (filters?.selectedMonth) return resolveMonthly();
+    if (filters?.startDate || filters?.endDate) return resolveCustom();
 
     return { periodLabel: 'Semua Waktu' };
   }

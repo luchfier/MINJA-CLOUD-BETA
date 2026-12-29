@@ -2,6 +2,7 @@
 // Service Manajemen Mitra Franchise / Pemilik Lokasi (Tier 2 RBAC)
 // Menangani pendaftaran partner, penetapan booth, omzet cabang, dan manajemen akun operator kasir
 
+import path from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import { AppError, ErrorCode } from '../types/common.types.js';
 import { hashPin, verifyPin, signCustomToken, calculateGraduatedLockout } from '../utils/auth.util.js';
@@ -10,7 +11,9 @@ import { formatSessionCode } from '../utils/session.util.js';
 import { AccessCodeService } from './accessCode.service.js';
 import { emailService } from './email.service.js';
 import { getEnv } from '../config/env.js';
-import { persistBrandingFile, cleanupOldBrandingFile } from './settings.service.js';
+import { persistBrandingFile, cleanupOldBrandingFile, sanitizeJsonPayload } from './settings.service.js';
+import { TransactionEngineService } from './transactionEngine.service.js';
+import { invalidateKioskHeartbeatCache } from './kiosk.service.js';
 import { withNewPaperEpoch } from '../utils/kioskConfig.util.js';
 import { queueRemoteCommand } from '../utils/remoteCommandQueue.util.js';
 import { logAuditEvent } from './audit.service.js';
@@ -235,28 +238,64 @@ export class PartnerService {
     if (input.receiptPaperWidth !== undefined) {
       data.receiptPaperWidth = input.receiptPaperWidth;
     }
+    let pendingLogoCleanup: { prevUrl: string | null | undefined; nextUrl: string | null; requiredPrefix: string } | null = null;
+    const safeOwnerTag = partnerId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const ownerLogoPrefix = `receipt_logo_${safeOwnerTag}_`;
+
     if (input.receiptConfig !== undefined) {
       const prevLogoUrl = (partner as any).receiptConfig?.logoUrl as string | null | undefined;
       if (input.receiptConfig && typeof input.receiptConfig === 'object') {
         const cleanConfig: Record<string, unknown> = { ...input.receiptConfig };
-        // HARD GUARDRAIL (Rule 8): Konversi logo raster ke file fisik; tolak SVG & larang simpan Base64 di Supabase
-        if (
-          cleanConfig.logoUrl &&
-          typeof cleanConfig.logoUrl === 'string' &&
-          cleanConfig.logoUrl.trim().toLowerCase().startsWith('data:')
-        ) {
-          cleanConfig.logoUrl = (await persistBrandingFile(cleanConfig.logoUrl, 'receipt_logo')) || null;
-        }
-        for (const [k, v] of Object.entries(cleanConfig)) {
-          if (typeof v === 'string' && (v.trim().toLowerCase().startsWith('data:') || v.length > 2000)) {
-            delete cleanConfig[k];
+        // HARD GUARDRAIL (Rule 8 + Anti Cross-Tenant File Delete):
+        // Logo struk mitra wajib berupa Data URL raster valid (disimpan ber-prefix partnerId) atau path miliknya sendiri.
+        if (cleanConfig.logoUrl !== undefined && cleanConfig.logoUrl !== null && cleanConfig.logoUrl !== '') {
+          if (typeof cleanConfig.logoUrl !== 'string') {
+            throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Format logoUrl tidak valid.');
           }
+          const trimmedLogo = cleanConfig.logoUrl.trim();
+          const lowerLogo = trimmedLogo.toLowerCase();
+          if (lowerLogo.startsWith('data:')) {
+            cleanConfig.logoUrl = (await persistBrandingFile(trimmedLogo, 'receipt_logo', partnerId)) || null;
+          } else if (trimmedLogo.startsWith('/storage/branding/')) {
+            const base = path.basename(trimmedLogo);
+            const isOwnScopedLogo = base.startsWith(ownerLogoPrefix);
+            const isUnchangedLegacyLogo = trimmedLogo === prevLogoUrl && base.startsWith('receipt_logo_');
+            if (!isOwnScopedLogo && !isUnchangedLegacyLogo) {
+              throw new AppError(
+                400,
+                ErrorCode.VALIDATION_ERROR,
+                'URL logo struk tidak valid atau bukan milik akun mitra ini.'
+              );
+            }
+            cleanConfig.logoUrl = `/storage/branding/${base}`;
+          } else {
+            throw new AppError(
+              400,
+              ErrorCode.VALIDATION_ERROR,
+              'Logo struk wajib diunggah sebagai gambar PNG/JPG/WebP yang sah.'
+            );
+          }
+        } else if (cleanConfig.logoUrl === '') {
+          cleanConfig.logoUrl = null;
         }
-        data.receiptConfig = cleanConfig;
-        await cleanupOldBrandingFile(prevLogoUrl, (cleanConfig.logoUrl as string | null) ?? null);
+
+        const sanitizedConfig = sanitizeJsonPayload(cleanConfig) as Record<string, unknown>;
+        if (cleanConfig.logoUrl !== undefined) {
+          sanitizedConfig.logoUrl = cleanConfig.logoUrl;
+        }
+        data.receiptConfig = sanitizedConfig;
+        pendingLogoCleanup = {
+          prevUrl: prevLogoUrl,
+          nextUrl: (sanitizedConfig.logoUrl as string | null) ?? null,
+          requiredPrefix: ownerLogoPrefix,
+        };
       } else {
         data.receiptConfig = input.receiptConfig;
-        await cleanupOldBrandingFile(prevLogoUrl, null);
+        pendingLogoCleanup = {
+          prevUrl: prevLogoUrl,
+          nextUrl: null,
+          requiredPrefix: ownerLogoPrefix,
+        };
       }
     }
     if (allowAdminFields && input.isActive !== undefined) {
@@ -268,8 +307,18 @@ export class PartnerService {
       data,
     });
 
+    // Hapus file logo lama HANYA SETELAH transaksi DB berhasil & terikat prefix partnerId
+    if (pendingLogoCleanup) {
+      await cleanupOldBrandingFile(pendingLogoCleanup.prevUrl, pendingLogoCleanup.nextUrl, {
+        requiredPrefix: pendingLogoCleanup.requiredPrefix,
+      });
+    }
+
     if (allowAdminFields && input.isActive !== undefined) {
       invalidatePartnerAuthCache(partnerId);
+    }
+    if (allowAdminFields && input.revenueSharePct !== undefined) {
+      TransactionEngineService.invalidateCache();
     }
 
     humanLogger.success('PARTNER', `Profil mitra diperbarui: [${updated.name}]`);
@@ -353,8 +402,12 @@ export class PartnerService {
       });
     });
 
-    // 7. Bersihkan file logo struk milik partner dari disk VPS agar tidak menumpuk
-    await cleanupOldBrandingFile(prevLogoUrl, null);
+    // 7. Bersihkan file logo struk milik partner dari disk VPS (ketat sesuai prefix partnerId / format legacy receipt_logo)
+    const safeOwnerTag = partnerId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    await cleanupOldBrandingFile(prevLogoUrl, null, {
+      requiredPrefix: `receipt_logo_${safeOwnerTag}_`,
+      allowLegacyReceiptLogo: true,
+    });
 
     await logAuditEvent(this.prisma, {
       action: 'PARTNER_DELETED',
@@ -386,13 +439,56 @@ export class PartnerService {
       throw new AppError(404, ErrorCode.NOT_FOUND, 'Kiosk tidak ditemukan.');
     }
 
-    const updated = await this.prisma.kiosk.update({
-      where: { id: kioskId },
-      data: { partnerId },
-      include: { partner: { select: { id: true, name: true, email: true } } },
-    });
+    if (partnerId !== null) {
+      const targetPartner = await this.prisma.partner.findUnique({
+        where: { id: partnerId },
+        select: { id: true },
+      });
+      if (!targetPartner) {
+        throw new AppError(404, ErrorCode.NOT_FOUND, 'Mitra tujuan tidak ditemukan.');
+      }
+    }
+
+    const ownerChanged = kiosk.partnerId !== partnerId;
+    const runReassign = async (tx: any) => {
+      if (ownerChanged) {
+        // Putuskan & nonaktifkan operator mitra lama yang terikat ke booth ini agar nol IDOR lintas-mitra
+        if (tx.operator?.updateMany) {
+          await tx.operator.updateMany({
+            where: partnerId ? { kioskId, partnerId: { not: partnerId } } : { kioskId },
+            data: { kioskId: null, isActive: false },
+          });
+        }
+        // Cabut kode PASS aktif milik mitra lama yang terikat pada booth ini
+        if (tx.accessCode?.updateMany) {
+          await tx.accessCode.updateMany({
+            where: {
+              kioskId,
+              status: { not: 'USED' },
+              usedSessionId: null,
+              ...(partnerId ? { partnerId: { not: partnerId } } : {}),
+            },
+            data: { status: 'REVOKED', kioskId: null },
+          });
+        }
+      }
+      return tx.kiosk.update({
+        where: { id: kioskId },
+        data: { partnerId },
+        include: { partner: { select: { id: true, name: true, email: true } } },
+      });
+    };
+
+    const updated =
+      typeof this.prisma.$transaction === 'function'
+        ? await this.prisma.$transaction((tx) => runReassign(tx))
+        : await runReassign(this.prisma);
 
     invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
+    if (ownerChanged) {
+      invalidateOperatorAuthCache();
+      TransactionEngineService.invalidateCache();
+    }
 
     return {
       id: updated.id,
@@ -912,7 +1008,6 @@ export class PartnerService {
         OR: [
           { partnerId },
           { operator: { partnerId } },
-          { kiosk: { partnerId } },
         ],
       },
       orderBy: { createdAt: 'desc' },
@@ -974,7 +1069,6 @@ export class PartnerService {
         OR: [
           { partnerId },
           { operator: { partnerId } },
-          { kiosk: { partnerId } },
         ],
       },
       include: {
@@ -992,7 +1086,7 @@ export class PartnerService {
   }
 
   /**
-   * Partner: Menghapus kode PASS (hanya untuk yang belum terpakai / non-USED)
+   * Partner: Menghapus kode PASS (hanya untuk yang belum terpakai / non-USED secara ATOMIC)
    */
   async deletePartnerPass(partnerId: string, passId: string) {
     const pass = await this.findPartnerPass(partnerId, passId);
@@ -1005,8 +1099,37 @@ export class PartnerService {
       );
     }
 
-    await (this.prisma.accessCode as any).delete({
-      where: { id: passId },
+    if (typeof (this.prisma.accessCode as any).deleteMany === 'function') {
+      const deleted = await (this.prisma.accessCode as any).deleteMany({
+        where: {
+          id: passId,
+          status: { not: 'USED' },
+          usedAt: null,
+          usedSessionId: null,
+        },
+      });
+      if (deleted.count !== 1) {
+        throw new AppError(
+          409,
+          ErrorCode.CONFLICT,
+          `Kode PASS [${pass.code}] tidak dapat dihapus karena baru saja digunakan di booth atau sudah terhapus.`
+        );
+      }
+    } else {
+      await (this.prisma.accessCode as any).delete({
+        where: { id: passId },
+      });
+    }
+
+    await logAuditEvent(this.prisma, {
+      action: 'PARTNER_DELETE_PASS',
+      details: {
+        partnerId,
+        passId,
+        code: pass.code,
+        previousStatus: pass.status,
+        amount: pass.amount,
+      },
     });
 
     humanLogger.warn('PASS', `Mitra menghapus Kode PASS [${pass.code}] (Status awal: ${pass.status})`);
@@ -1020,12 +1143,12 @@ export class PartnerService {
   }
 
   /**
-   * Partner: Membatalkan / me-revoke kode PASS yang masih aktif
+   * Partner: Membatalkan / me-revoke kode PASS yang masih aktif secara ATOMIC
    */
   async revokePartnerPass(partnerId: string, passId: string, reason?: string) {
     const pass = await this.findPartnerPass(partnerId, passId);
 
-    if (pass.status === 'USED' || pass.usedAt) {
+    if (pass.status === 'USED' || pass.usedAt || pass.usedSessionId) {
       throw new AppError(
         400,
         ErrorCode.VALIDATION_ERROR,
@@ -1043,34 +1166,73 @@ export class PartnerService {
       };
     }
 
-    const updated = await (this.prisma.accessCode as any).update({
-      where: { id: passId },
-      data: {
-        status: 'REVOKED',
+    const cleanReason = reason?.trim() || 'Dibatalkan oleh Mitra';
+    const nextNote = pass.customerNote
+      ? `${pass.customerNote} | [REVOKED: ${cleanReason}]`
+      : `[REVOKED: ${cleanReason}]`;
+
+    if (typeof (this.prisma.accessCode as any).updateMany === 'function') {
+      const updated = await (this.prisma.accessCode as any).updateMany({
+        where: {
+          id: passId,
+          status: { notIn: ['USED', 'REVOKED'] },
+          usedAt: null,
+          usedSessionId: null,
+        },
+        data: {
+          status: 'REVOKED',
+          customerNote: nextNote,
+        },
+      });
+      if (updated.count !== 1) {
+        throw new AppError(
+          409,
+          ErrorCode.CONFLICT,
+          `Kode PASS [${pass.code}] gagal dibatalkan karena baru saja digunakan di booth.`
+        );
+      }
+    } else {
+      await (this.prisma.accessCode as any).update({
+        where: { id: passId },
+        data: {
+          status: 'REVOKED',
+          customerNote: nextNote,
+        },
+      });
+    }
+
+    await logAuditEvent(this.prisma, {
+      action: 'PARTNER_REVOKE_PASS',
+      details: {
+        partnerId,
+        passId,
+        code: pass.code,
+        amount: pass.amount,
+        reason: cleanReason,
       },
     });
 
     humanLogger.warn(
       'PASS',
-      `Mitra membatalkan Kode PASS [${pass.code}] - Alasan: ${reason || 'Dibatalkan oleh Mitra'}`
+      `Mitra membatalkan Kode PASS [${pass.code}] - Alasan: ${cleanReason}`
     );
 
     return {
       success: true,
-      passId: updated.id,
-      code: updated.code,
-      status: updated.status,
+      passId,
+      code: pass.code,
+      status: 'REVOKED',
       message: `Kode PASS ${pass.code} berhasil dibatalkan. Kode tidak dapat digunakan lagi di booth.`,
     };
   }
 
   /**
-   * Partner: Memperpanjang masa kedaluwarsa kode PASS
+   * Partner: Memperpanjang masa kedaluwarsa kode PASS secara ATOMIC (dilarang menghidupkan kembali PASS USED/REVOKED)
    */
   async extendPartnerPass(partnerId: string, passId: string, hours = 24) {
     const pass = await this.findPartnerPass(partnerId, passId);
 
-    if (pass.status === 'USED' || pass.usedAt) {
+    if (pass.status === 'USED' || pass.usedAt || pass.usedSessionId) {
       throw new AppError(
         400,
         ErrorCode.VALIDATION_ERROR,
@@ -1078,31 +1240,73 @@ export class PartnerService {
       );
     }
 
+    if (pass.status === 'REVOKED') {
+      throw new AppError(
+        400,
+        ErrorCode.VALIDATION_ERROR,
+        'Kode PASS yang sudah dibatalkan (REVOKED) tidak dapat diaktifkan kembali. Terbitkan kode PASS baru bila diperlukan.'
+      );
+    }
+
+    const safeHours = Math.max(1, Math.min(168, Math.round(hours || 24)));
     const now = new Date();
     const currentExpires = new Date(pass.expiresAt);
     const baseTime = currentExpires > now ? currentExpires.getTime() : now.getTime();
-    const newExpiresAt = new Date(baseTime + hours * 3600 * 1000);
+    const newExpiresAt = new Date(baseTime + safeHours * 3600 * 1000);
 
-    const updated = await (this.prisma.accessCode as any).update({
-      where: { id: passId },
-      data: {
-        expiresAt: newExpiresAt,
-        status: 'ACTIVE',
+    if (typeof (this.prisma.accessCode as any).updateMany === 'function') {
+      const updated = await (this.prisma.accessCode as any).updateMany({
+        where: {
+          id: passId,
+          status: { in: ['ACTIVE', 'EXPIRED'] },
+          usedAt: null,
+          usedSessionId: null,
+        },
+        data: {
+          expiresAt: newExpiresAt,
+          status: 'ACTIVE',
+        },
+      });
+      if (updated.count !== 1) {
+        throw new AppError(
+          409,
+          ErrorCode.CONFLICT,
+          `Kode PASS [${pass.code}] tidak dapat diperpanjang karena statusnya baru saja berubah (terpakai/dibatalkan).`
+        );
+      }
+    } else {
+      await (this.prisma.accessCode as any).update({
+        where: { id: passId },
+        data: {
+          expiresAt: newExpiresAt,
+          status: 'ACTIVE',
+        },
+      });
+    }
+
+    await logAuditEvent(this.prisma, {
+      action: 'PARTNER_EXTEND_PASS',
+      details: {
+        partnerId,
+        passId,
+        code: pass.code,
+        addedHours: safeHours,
+        newExpiresAt: newExpiresAt.toISOString(),
       },
     });
 
     humanLogger.info(
       'PASS',
-      `Mitra memperpanjang masa berlaku Kode PASS [${pass.code}] sebesar +${hours} jam (Hingga ${newExpiresAt.toISOString()})`
+      `Mitra memperpanjang masa berlaku Kode PASS [${pass.code}] sebesar +${safeHours} jam (Hingga ${newExpiresAt.toISOString()})`
     );
 
     return {
       success: true,
-      passId: updated.id,
-      code: updated.code,
+      passId,
+      code: pass.code,
       status: 'ACTIVE',
       expiresAt: newExpiresAt.toISOString(),
-      message: `Masa berlaku Kode PASS ${pass.code} berhasil diperpanjang +${hours} jam.`,
+      message: `Masa berlaku Kode PASS ${pass.code} berhasil diperpanjang +${safeHours} jam.`,
     };
   }
 
@@ -1155,6 +1359,12 @@ export class PartnerService {
       })
       : kiosk;
 
+    // Invalidasi cache heartbeat & auth booth secara instan agar refill kertas tidak ditimpa balik oleh heartbeat lama
+    if (Object.keys(updateData).length > 0) {
+      invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
+      invalidateKioskHeartbeatCache({ kioskId, apiKey: kiosk.apiKey });
+    }
+
     const isTrackingEnabled = Array.isArray(updated.disabledPackageIds) &&
       updated.disabledPackageIds.includes(CONFIG_KEY);
 
@@ -1203,6 +1413,25 @@ export class PartnerService {
     const updated = await this.prisma.kiosk.update({
       where: { id: kioskId },
       data,
+      select: {
+        id: true,
+        code: true,
+        name: true,
+        location: true,
+        status: true,
+        paperRemaining: true,
+        paperRollCapacity: true,
+        printerStatus: true,
+        cameraStatus: true,
+        isLocked: true,
+        lockReason: true,
+        disabledPackageIds: true,
+        lastHeartbeat: true,
+        appVersion: true,
+        partnerId: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     });
 
     if (kiosk.apiKey) {
@@ -2214,10 +2443,29 @@ export class PartnerService {
     }
 
     if (activeSession) {
+      // Jangan pernah menimpa transaksi yang sudah lunas (settlement) menjadi TEST_BYPASS Rp 0
+      const alreadySettled =
+        Array.isArray(activeSession.payments) &&
+        activeSession.payments.some((p: any) => p.transactionStatus === 'settlement');
+      if (alreadySettled) {
+        throw new AppError(
+          409,
+          ErrorCode.CONFLICT,
+          'Sesi aktif ini sudah memiliki pembayaran lunas (settlement) dan tidak dapat di-bypass menjadi Rp 0.'
+        );
+      }
+
       const now = new Date();
-      if (activeSession.payments && activeSession.payments.length > 0) {
+      const hasPendingPayment =
+        Array.isArray(activeSession.payments) &&
+        activeSession.payments.some((p: any) => p.transactionStatus === 'pending');
+
+      if (hasPendingPayment) {
         await this.prisma.payment.updateMany({
-          where: { sessionId: activeSession.id },
+          where: {
+            sessionId: activeSession.id,
+            transactionStatus: 'pending',
+          },
           data: {
             transactionStatus: 'settlement',
             paymentType: 'TEST_BYPASS',
@@ -2260,6 +2508,19 @@ export class PartnerService {
         createdAt: new Date().toISOString(),
       });
 
+      await logAuditEvent(this.prisma, {
+        action: 'PARTNER_REMOTE_BYPASS',
+        details: {
+          partnerId,
+          partnerName: kiosk.partner.name,
+          kioskId: kiosk.id,
+          kioskCode: kiosk.code,
+          mode: 'SESSION_BYPASS',
+          sessionId: activeSession.id,
+        },
+      });
+      TransactionEngineService.invalidateCache();
+
       humanLogger.success('KIOSK', `Mitra [${kiosk.partner.name}] meloloskan pembayaran (Bypass Mode Test) sesi aktif [${activeSession.id.slice(-6).toUpperCase()}] di booth [${kiosk.code}] (Gross Rp 0)`);
 
       return {
@@ -2270,15 +2531,7 @@ export class PartnerService {
       };
     }
 
-    // 2. Jika tidak ada sesi aktif di DB Cloud (termasuk sesi QRIS/Cash Local-First), kirim sinyal bypass langsung via heartbeat sekaligus siapkan PASS bypass cadangan
-    queueRemoteCommand(kiosk.id, {
-      id: `cmd_bypass_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      type: 'BYPASS_PAYMENT',
-      reason: 'Bypass pembayaran jarak jauh oleh Mitra (Mode Test)',
-      requestedBy: kiosk.partner.name,
-      createdAt: new Date().toISOString(),
-    });
-
+    // 2. Jika tidak ada sesi pending di DB Cloud, terbitkan HANYA 1 kode PASS bypass sekali pakai (jangan kirim BYPASS_PAYMENT sekaligus agar tidak double-dispense 2 sesi gratis!)
     const accessCodeService = new AccessCodeService(this.prisma);
 
     const createdPass = await accessCodeService.createAccessCode({
@@ -2291,6 +2544,18 @@ export class PartnerService {
       cashierName: `Mitra (${kiosk.partner.name})`,
       expiresInHours: 24,
       partnerId,
+    });
+
+    await logAuditEvent(this.prisma, {
+      action: 'PARTNER_REMOTE_BYPASS',
+      details: {
+        partnerId,
+        partnerName: kiosk.partner.name,
+        kioskId: kiosk.id,
+        kioskCode: kiosk.code,
+        mode: 'PASS_CODE_GENERATED',
+        passCode: createdPass.code,
+      },
     });
 
     humanLogger.success('PASS', `Mitra [${kiosk.partner.name}] menerbitkan Kode PASS Bypass [${createdPass.code}] khusus booth [${kiosk.code}] (Mode Test Rp 0)`);

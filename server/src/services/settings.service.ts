@@ -55,7 +55,8 @@ export function ensureBrandingDir(): void {
  */
 export async function persistBrandingFile(
   sourceUrl: string | null | undefined,
-  type: 'logo' | 'wallpaper' | 'receipt_logo'
+  type: 'logo' | 'wallpaper' | 'receipt_logo',
+  ownerScopeId?: string | null
 ): Promise<string | null | undefined> {
   if (sourceUrl === null) return null;
   if (!sourceUrl || typeof sourceUrl !== 'string') return sourceUrl;
@@ -67,8 +68,25 @@ export async function persistBrandingFile(
 
   // Jika bukan Data URL (misal: sudah berupa /storage/branding/... atau https://...), validasi skema aman
   if (!lower.startsWith('data:')) {
-    if (lower.startsWith('javascript:') || lower.startsWith('vbscript:')) {
+    if (
+      lower.startsWith('javascript:') ||
+      lower.startsWith('vbscript:') ||
+      lower.startsWith('file:') ||
+      trimmed.startsWith('//')
+    ) {
       throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Skema URL gambar tidak diizinkan.');
+    }
+    const isAllowedPath =
+      trimmed.startsWith('/storage/branding/') ||
+      trimmed.startsWith('/icons/') ||
+      trimmed.startsWith('/images/') ||
+      lower.startsWith('https://');
+    if (!isAllowedPath) {
+      throw new AppError(
+        400,
+        ErrorCode.VALIDATION_ERROR,
+        'URL gambar harus berupa HTTPS atau path aset internal yang sah.'
+      );
     }
     return trimmed;
   }
@@ -104,7 +122,11 @@ export async function persistBrandingFile(
 
   try {
     ensureBrandingDir();
-    const fileName = `${type}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${detectedExt}`;
+    const safeOwner = ownerScopeId
+      ? String(ownerScopeId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+      : '';
+    const ownerPart = safeOwner ? `_${safeOwner}` : '';
+    const fileName = `${type}${ownerPart}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${detectedExt}`;
     const filePath = path.join(BRANDING_DIR, fileName);
     await fs.promises.writeFile(filePath, buffer);
     return `/storage/branding/${fileName}`;
@@ -123,7 +145,8 @@ export async function persistBrandingFile(
  */
 export async function cleanupOldBrandingFile(
   oldUrl: string | null | undefined,
-  newUrl: string | null | undefined
+  newUrl: string | null | undefined,
+  options?: { requiredPrefix?: string; allowLegacyReceiptLogo?: boolean }
 ): Promise<void> {
   if (!oldUrl || typeof oldUrl !== 'string') return;
   if (oldUrl === newUrl) return;
@@ -133,6 +156,15 @@ export async function cleanupOldBrandingFile(
 
   try {
     const fileName = path.basename(oldUrl);
+    if (options?.requiredPrefix && !fileName.startsWith(options.requiredPrefix)) {
+      const isLegacyOwnReceiptLogo = Boolean(
+        options.allowLegacyReceiptLogo &&
+          /^receipt_logo_\d{13}_[a-f0-9]{12}\.(png|jpg|webp)$/i.test(fileName)
+      );
+      if (!isLegacyOwnReceiptLogo) {
+        return;
+      }
+    }
     const filePath = path.join(BRANDING_DIR, fileName);
     if (fs.existsSync(filePath)) {
       await fs.promises.unlink(filePath);
@@ -142,31 +174,56 @@ export async function cleanupOldBrandingFile(
   }
 }
 
+const MAX_JSON_SANITIZE_DEPTH = 10;
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
- * Rekursif membersihkan payload JSON (pageBuilder, eventPackages, dsb.)
- * Menjamin database Supabase PostgreSQL ZERO binary dan zero Base64
+ * Rekursif membersihkan payload JSON (pageBuilder, eventPackages, receiptConfig, dsb.)
+ * Menjamin database Supabase PostgreSQL ZERO binary, zero Base64, dan aman dari prototype pollution / DoS rekursi.
  */
-export function sanitizeJsonPayload<T>(input: T): T {
+export function sanitizeJsonPayload<T>(input: T, depth = 0): T {
   if (input === null || input === undefined) return input;
+  if (depth > MAX_JSON_SANITIZE_DEPTH) return undefined as unknown as T;
 
   if (typeof input === 'string') {
-    if (input.trim().toLowerCase().startsWith('data:') || input.length > 20000) {
+    const lower = input.trim().toLowerCase();
+    if (
+      lower.startsWith('data:') ||
+      lower.startsWith('javascript:') ||
+      lower.startsWith('vbscript:') ||
+      input.length > 20000
+    ) {
       return '' as unknown as T;
     }
     return input;
   }
 
   if (Array.isArray(input)) {
-    return input.map((item) => sanitizeJsonPayload(item)) as unknown as T;
+    return input
+      .slice(0, 200)
+      .map((item) => sanitizeJsonPayload(item, depth + 1))
+      .filter((item) => item !== undefined) as unknown as T;
   }
 
   if (typeof input === 'object') {
     const sanitizedObj: Record<string, any> = {};
     for (const [key, val] of Object.entries(input)) {
-      if (typeof val === 'string' && (val.trim().toLowerCase().startsWith('data:') || val.length > 20000)) {
-        continue;
+      if (DANGEROUS_OBJECT_KEYS.has(key)) continue;
+      if (typeof val === 'string') {
+        const lower = val.trim().toLowerCase();
+        if (
+          lower.startsWith('data:') ||
+          lower.startsWith('javascript:') ||
+          lower.startsWith('vbscript:') ||
+          val.length > 20000
+        ) {
+          continue;
+        }
       }
-      sanitizedObj[key] = sanitizeJsonPayload(val);
+      const cleaned = sanitizeJsonPayload(val, depth + 1);
+      if (cleaned !== undefined) {
+        sanitizedObj[key] = cleaned;
+      }
     }
     return sanitizedObj as unknown as T;
   }
@@ -284,12 +341,22 @@ export class SettingsService {
     let newWallpaperUrl = settings.wallpaperUrl;
 
     if (typeof settings.logoUrl === 'string' && settings.logoUrl.startsWith('data:image/')) {
-      newLogoUrl = (await persistBrandingFile(settings.logoUrl, 'logo')) ?? null;
+      try {
+        newLogoUrl = (await persistBrandingFile(settings.logoUrl, 'logo')) ?? null;
+      } catch (err) {
+        console.warn('[SettingsService] Base64 logoUrl korup saat migrasi legacy, fallback ke null:', err);
+        newLogoUrl = null;
+      }
       needsUpdate = true;
     }
 
     if (typeof settings.wallpaperUrl === 'string' && settings.wallpaperUrl.startsWith('data:image/')) {
-      newWallpaperUrl = (await persistBrandingFile(settings.wallpaperUrl, 'wallpaper')) ?? null;
+      try {
+        newWallpaperUrl = (await persistBrandingFile(settings.wallpaperUrl, 'wallpaper')) ?? null;
+      } catch (err) {
+        console.warn('[SettingsService] Base64 wallpaperUrl korup saat migrasi legacy, fallback ke null:', err);
+        newWallpaperUrl = null;
+      }
       needsUpdate = true;
     }
 

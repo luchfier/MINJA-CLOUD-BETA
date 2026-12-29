@@ -2,7 +2,7 @@
 // State 3: Galeri Siap Unduh 1:1 Presisi dari Desain Resmi Stitch: "Portal Galeri Handphone - Tombol Simpan Interaktif Dinamis"
 // Menampilkan Segmented Control 3 Tab, Frame Asli Kiosk, Single Cut 3:2, Video Klip Momen, Countdown 48 Jam Realtime, dan Master ZIP
 
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { formatSessionDigits } from '../../../services/sessionHelper';
 import { useTheme } from '../../../contexts/ThemeContext';
 import { getApiBaseUrl } from '../../../services/cloudApi';
@@ -11,6 +11,15 @@ import { sanitizeInstagramHandle } from '../../../utils/formatters';
 
 const API_BASE = getApiBaseUrl().replace(/\/+$/, '');
 const MAX_ZIP_BYTES = 150 * 1024 * 1024;
+const SIGNED_URL_STALE_REFRESH_MS = 20 * 60 * 1000; // Refresh otomatis sebelum presigned URL R2 30 mnt kedaluwarsa
+
+function getStableItemId(item: GalleryItem, fallbackIdx?: number): string {
+  if (item.key) return item.key;
+  if (item.id) return item.id;
+  if (item.fileName) return `${item.fileType}:${item.fileName}`;
+  const baseUrl = (item.url || '').split('?')[0];
+  return baseUrl || `item_${fallbackIdx ?? 0}`;
+}
 
 function isVideoGalleryItem(item: GalleryItem): boolean {
   if (item.fileType === 'live_video') return true;
@@ -54,8 +63,9 @@ function computeCountdown(expiresAt: string): { hours: number; minutes: number; 
  */
 const GalleryCountdownBanner: React.FC<{
   expiresAt: string;
+  retentionHours?: number;
   onExpired?: () => void;
-}> = React.memo(({ expiresAt, onExpired }) => {
+}> = React.memo(({ expiresAt, retentionHours = 48, onExpired }) => {
   const [countdown, setCountdown] = useState(() => computeCountdown(expiresAt));
   const expiredTriggeredRef = useRef(false);
   const onExpiredRef = useRef(onExpired);
@@ -108,7 +118,7 @@ const GalleryCountdownBanner: React.FC<{
             Sisa Waktu Unduh
           </span>
           <span className="text-[12px] text-[#1a1b22] font-semibold">
-            Tersimpan aman 48 jam
+            Tersimpan aman {retentionHours} jam
           </span>
         </div>
       </div>
@@ -141,11 +151,13 @@ GalleryCountdownBanner.displayName = 'GalleryCountdownBanner';
 
 export interface GalleryItem {
   id?: string;
+  key?: string;
   fileType: 'layout_4r' | 'raw_photo' | 'live_video' | string;
   url: string;
   downloadUrl?: string;
   fileName?: string;
   sizeBytes?: number;
+  lastModifiedMs?: number;
 }
 
 export interface GalleryReadyViewProps {
@@ -155,6 +167,8 @@ export interface GalleryReadyViewProps {
   expiresAt: string;
   createdAt?: string;
   studioAddress?: string;
+  retentionHours?: number;
+  livePhotoEnabled?: boolean;
   items: GalleryItem[];
   onExpired?: () => void;
 }
@@ -166,6 +180,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   expiresAt,
   createdAt,
   studioAddress,
+  retentionHours = 48,
+  livePhotoEnabled,
   items,
   onExpired,
 }) => {
@@ -187,7 +203,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   const [zipError, setZipError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [copySuccess, setCopySuccess] = useState(false);
-  const [zoomPhotoUrl, setZoomPhotoUrl] = useState<string | null>(null);
+  const [zoomPhotoId, setZoomPhotoId] = useState<string | null>(null);
+  const [zoomPhotoFallbackUrl, setZoomPhotoFallbackUrl] = useState<string | null>(null);
   const [zoomImgFailed, setZoomImgFailed] = useState(false);
   const [pendingIosShare, setPendingIosShare] = useState<{
     file: File;
@@ -207,6 +224,39 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingIosShare]);
 
+  // Dynamic gallery items & realtime universal listener (Universal Live-Sync)
+  const [currentItems, setCurrentItems] = useState<GalleryItem[]>(items);
+  const itemsRef = useRef<GalleryItem[]>(items);
+  itemsRef.current = currentItems;
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
+  const lastSignedAtRef = useRef<number>(Date.now());
+  const refreshInFlightRef = useRef<boolean>(false);
+  const refreshedErrorKeysRef = useRef<Set<string>>(new Set());
+
+  const expectLiveVideo = livePhotoEnabled ?? (branding.livePhotoEnabled !== false);
+  const [isVideoChecking, setIsVideoChecking] = useState<boolean>(
+    expectLiveVideo && !items.some((i) => isVideoGalleryItem(i))
+  );
+
+  const activeZoomItem = useMemo(() => {
+    if (!zoomPhotoId) return null;
+    return currentItems.find((it) => getStableItemId(it) === zoomPhotoId) || null;
+  }, [currentItems, zoomPhotoId]);
+  const zoomPhotoUrl = activeZoomItem?.url || zoomPhotoFallbackUrl;
+
+  const openZoomPhoto = (item: GalleryItem) => {
+    setZoomPhotoId(getStableItemId(item));
+    setZoomPhotoFallbackUrl(item.url);
+    setZoomImgFailed(false);
+  };
+
+  const closeZoomPhoto = () => {
+    setZoomPhotoId(null);
+    setZoomPhotoFallbackUrl(null);
+    setZoomImgFailed(false);
+  };
+
   // Lightbox UX: tutup dengan tombol Escape & kunci scroll background saat terbuka
   useEffect(() => {
     if (!zoomPhotoUrl) return;
@@ -214,7 +264,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setZoomPhotoUrl(null);
+      if (e.key === 'Escape') closeZoomPhoto();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
@@ -223,24 +273,74 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     };
   }, [zoomPhotoUrl]);
 
-  // Dynamic gallery items & realtime universal listener (Universal Live-Sync)
-  const [currentItems, setCurrentItems] = useState<GalleryItem[]>(items);
-  const itemsRef = useRef<GalleryItem[]>(items);
-  itemsRef.current = currentItems;
-  const onExpiredRef = useRef(onExpired);
-  onExpiredRef.current = onExpired;
-
-  const [isVideoChecking, setIsVideoChecking] = useState<boolean>(
-    !items.some((i) => isVideoGalleryItem(i))
-  );
-
   useEffect(() => {
     setCurrentItems(items);
     itemsRef.current = items;
-    if (items.some((i) => isVideoGalleryItem(i))) {
+    lastSignedAtRef.current = Date.now();
+    refreshedErrorKeysRef.current.clear();
+    if (!expectLiveVideo || items.some((i) => isVideoGalleryItem(i))) {
       setIsVideoChecking(false);
     }
-  }, [items]);
+  }, [items, expectLiveVideo]);
+
+  // Refresh presigned URL R2 (otomatis dipicu bila tab kembali aktif >= 20 menit atau saat media 403 error sekali)
+  const refreshSignedUrls = useCallback(async () => {
+    if (!sessionId || refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    try {
+      const qToken = token ? `?token=${encodeURIComponent(token)}` : '';
+      const res = await fetch(`${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`);
+      if (!res.ok) {
+        if (res.status === 410) {
+          onExpiredRef.current?.();
+        }
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (!data?.success || !data?.data) return;
+      if (data.data.status === 'expired') {
+        onExpiredRef.current?.();
+        return;
+      }
+      if (Array.isArray(data.data.items) && data.data.items.length > 0) {
+        lastSignedAtRef.current = Date.now();
+        itemsRef.current = data.data.items;
+        setCurrentItems(data.data.items);
+        setZoomImgFailed(false);
+      }
+    } catch {
+      // Abaikan gangguan jaringan sementara
+    } finally {
+      refreshInFlightRef.current = false;
+    }
+  }, [sessionId, token]);
+
+  const handleMediaLoadError = useCallback(
+    (item?: GalleryItem | null) => {
+      const stableId = item ? getStableItemId(item) : '__zoom__';
+      if (refreshedErrorKeysRef.current.has(stableId)) {
+        return false;
+      }
+      refreshedErrorKeysRef.current.add(stableId);
+      void refreshSignedUrls();
+      return true;
+    },
+    [refreshSignedUrls]
+  );
+
+  // Auto-refresh presigned URL bila pelanggan kembali ke tab setelah >20 menit (sebelum batas 30 menit R2)
+  useEffect(() => {
+    if (!sessionId || typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (!document.hidden && Date.now() - lastSignedAtRef.current >= SIGNED_URL_STALE_REFRESH_MS) {
+        void refreshSignedUrls();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [sessionId, refreshSignedUrls]);
 
   const [selectedVideoIndex, setSelectedVideoIndex] = useState<number>(0);
 
@@ -290,12 +390,20 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     return `🎞️ Live Desain #${index + 1}`;
   };
 
-  // Universal Live-Sync Poller hemat egress: berhenti cepat bila video sudah lengkap atau stabil tanpa perubahan
+  // Universal Live-Sync Poller hemat egress: membandingkan item berdasarkan key stabil (bukan URL presigned yang berubah tiap request)
+  // sehingga <video> dan <img> tidak pernah me-remount ulang saat polling berjalan, dan berhenti cepat saat lengkap.
   useEffect(() => {
     if (!sessionId) return;
     const initialHasVideo = itemsRef.current.some((i) => isVideoGalleryItem(i));
-    if (initialHasVideo) {
+    const initialHasFrame = itemsRef.current.some((i) => i.fileType === 'layout_4r' && !isVideoGalleryItem(i));
+
+    if (!expectLiveVideo || initialHasVideo) {
       setIsVideoChecking(false);
+    }
+
+    // Jika fitur video nonaktif dan frame cetak sudah hadir, tidak perlu polling sia-sia
+    if (!expectLiveVideo && initialHasFrame) {
+      return;
     }
 
     let isMounted = true;
@@ -303,8 +411,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     let pollCount = 0;
     let consecutiveStablePolls = 0;
     // Jika video sudah hadir saat mount, cukup maks 2 pengecekan tambahan; bila belum, maks 8 x 6s (~48 detik)
-    const maxPolls = initialHasVideo ? 2 : 8;
-    const stableStopThreshold = initialHasVideo ? 2 : 4;
+    const maxPolls = initialHasVideo || !expectLiveVideo ? 2 : 8;
+    const stableStopThreshold = initialHasVideo || !expectLiveVideo ? 2 : 4;
 
     const poller = setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -339,14 +447,32 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
           }
 
           const prevItems = itemsRef.current;
-          const isChanged =
-            freshItems.length !== prevItems.length ||
-            freshItems.some((f, idx) => prevItems[idx]?.url !== f.url);
+          const prevById = new Map<string, GalleryItem>();
+          prevItems.forEach((p, idx) => prevById.set(getStableItemId(p, idx), p));
+
+          const prevSig = prevItems.map((p, idx) => `${getStableItemId(p, idx)}:${p.sizeBytes ?? ''}`).join('|');
+          const freshSig = freshItems.map((f, idx) => `${getStableItemId(f, idx)}:${f.sizeBytes ?? ''}`).join('|');
+          const isChanged = prevSig !== freshSig;
 
           if (isChanged) {
             consecutiveStablePolls = 0;
-            itemsRef.current = freshItems;
-            setCurrentItems(freshItems);
+            // Pertahankan URL presigned milik item lama yang masih segar agar <video>/<img> tidak reload ke 0:00
+            const shouldReuseMountedUrls = Date.now() - lastSignedAtRef.current < SIGNED_URL_STALE_REFRESH_MS;
+            const mergedItems = freshItems.map((f, idx) => {
+              const stableId = getStableItemId(f, idx);
+              const existing = prevById.get(stableId);
+              if (
+                shouldReuseMountedUrls &&
+                existing &&
+                existing.url &&
+                existing.sizeBytes === f.sizeBytes
+              ) {
+                return { ...f, url: existing.url };
+              }
+              return f;
+            });
+            itemsRef.current = mergedItems;
+            setCurrentItems(mergedItems);
           } else {
             consecutiveStablePolls++;
           }
@@ -374,15 +500,15 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       isMounted = false;
       clearInterval(poller);
     };
-  }, [sessionId, token]);
+  }, [sessionId, token, expectLiveVideo]);
 
   // Daftar frame aktif riil (fallback HANYA ke file gambar, tidak pernah video .mp4)
-  const displayFrames =
-    frameItems.length > 0
-      ? frameItems
-      : fallbackImageItems.length > 0
-        ? [fallbackImageItems[0]]
-        : [];
+  const hasRealFrames = frameItems.length > 0;
+  const displayFrames = hasRealFrames
+    ? frameItems
+    : fallbackImageItems.length > 0
+      ? [fallbackImageItems[0]]
+      : [];
   const isMultiFrame = displayFrames.length > 1;
 
   // Jaga agar index carousel & video tidak pernah out-of-bounds saat Live-Sync memperbarui daftar
@@ -673,7 +799,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
   const handleSaveZoomPhoto = async () => {
     if (!zoomPhotoUrl) return;
-    const matchedItem = currentItems.find((i) => i.url === zoomPhotoUrl);
+    const matchedItem = activeZoomItem || currentItems.find((i) => i.url === zoomPhotoUrl);
     const ext = getFileExtension(matchedItem, '.jpg');
     await universalDownload(zoomPhotoUrl, `Minja_Foto_HD_${sessionId}${ext}`, 'zoom', matchedItem?.downloadUrl);
   };
@@ -715,7 +841,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     }
   };
 
-  // Native Streaming ZIP Download (Anti-OOM RAM di iOS/Android & verifikasi prasyarat server agar tidak false-success)
+  // Native Streaming ZIP Download (Preflight slot/expiry/limit terlebih dahulu agar iOS Safari tidak diarahkan ke JSON error & bebas false-success)
   const handleDownloadZip = async () => {
     if (isZipping || currentItems.length === 0) return;
     if (!token) {
@@ -734,36 +860,30 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     setZipSuccess(false);
 
     try {
-      // Validasi status sesi & ketersediaan server sebelum memicu unduhan streaming agar tidak false-success saat offline/expired/disabled
+      // Validasi prasyarat nyata endpoint ZIP (slot aktif < 3, token valid, masa berlaku, batas 150 MB)
       const probeRes = await fetch(
-        `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status?token=${encodeURIComponent(token)}`,
+        `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/download-zip/preflight?token=${encodeURIComponent(token)}`,
         { signal: AbortSignal.timeout(8000) }
       );
-      if (!probeRes.ok) {
-        const errJson = await probeRes.json().catch(() => null);
+      const probeJson = await probeRes.json().catch(() => null);
+      if (!probeRes.ok || !probeJson?.success) {
         if (probeRes.status === 410) {
           onExpiredRef.current?.();
-          setZipError('Masa simpan galeri 48 jam telah berakhir.');
+          setZipError(`Masa simpan galeri ${retentionHours} jam telah berakhir.`);
         } else {
-          setZipError(errJson?.error?.message || `Gagal memulai unduhan ZIP (HTTP ${probeRes.status}).`);
+          setZipError(probeJson?.error?.message || `Gagal memulai unduhan ZIP (HTTP ${probeRes.status}).`);
         }
-        return;
-      }
-      const probeJson = await probeRes.json().catch(() => null);
-      if (probeJson?.data?.status === 'expired') {
-        onExpiredRef.current?.();
-        setZipError('Masa simpan galeri 48 jam telah berakhir.');
         return;
       }
 
       const zipUrl = `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/download-zip?token=${encodeURIComponent(token)}`;
       if (isIos) {
-        // Navigasi langsung pada attachment ZIP paling stabil di iOS Safari setelah async fetch (tidak tertahan user-gesture)
+        // Navigasi langsung pada attachment ZIP stabil di iOS Safari ketika preflight sudah menjamin 200 attachment
         window.location.assign(zipUrl);
       } else {
         const link = document.createElement('a');
         link.href = zipUrl;
-        link.download = `Minja_Semua_Foto_${sessionId}.zip`;
+        link.download = probeJson?.data?.zipFileName || `Minja_Semua_Foto_${sessionId}.zip`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
@@ -802,8 +922,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
         </div>
       </div>
 
-      {/* 2. Banner Countdown Mundur Realtime 48 Jam (Terisolasi 1 Hz) */}
-      <GalleryCountdownBanner expiresAt={expiresAt} onExpired={onExpired} />
+      {/* 2. Banner Countdown Mundur Realtime (Terisolasi 1 Hz) */}
+      <GalleryCountdownBanner expiresAt={expiresAt} retentionHours={retentionHours} onExpired={onExpired} />
 
       {/* Segmented Control Navigation Tabs (3 Tabs: Foto Frame, Single Cut, Live) */}
       <div className="w-full mb-3">
@@ -857,16 +977,24 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                     {isMultiFrame ? 'photo_library' : 'auto_awesome'}
                   </span>
                   <span className="text-[13px] text-[#1a1b22] font-semibold">
-                    {isMultiFrame ? `Desain Frame #${currentStripIndex + 1}` : 'Hasil Foto Frame Cetak'}
+                    {isMultiFrame
+                      ? `Desain Frame #${currentStripIndex + 1}`
+                      : hasRealFrames
+                        ? 'Hasil Foto Frame Cetak'
+                        : 'Pratinjau Foto Studio'}
                   </span>
                 </div>
                 {isMultiFrame ? (
                   <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#e8e7f1] text-[#47464b] font-semibold font-['JetBrains_Mono']">
                     {currentStripIndex + 1} / {displayFrames.length} Frame
                   </span>
-                ) : (
+                ) : hasRealFrames ? (
                   <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/60 font-semibold font-['JetBrains_Mono']">
                     Kualitas Cetak Studio
+                  </span>
+                ) : (
+                  <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200/60 font-semibold font-['JetBrains_Mono']">
+                    Bingkai Menyusul
                   </span>
                 )}
               </div>
@@ -890,15 +1018,16 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                     className="w-full overflow-x-auto no-scrollbar flex snap-x snap-mandatory scroll-smooth py-1 px-1 gap-4 items-center"
                   >
                     {displayFrames.map((frame, idx) => (
-                      <div key={frame.url || idx} className="snap-center shrink-0 w-full flex justify-center py-1 animate-in fade-in duration-300" data-strip-index={idx}>
+                      <div key={getStableItemId(frame, idx)} className="snap-center shrink-0 w-full flex justify-center py-1 animate-in fade-in duration-300" data-strip-index={idx}>
                         <div
-                          onClick={() => setZoomPhotoUrl(frame.url)}
+                          onClick={() => openZoomPhoto(frame)}
                           className="relative cursor-pointer group transition-transform duration-200 active:scale-[0.99] flex justify-center"
                           title="Ketuk untuk perbesar"
                         >
                           <img
                             src={frame.url}
                             alt={`Foto Frame ${idx + 1}`}
+                            onError={() => handleMediaLoadError(frame)}
                             className="w-auto max-h-[380px] sm:max-h-[420px] rounded-xl shadow-lg border border-zinc-200/80 object-contain bg-white"
                           />
                           <div className="absolute bottom-2.5 right-2.5 bg-black/60 backdrop-blur-md text-white text-[10px] px-2 py-0.5 rounded-full flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -923,13 +1052,14 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                 /* Frame Tunggal Bersih: Tanpa Panah & Tanpa Dots Mengganggu */
                 <div className="w-full flex justify-center py-1">
                   <div
-                    onClick={() => setZoomPhotoUrl(displayFrames[0]?.url || '')}
+                    onClick={() => openZoomPhoto(displayFrames[0])}
                     className="relative cursor-pointer group transition-transform duration-200 active:scale-[0.99] flex justify-center"
                     title="Ketuk untuk perbesar"
                   >
                     <img
                       src={displayFrames[0].url}
-                      alt="Foto Frame Minja"
+                      alt={hasRealFrames ? 'Foto Frame Minja' : 'Pratinjau Foto Studio'}
+                      onError={() => handleMediaLoadError(displayFrames[0])}
                       className="w-auto max-h-[400px] sm:max-h-[440px] rounded-xl shadow-lg border border-zinc-200/80 object-contain bg-white"
                     />
                     <div className="absolute bottom-2.5 right-2.5 bg-black/60 backdrop-blur-md text-white text-[10px] px-2 py-0.5 rounded-full flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -982,7 +1112,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                   <span>
                     {downloadingKey === 'strip'
                       ? 'Menyiapkan Foto...'
-                      : saveSuccess || `Download Frame ${currentStripIndex + 1}`}
+                      : saveSuccess || (hasRealFrames ? `Download Frame ${currentStripIndex + 1}` : 'Download Foto')}
                   </span>
                 </button>
               </div>
@@ -1010,13 +1140,18 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                 </div>
               ) : (
                 rawPhotos.map((photo, pIdx) => (
-                  <div key={photo.url || pIdx} className="flex flex-col bg-[#f4f2fd] rounded-xl p-2 shadow-sm border border-zinc-200/60 animate-in fade-in duration-300">
+                  <div key={getStableItemId(photo, pIdx)} className="flex flex-col bg-[#f4f2fd] rounded-xl p-2 shadow-sm border border-zinc-200/60 animate-in fade-in duration-300">
                     <div
-                      onClick={() => setZoomPhotoUrl(photo.url)}
+                      onClick={() => openZoomPhoto(photo)}
                       className="relative w-full aspect-[3/2] rounded-lg overflow-hidden bg-white cursor-pointer group"
                       title="Ketuk untuk perbesar"
                     >
-                      <img className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200" alt={`Pose Raw ${pIdx + 1}`} src={photo.url} />
+                      <img
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                        alt={`Pose Raw ${pIdx + 1}`}
+                        src={photo.url}
+                        onError={() => handleMediaLoadError(photo)}
+                      />
                       <span className="absolute top-1.5 left-1.5 bg-black/70 backdrop-blur px-1.5 py-0.5 rounded text-white font-['JetBrains_Mono'] text-[9px] font-bold">
                         RAW {String(pIdx + 1).padStart(2, '0')}
                       </span>
@@ -1061,10 +1196,10 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                   {videoItems.length > 1 && (
                     <div className="w-full flex items-center gap-1.5 p-1 bg-[#eeedf7] rounded-xl mb-3.5 overflow-x-auto no-scrollbar">
                       {videoItems.map((vItem, vIdx) => {
-                        const isSelected = activeVideo.url === vItem.url;
+                        const isSelected = getStableItemId(activeVideo) === getStableItemId(vItem, vIdx);
                         return (
                           <button
-                            key={vItem.url || vIdx}
+                            key={getStableItemId(vItem, vIdx)}
                             type="button"
                             onClick={() => setSelectedVideoIndex(vIdx)}
                             className={`flex-1 py-1.5 px-2.5 rounded-lg text-[12px] font-semibold tracking-tight transition-all duration-150 whitespace-nowrap cursor-pointer flex items-center justify-center gap-1 ${
@@ -1082,11 +1217,12 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
                   <div className="relative w-full min-h-[240px] max-h-[420px] rounded-xl overflow-hidden bg-black mx-auto flex items-center justify-center shadow-inner group">
                     <video
-                      key={activeVideo.url}
+                      key={getStableItemId(activeVideo)}
                       src={activeVideo.url}
                       controls
                       playsInline
                       preload="metadata"
+                      onError={() => handleMediaLoadError(activeVideo)}
                       className="w-full max-h-[420px] object-contain"
                     />
                     <div className="absolute top-3 left-3 flex items-center gap-1 bg-black/60 backdrop-blur px-2 py-0.5 rounded-full text-white pointer-events-none">
@@ -1286,13 +1422,13 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
           aria-modal="true"
           aria-label="Pratinjau foto resolusi penuh"
           className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
-          onClick={() => setZoomPhotoUrl(null)}
+          onClick={closeZoomPhoto}
         >
           <div className="relative max-w-sm w-full flex flex-col items-center" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
               aria-label="Tutup pratinjau"
-              onClick={() => setZoomPhotoUrl(null)}
+              onClick={closeZoomPhoto}
               className="absolute -top-12 right-0 w-9 h-9 rounded-full bg-white/20 text-white hover:bg-white/30 flex items-center justify-center cursor-pointer transition-colors"
             >
               <span className="material-symbols-outlined text-[20px]">close</span>
@@ -1306,7 +1442,12 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
               <img
                 src={zoomPhotoUrl}
                 alt="Pratinjau Foto"
-                onError={() => setZoomImgFailed(true)}
+                onError={() => {
+                  const retrying = handleMediaLoadError(activeZoomItem);
+                  if (!retrying) {
+                    setZoomImgFailed(true);
+                  }
+                }}
                 className="max-h-[75vh] w-auto rounded-xl shadow-2xl object-contain bg-white"
               />
             )}

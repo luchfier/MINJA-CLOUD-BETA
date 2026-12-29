@@ -240,6 +240,14 @@ export class OperatorService {
     }
 
     let k = operator.kiosk;
+    // Anti Cross-Tenant IDOR: jika booth yang terikat sudah dipindahkan ke mitra lain, tolak akses segera
+    if (k && operator.partnerId && k.partnerId !== undefined && k.partnerId !== operator.partnerId) {
+      throw new AppError(
+        403,
+        ErrorCode.FORBIDDEN,
+        'Booth yang ditugaskan sudah berpindah kepemilikan mitra. Hubungi pengelola cabang Anda.'
+      );
+    }
     let availableKiosks: Array<{
       id: string;
       code: string;
@@ -345,6 +353,12 @@ export class OperatorService {
     const validPasses = passesToday.filter((p) => p.status !== 'REVOKED');
     const revokedList = passesToday.filter((p) => p.status === 'REVOKED');
     const totalCashAmount = validPasses.reduce((sum, p) => sum + (p.amount || 0), 0);
+    const sessionCashAmount = validPasses
+      .filter((p) => p.type !== 'EXTRA_PRINT')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
+    const extraPrintCashAmount = validPasses
+      .filter((p) => p.type === 'EXTRA_PRINT')
+      .reduce((sum, p) => sum + (p.amount || 0), 0);
     const revokedAmount = revokedList.reduce((sum, p) => sum + (p.amount || 0), 0);
     const totalPasses = validPasses.length;
     const usedPasses = validPasses.filter((p) => p.status === 'USED').length;
@@ -357,6 +371,8 @@ export class OperatorService {
     return {
       todayDate: todayStart.toISOString(),
       totalCashAmount,
+      sessionCashAmount,
+      extraPrintCashAmount,
       totalPasses,
       usedPasses,
       activePasses,
@@ -385,6 +401,13 @@ export class OperatorService {
     }
 
     let targetKioskId = operator.kioskId;
+    if (targetKioskId && operator.kiosk && operator.partnerId && operator.kiosk.partnerId !== undefined && operator.kiosk.partnerId !== operator.partnerId) {
+      throw new AppError(
+        403,
+        ErrorCode.FORBIDDEN,
+        'Booth yang ditugaskan sudah berpindah kepemilikan mitra.'
+      );
+    }
     if (!targetKioskId && operator.partnerId) {
       if (input.kioskId) {
         const requested = await this.prisma.kiosk.findFirst({
@@ -404,15 +427,47 @@ export class OperatorService {
       }
     }
 
-    let finalAmount = input.amount !== undefined ? Math.max(0, input.amount) : 0;
+    if (input.amount !== undefined && input.amount < 0) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Nominal pembayaran tunai tidak boleh bernilai negatif.');
+    }
+
+    const cleanNote = (input.customerNote || '').trim();
+    let finalAmount: number;
     if (input.type === 'EXTRA_PRINT') {
       const count = input.extraPrints && input.extraPrints > 0 ? input.extraPrints : 1;
-      finalAmount = input.amount !== undefined ? Math.max(0, input.amount) : count * 15000;
+      finalAmount = input.amount !== undefined ? Math.round(input.amount) : count * 15000;
     } else if (input.packageId) {
       const pkg = await this.prisma.package.findUnique({ where: { id: input.packageId } });
-      if (pkg) {
-        finalAmount = input.amount !== undefined ? Math.max(0, input.amount) : pkg.price;
+      if (!pkg) {
+        throw new AppError(404, ErrorCode.NOT_FOUND, 'Paket foto tidak ditemukan.');
       }
+      if (!pkg.isActive) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Paket foto sedang tidak aktif.');
+      }
+      if (operator.partnerId && pkg.partnerId && pkg.partnerId !== operator.partnerId) {
+        throw new AppError(403, ErrorCode.FORBIDDEN, 'Paket foto bukan milik mitra Anda.');
+      }
+      finalAmount = input.amount !== undefined ? Math.round(input.amount) : pkg.price;
+      if (finalAmount > 0 && finalAmount < pkg.price && cleanNote.length < 5) {
+        throw new AppError(
+          400,
+          ErrorCode.VALIDATION_ERROR,
+          `Nominal di bawah harga paket (Rp ${pkg.price.toLocaleString('id-ID')}) wajib menyertakan alasan pada kolom catatan (minimal 5 karakter).`
+        );
+      }
+    } else {
+      if (input.amount === undefined) {
+        throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Pilih paket foto atau masukkan nominal pembayaran tunai.');
+      }
+      finalAmount = Math.round(input.amount);
+    }
+
+    if (finalAmount === 0 && cleanNote.length < 5) {
+      throw new AppError(
+        400,
+        ErrorCode.VALIDATION_ERROR,
+        'Tiket gratis / komplimen (Rp 0) wajib menyertakan alasan pada kolom catatan (minimal 5 karakter).'
+      );
     }
 
     const expiresInHours =
@@ -425,13 +480,28 @@ export class OperatorService {
       amount: finalAmount,
       type: input.type || 'SESSION',
       extraPrints: input.type === 'EXTRA_PRINT' ? (input.extraPrints || 1) : 0,
-      customerNote: input.customerNote || `Kasir: ${operator.name}`,
+      customerNote: cleanNote || `Kasir: ${operator.name}`,
       cashierName: operator.name,
       kioskId: targetKioskId || undefined,
       operatorId: operator.id,
       partnerId: operator.partnerId || undefined,
       expiresInHours,
     });
+
+    if (finalAmount === 0) {
+      await logAuditEvent(this.prisma, {
+        action: 'OPERATOR_COMPLIMENT_PASS',
+        details: {
+          operatorId: operator.id,
+          operatorName: operator.name,
+          kioskId: targetKioskId || null,
+          code: created.code,
+          type: created.type,
+          extraPrints: created.extraPrints,
+          reason: cleanNote,
+        },
+      });
+    }
 
     humanLogger.success('OPERATOR', `Kode Tunai diterbitkan oleh ${operator.name}: [${created.code}] (${created.type})`);
 
@@ -576,6 +646,13 @@ export class OperatorService {
     }
 
     let targetKioskId = operator.kioskId;
+    if (targetKioskId && operator.kiosk && operator.partnerId && operator.kiosk.partnerId !== undefined && operator.kiosk.partnerId !== operator.partnerId) {
+      throw new AppError(
+        403,
+        ErrorCode.FORBIDDEN,
+        'Booth yang ditugaskan sudah berpindah kepemilikan mitra.'
+      );
+    }
     if (!targetKioskId && operator.partnerId) {
       if (requestedKioskId) {
         const requested = await this.prisma.kiosk.findFirst({
@@ -635,6 +712,7 @@ export class OperatorService {
   async getRecentSessions(operatorId: string, limit = 10, requestedKioskId?: string) {
     const operator = await this.prisma.operator.findUnique({
       where: { id: operatorId },
+      include: { kiosk: { select: { id: true, partnerId: true } } },
     });
     if (!operator) {
       throw new AppError(404, ErrorCode.NOT_FOUND, 'Operator tidak ditemukan.');
@@ -642,6 +720,13 @@ export class OperatorService {
 
     let kioskFilter: any = null;
     if (operator.kioskId) {
+      if (operator.kiosk && operator.partnerId && operator.kiosk.partnerId !== undefined && operator.kiosk.partnerId !== operator.partnerId) {
+        throw new AppError(
+          403,
+          ErrorCode.FORBIDDEN,
+          'Booth yang ditugaskan sudah berpindah kepemilikan mitra.'
+        );
+      }
       kioskFilter = operator.kioskId;
     } else if (operator.partnerId) {
       const partnerKiosks = await this.prisma.kiosk.findMany({
@@ -676,7 +761,7 @@ export class OperatorService {
         package: { select: { id: true, name: true } },
         payments: { select: { id: true, orderId: true, grossAmount: true, transactionStatus: true } },
         accessCode: { select: { id: true, code: true, customerNote: true } },
-        photos: { select: { id: true, storageUrl: true }, take: 1 },
+        photos: { select: { id: true, storageUrl: true }, orderBy: { shotNumber: 'asc' }, take: 1 },
         gallery: { select: { token: true, expiresAt: true } },
         deliveryJobs: { select: { channel: true, email: true, status: true }, take: 5 },
       },
@@ -754,10 +839,14 @@ export class OperatorService {
 
     let session = operator.kioskId
       ? await this.prisma.session.findFirst({
-          where: { id: sessionId, kioskId: operator.kioskId },
+          where: {
+            id: sessionId,
+            kioskId: operator.kioskId,
+            ...(operator.partnerId ? { kiosk: { partnerId: operator.partnerId } } : {}),
+          },
           include: {
             deliveryJobs: true,
-            kiosk: { select: { name: true } },
+            kiosk: { select: { name: true, partnerId: true } },
             gallery: { select: { token: true, expiresAt: true } },
           },
         })
@@ -768,7 +857,7 @@ export class OperatorService {
         where: { id: sessionId, kiosk: { partnerId: operator.partnerId } },
         include: {
           deliveryJobs: true,
-          kiosk: { select: { name: true } },
+          kiosk: { select: { name: true, partnerId: true } },
           gallery: { select: { token: true, expiresAt: true } },
         },
       });
@@ -869,8 +958,12 @@ export class OperatorService {
 
     let session = targetKioskId
       ? await this.prisma.session.findFirst({
-          where: { id: sessionId, kioskId: targetKioskId },
-          include: { photos: { select: { storageUrl: true }, take: 1 } },
+          where: {
+            id: sessionId,
+            kioskId: targetKioskId,
+            ...(operator.partnerId ? { kiosk: { partnerId: operator.partnerId } } : {}),
+          },
+          include: { photos: { select: { storageUrl: true }, orderBy: { shotNumber: 'asc' }, take: 1 } },
         })
       : null;
 
@@ -880,7 +973,7 @@ export class OperatorService {
           id: sessionId,
           kiosk: { partnerId: operator.partnerId },
         },
-        include: { photos: { select: { storageUrl: true }, take: 1 } },
+        include: { photos: { select: { storageUrl: true }, orderBy: { shotNumber: 'asc' }, take: 1 } },
       });
     }
 

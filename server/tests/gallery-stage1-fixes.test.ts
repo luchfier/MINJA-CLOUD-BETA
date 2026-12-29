@@ -23,6 +23,7 @@ process.env['S3_ENDPOINT'] = 'https://r2.example.invalid';
 process.env['S3_ACCESS_KEY'] = 'AKIA_TEST';
 process.env['S3_SECRET_KEY'] = 'SECRET_TEST';
 process.env['R2_PUBLIC_DOMAIN'] = 'https://tampung.minja.my.id';
+process.env['R2_USE_SIGNED_URLS'] = 'false';
 reloadEnv();
 
 describe('Gallery Stage 1 Backend & R2 Fixes (100% Offline)', () => {
@@ -156,10 +157,15 @@ describe('Gallery Stage 1 Backend & R2 Fixes (100% Offline)', () => {
       storageMock as any
     );
 
-    await svc.getGalleryStatus('S-QR-1', '4321', { trackAccess: false });
+    // Direct endpoint wajib memakai token kriptografis penuh (menolak PIN 4-digit saja untuk mencegah brute-force)
+    await expect(svc.getGalleryStatus('S-QR-1', '4321', { trackAccess: false })).rejects.toMatchObject({
+      statusCode: 403,
+    });
+
+    await svc.getGalleryStatus('S-QR-1', '4321-abcdef1234567890abcdef12', { trackAccess: false });
     expect(increments).toBe(0);
 
-    await svc.getGalleryStatus('S-QR-1', '4321', { trackAccess: true });
+    await svc.getGalleryStatus('S-QR-1', '4321-abcdef1234567890abcdef12', { trackAccess: true });
     expect(increments).toBe(1);
   });
 
@@ -200,7 +206,7 @@ describe('Gallery Stage 1 Backend & R2 Fixes (100% Offline)', () => {
       storageMock as any
     );
 
-    const { archive, zipFileName, totalFiles } = await svc.streamGalleryZip('S-ZIP', '8888');
+    const { archive, zipFileName, totalFiles } = await svc.streamGalleryZip('S-ZIP', '8888-abcdef1234567890abcdef12');
     expect(totalFiles).toBe(2);
     expect(zipFileName).toMatch(/^Minja_Foto_.*\.zip$/);
 
@@ -246,7 +252,7 @@ describe('Gallery Stage 1 Backend & R2 Fixes (100% Offline)', () => {
     try {
       const res = await app.inject({
         method: 'GET',
-        url: '/api/public/gallery/S-DL-1/download/foto%20studio.jpg?token=2468&key=raw%2Ffoto%20studio.jpg',
+        url: '/api/public/gallery/S-DL-1/download/foto%20studio.jpg?token=2468-abcdef1234567890abcdef12&key=raw%2Ffoto%20studio.jpg',
       });
       expect(res.statusCode).toBe(200);
       expect(res.headers['content-type']).toBe('image/jpeg');

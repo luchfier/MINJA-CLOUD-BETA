@@ -88,6 +88,7 @@ interface CachedDokuOrder {
   settlementTime?: string;
   createdAtMs: number;
   lastQueryAtMs: number;
+  finalExpiryQueryAttempted?: boolean;
 }
 
 interface CachedToken {
@@ -290,6 +291,66 @@ export class DokuService {
     }
   }
 
+  private parseSafeDate(raw: unknown): Date {
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = new Date(raw.trim());
+      if (!Number.isNaN(parsed.getTime())) return parsed;
+    }
+    return new Date();
+  }
+
+  /**
+   * Mengirim permintaan SNAP BI terautentikasi dengan 1× auto-refresh B2B token bila DOKU membalas HTTP 401
+   */
+  private async sendSnapAuthenticatedPost(
+    endpointPath: string,
+    requestBody: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<Response> {
+    const env = getEnv();
+    const clientId = env.DOKU_CLIENT_ID.trim();
+    const secretKey = env.DOKU_SECRET_KEY.trim();
+    const minifiedBody = JSON.stringify(requestBody);
+
+    const execAttempt = async (forceRefreshToken: boolean): Promise<Response> => {
+      const token = await this.getB2BAccessToken(forceRefreshToken);
+      const timestamp = formatSnapWibTimestamp();
+      const externalId = `${Date.now()}${crypto.randomInt(100000, 999999)}`;
+      const signature = signSnapSymmetric({
+        method: 'POST',
+        endpointPath,
+        accessToken: token.accessToken,
+        body: minifiedBody,
+        timestamp,
+        secretKey,
+      });
+
+      return this.fetchImpl(`${this.getBaseUrl()}${endpointPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${token.accessToken}`,
+          'X-PARTNER-ID': clientId,
+          'X-EXTERNAL-ID': externalId,
+          'X-TIMESTAMP': timestamp,
+          'X-SIGNATURE': signature,
+          'CHANNEL-ID': 'H2H',
+        },
+        body: minifiedBody,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    };
+
+    let resp = await execAttempt(false);
+    if (resp.status === 401) {
+      tokenCache = null;
+      resp = await execAttempt(true);
+    }
+    return resp;
+  }
+
   /**
    * Mengambil B2B Access Token SNAP BI (cache otomatis di RAM hingga 60 detik sebelum kedaluwarsa)
    */
@@ -408,9 +469,73 @@ export class DokuService {
       };
     }
 
+    // Anti Cross-Booth Hijack & Anti Overwrite Settled Order
+    const cachedOrder = orderStatusCache.get(params.orderId);
+    if (cachedOrder) {
+      if (cachedOrder.kioskId && params.kioskId && cachedOrder.kioskId !== params.kioskId) {
+        throw new AppError(
+          403,
+          ErrorCode.FORBIDDEN,
+          'Akses ditolak: order pembayaran ini dimiliki oleh unit booth lain.'
+        );
+      }
+      if (cachedOrder.status === 'settlement') {
+        return {
+          success: false,
+          orderId: params.orderId,
+          isProduction: status.isProduction,
+          error: 'Order pembayaran ini sudah lunas dan tidak dapat ditimpa.',
+        };
+      }
+    }
+
+    if (this.prisma?.payment?.findUnique && params.kioskId) {
+      const existingPay = await this.prisma.payment
+        .findUnique({
+          where: { orderId: params.orderId },
+          select: {
+            transactionStatus: true,
+            session: { select: { kioskId: true } },
+          },
+        })
+        .catch(() => null);
+      if (existingPay) {
+        const payOwnerKioskId = existingPay.session?.kioskId || undefined;
+        if (payOwnerKioskId && params.kioskId && payOwnerKioskId !== params.kioskId) {
+          throw new AppError(
+            403,
+            ErrorCode.FORBIDDEN,
+            'Akses ditolak: order pembayaran ini dimiliki oleh unit booth lain.'
+          );
+        }
+        if (existingPay.transactionStatus === 'settlement') {
+          return {
+            success: false,
+            orderId: params.orderId,
+            isProduction: status.isProduction,
+            error: 'Order pembayaran ini sudah lunas dan tidak dapat ditimpa.',
+          };
+        }
+      }
+    }
+
+    if (this.prisma?.session?.findUnique && params.sessionId && params.kioskId) {
+      const existingSession = await this.prisma.session
+        .findUnique({
+          where: { id: params.sessionId },
+          select: { id: true, kioskId: true },
+        })
+        .catch(() => null);
+      if (existingSession && existingSession.kioskId && existingSession.kioskId !== params.kioskId) {
+        throw new AppError(
+          403,
+          ErrorCode.FORBIDDEN,
+          'Akses ditolak: sesi target dimiliki oleh unit booth lain.'
+        );
+      }
+    }
+
     const env = getEnv();
-    const clientId = env.DOKU_CLIENT_ID.trim();
-    const secretKey = env.DOKU_SECRET_KEY.trim();
     const merchantId = env.DOKU_MERCHANT_ID.trim();
     const terminalId = (params.kioskCode || env.DOKU_TERMINAL_ID || 'MJA01')
       .replace(/[^a-zA-Z0-9_-]/g, '')
@@ -438,34 +563,7 @@ export class DokuService {
     };
 
     try {
-      const token = await this.getB2BAccessToken();
-      const timestamp = formatSnapWibTimestamp();
-      const externalId = `${Date.now()}${crypto.randomInt(100000, 999999)}`;
-      const minifiedBody = JSON.stringify(requestBody);
-      const signature = signSnapSymmetric({
-        method: 'POST',
-        endpointPath: generatePath,
-        accessToken: token.accessToken,
-        body: minifiedBody,
-        timestamp,
-        secretKey,
-      });
-
-      const resp = await this.fetchImpl(`${this.getBaseUrl()}${generatePath}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          Authorization: `Bearer ${token.accessToken}`,
-          'X-PARTNER-ID': clientId,
-          'X-EXTERNAL-ID': externalId,
-          'X-TIMESTAMP': timestamp,
-          'X-SIGNATURE': signature,
-          'CHANNEL-ID': 'H2H',
-        },
-        body: minifiedBody,
-        signal: AbortSignal.timeout(12_000),
-      });
+      const resp = await this.sendSnapAuthenticatedPost(generatePath, requestBody, 12_000);
 
       const data: any = await resp.json().catch(() => ({}));
       const qrContent = String(data?.qrContent || '').trim();
@@ -564,8 +662,15 @@ export class DokuService {
       };
     }
 
-    // 2. Cek apakah QR sudah kedaluwarsa secara lokal
+    // 2. Cek apakah QR sudah kedaluwarsa secara lokal -> lakukan 1× verifikasi final ke DOKU sebelum menetapkan 'expire'
     if (cached && nowMs > cached.expiryTimeMs) {
+      if (!cached.finalExpiryQueryAttempted && this.getConfigStatus().configured) {
+        cached.finalExpiryQueryAttempted = true;
+        const finalCheck = await this.queryDokuTransactionStatus(cleanId, cached.referenceNo, cached);
+        if (finalCheck.status === 'settlement') {
+          return finalCheck;
+        }
+      }
       cached.status = 'expire';
       return {
         success: true,
@@ -705,8 +810,6 @@ export class DokuService {
     cached?: CachedDokuOrder
   ): Promise<DokuOrderStatusResult> {
     const env = getEnv();
-    const clientId = env.DOKU_CLIENT_ID.trim();
-    const secretKey = env.DOKU_SECRET_KEY.trim();
     const merchantId = env.DOKU_MERCHANT_ID.trim();
     const queryPath = env.DOKU_QR_QUERY_PATH || '/snap-adapter/b2b/v1.0/qr/qr-mpm-query';
 
@@ -718,34 +821,7 @@ export class DokuService {
     };
 
     try {
-      const token = await this.getB2BAccessToken();
-      const timestamp = formatSnapWibTimestamp();
-      const externalId = `${Date.now()}${crypto.randomInt(100000, 999999)}`;
-      const minifiedBody = JSON.stringify(bodyObj);
-      const signature = signSnapSymmetric({
-        method: 'POST',
-        endpointPath: queryPath,
-        accessToken: token.accessToken,
-        body: minifiedBody,
-        timestamp,
-        secretKey,
-      });
-
-      const resp = await this.fetchImpl(`${this.getBaseUrl()}${queryPath}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          Authorization: `Bearer ${token.accessToken}`,
-          'X-PARTNER-ID': clientId,
-          'X-EXTERNAL-ID': externalId,
-          'X-TIMESTAMP': timestamp,
-          'X-SIGNATURE': signature,
-          'CHANNEL-ID': 'H2H',
-        },
-        body: minifiedBody,
-        signal: AbortSignal.timeout(8000),
-      });
+      const resp = await this.sendSnapAuthenticatedPost(queryPath, bodyObj, 8000);
 
       const data: any = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -762,22 +838,54 @@ export class DokuService {
       const paidTime = data?.paidTime || data?.additionalInfo?.paidTime || data?.transactionDate;
       const resolvedRef = data?.originalReferenceNo || data?.referenceNo || referenceNo;
 
+      // Validasi mata uang & nominal settlement dari DOKU Query agar nominal kurang/non-IDR tidak pernah lolos
+      if (mappedStatus === 'settlement') {
+        const rawCurrency = data?.amount?.currency;
+        if (rawCurrency !== undefined && String(rawCurrency).toUpperCase() !== 'IDR') {
+          console.warn(`[DokuService] Tolak settlement query mata uang non-IDR (${rawCurrency}) untuk ${orderId}`);
+          return {
+            success: false,
+            orderId,
+            status: cached?.status || 'pending',
+            source: 'doku_query',
+            error: `Mata uang settlement DOKU tidak valid (${rawCurrency}).`,
+          };
+        }
+        const rawAmountValue = data?.amount?.value;
+        if (rawAmountValue !== undefined && cached && cached.grossAmount > 0) {
+          const paidAmt = Number(rawAmountValue);
+          if (!Number.isFinite(paidAmt) || Math.round(paidAmt) !== Math.round(cached.grossAmount)) {
+            console.warn(
+              `[DokuService] Tolak settlement query nominal tidak cocok untuk ${orderId}: expected=${cached.grossAmount}, got=${rawAmountValue}`
+            );
+            return {
+              success: false,
+              orderId,
+              status: cached.status || 'pending',
+              source: 'doku_query',
+              error: 'Nominal pembayaran DOKU tidak sesuai dengan tagihan order.',
+            };
+          }
+        }
+      }
+
       // Jangan pernah menurunkan status order yang sudah settled kembali ke status non-settled
       const effectiveStatus: NormalizedPaymentStatus =
         cached?.status === 'settlement' ? 'settlement' : mappedStatus;
+      const safeSettlementDate = this.parseSafeDate(paidTime);
 
       if (cached) {
         cached.status = effectiveStatus;
         if (resolvedRef) cached.referenceNo = String(resolvedRef);
         if (effectiveStatus === 'settlement' && !cached.settlementTime) {
-          cached.settlementTime = paidTime ? new Date(paidTime).toISOString() : new Date().toISOString();
+          cached.settlementTime = safeSettlementDate.toISOString();
         }
       }
 
       if (effectiveStatus === 'settlement' && this.prisma) {
         await this.markPaymentSettledInDb(orderId, {
           referenceNo: resolvedRef ? String(resolvedRef) : undefined,
-          settlementTime: paidTime ? new Date(paidTime) : new Date(),
+          settlementTime: safeSettlementDate,
         });
       }
 
@@ -785,7 +893,7 @@ export class DokuService {
         success: true,
         orderId,
         status: effectiveStatus,
-        settlementTime: cached?.settlementTime || (effectiveStatus === 'settlement' ? new Date().toISOString() : undefined),
+        settlementTime: cached?.settlementTime || (effectiveStatus === 'settlement' ? safeSettlementDate.toISOString() : undefined),
         grossAmount: cached?.grossAmount,
         referenceNo: resolvedRef ? String(resolvedRef) : undefined,
         source: 'doku_query',
@@ -944,13 +1052,18 @@ export class DokuService {
     const cached = orderStatusCache.get(orderId);
     let alreadySettled = cached?.status === 'settlement';
 
-    // Anti-Spoofing Nominal & proteksi status settlement yang sudah final di DB
+    // Anti-Spoofing Nominal & proteksi status settlement + isolasi kepemilikan kiosk di DB
     let expectedAmount: number | null = cached ? cached.grossAmount : null;
-    if (this.prisma?.payment?.findUnique && (expectedAmount === null || !alreadySettled)) {
+    let resolvedKioskId: string | undefined = cached?.kioskId;
+    if (this.prisma?.payment?.findUnique && (expectedAmount === null || !alreadySettled || !resolvedKioskId)) {
       try {
         const dbPay = await this.prisma.payment.findUnique({
           where: { orderId },
-          select: { grossAmount: true, transactionStatus: true },
+          select: {
+            grossAmount: true,
+            transactionStatus: true,
+            session: { select: { kioskId: true } },
+          },
         });
         if (dbPay) {
           if (expectedAmount === null) {
@@ -958,6 +1071,9 @@ export class DokuService {
           }
           if (dbPay.transactionStatus === 'settlement') {
             alreadySettled = true;
+          }
+          if (!resolvedKioskId && dbPay.session?.kioskId) {
+            resolvedKioskId = dbPay.session.kioskId;
           }
         }
       } catch {
@@ -1000,6 +1116,7 @@ export class DokuService {
     if (cached) {
       cached.status = txStatus;
       if (referenceNo) cached.referenceNo = referenceNo;
+      if (!cached.kioskId && resolvedKioskId) cached.kioskId = resolvedKioskId;
       if (txStatus === 'settlement') {
         cached.settlementTime = settlementIso;
       }
@@ -1008,6 +1125,7 @@ export class DokuService {
       orderStatusCache.set(orderId, {
         orderId,
         referenceNo,
+        kioskId: resolvedKioskId,
         grossAmount: paidAmount ?? 0,
         qrString: String(body.additionalInfo?.qrContent || ''),
         status: txStatus,
@@ -1019,10 +1137,22 @@ export class DokuService {
     }
 
     if (this.prisma && txStatus === 'settlement') {
-      await this.markPaymentSettledInDb(orderId, {
-        referenceNo,
-        settlementTime: new Date(settlementIso),
-      });
+      try {
+        await this.markPaymentSettledInDb(orderId, {
+          referenceNo,
+          settlementTime: new Date(settlementIso),
+          rethrowOnDbError: true,
+        });
+      } catch (dbErr: any) {
+        console.error(`[DokuService] Gagal menulis settlement webhook ke DB (${orderId}):`, dbErr?.message || dbErr);
+        return {
+          httpStatus: 503,
+          responseCode: '5005600',
+          responseMessage: 'Temporary Database Error',
+          processed: false,
+          orderId,
+        };
+      }
     }
 
     return {
@@ -1074,14 +1204,15 @@ export class DokuService {
 
   private async markPaymentSettledInDb(
     orderId: string,
-    meta: { referenceNo?: string; settlementTime: Date }
+    meta: { referenceNo?: string; settlementTime: Date; rethrowOnDbError?: boolean }
   ): Promise<void> {
-    if (!this.prisma) return;
+    if (!this.prisma?.payment?.findUnique || !this.prisma?.payment?.update) return;
     try {
       const existing = await this.prisma.payment.findUnique({
         where: { orderId },
         select: { id: true, transactionStatus: true },
       });
+      // Record sesi belum disinkronkan oleh Kiosk (Lazy Cloud Sync) -> aman di-skip tanpa retry
       if (!existing || existing.transactionStatus === 'settlement') return;
 
       await this.prisma.payment.update({
@@ -1094,8 +1225,12 @@ export class DokuService {
         },
       });
       TransactionEngineService.invalidateCache();
-    } catch {
-      // Abaikan bila record sesi belum disinkronkan oleh Kiosk (Lazy Cloud Sync)
+    } catch (err: any) {
+      if (meta.rethrowOnDbError) {
+        throw err;
+      }
+      // Fallback query polling: jangan gagalkan respons polling klien hanya karena glitch DB sesaat
+      console.warn(`[DokuService] markPaymentSettledInDb non-fatal error (${orderId}):`, err?.message || err);
     }
   }
 }

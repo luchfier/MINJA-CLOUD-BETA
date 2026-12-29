@@ -40,6 +40,32 @@ const updatePartnerSchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+const partnerReceiptConfigSchema = z.object({
+  logoUrl: z.string().max(3_000_000).nullable().optional(),
+  logoSize: z.union([z.enum(['sm', 'md', 'lg']), z.number().int().min(16).max(240)]).optional(),
+  tagline: z.string().max(200).nullable().optional(),
+  dividerStyle: z.enum(['dashed', 'dotted', 'solid', 'double']).optional(),
+  showLogo: z.boolean().optional(),
+  showHeader: z.boolean().optional(),
+  showTagline: z.boolean().optional(),
+  showBranch: z.boolean().optional(),
+  showAddress: z.boolean().optional(),
+  showPhone: z.boolean().optional(),
+  showSocial: z.boolean().optional(),
+  showOrderId: z.boolean().optional(),
+  showDateTime: z.boolean().optional(),
+  showCashier: z.boolean().optional(),
+  showKiosk: z.boolean().optional(),
+  showNote: z.boolean().optional(),
+  showItems: z.boolean().optional(),
+  showPayment: z.boolean().optional(),
+  showPassBox: z.boolean().optional(),
+  showQr: z.boolean().optional(),
+  showFooter: z.boolean().optional(),
+  showPolicy: z.boolean().optional(),
+  showWatermark: z.boolean().optional(),
+});
+
 // Whitelist ketat profil mandiri Mitra (DILARANG menyertakan revenueSharePct, isActive, password, email)
 const updateOwnPartnerProfileSchema = z.object({
   name: z.string().min(2).max(120).optional(),
@@ -50,7 +76,7 @@ const updateOwnPartnerProfileSchema = z.object({
   receiptSocial: z.string().max(120).nullable().optional(),
   receiptPolicy: z.string().max(500).nullable().optional(),
   receiptPaperWidth: z.number().int().min(48).max(100).nullable().optional(),
-  receiptConfig: z.record(z.string(), z.unknown()).nullable().optional(),
+  receiptConfig: partnerReceiptConfigSchema.nullable().optional(),
 });
 
 const createPartnerPassSchema = z.object({
@@ -79,13 +105,13 @@ const assignKioskSchema = z.object({
 const createOperatorSchema = z.object({
   name: z.string().min(2, 'Nama kasir minimal 2 karakter'),
   username: z.string().min(3, 'Username minimal 3 karakter'),
-  pin: z.string().min(4, 'PIN minimal 4 karakter'),
+  pin: z.string().trim().min(4, 'PIN minimal 4 karakter').max(12, 'PIN maksimal 12 karakter'),
   kioskId: z.string().optional(),
 });
 
 const updateOperatorSchema = z.object({
   name: z.string().min(2).optional(),
-  pin: z.string().min(4).optional(),
+  pin: z.string().trim().min(4, 'PIN minimal 4 karakter').max(12, 'PIN maksimal 12 karakter').optional(),
   kioskId: z.string().nullable().optional(),
   isActive: z.boolean().optional(),
 });
@@ -336,12 +362,19 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
     sendSuccess(reply, result);
   });
 
+  const partnerBypassRateLimiter = createRateLimiter({
+    max: 5,
+    timeWindowMs: 60 * 1000,
+    keyPrefix: 'partner-remote-bypass',
+    message: 'Terlalu banyak permintaan bypass jarak jauh dalam 1 menit. Silakan tunggu sebentar.',
+  });
+
   /**
    * POST /api/partner/kiosks/:id/bypass
    * Bypass jarak jauh booth pilihan mitra:
    * Meloloskan pembayaran sesi aktif langsung ke kamera atau membuatkan PASS bypass instan khusus booth ini
    */
-  app.post('/api/partner/kiosks/:id/bypass', { preHandler: [requirePartnerAuth] }, async (request, reply) => {
+  app.post('/api/partner/kiosks/:id/bypass', { preHandler: [requirePartnerAuth, partnerBypassRateLimiter] }, async (request, reply) => {
     const partnerId = request.partnerId!;
     const params = request.params as { id: string };
     const result = await partnerService.remoteBypassKiosk(partnerId, params.id);

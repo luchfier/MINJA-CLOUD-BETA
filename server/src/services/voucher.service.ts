@@ -303,6 +303,25 @@ export class VoucherService {
   }
 
   /**
+   * Parse tanggal voucher dengan presisi WIB (UTC+7):
+   * - "YYYY-MM-DD" untuk validFrom -> 00:00:00.000+07:00
+   * - "YYYY-MM-DD" untuk validUntil -> 23:59:59.999+07:00 (agar promo tidak mati 17 jam lebih awal di 07:00 WIB)
+   */
+  private parseVoucherDateWib(raw: string, boundary: 'start' | 'end'): Date {
+    const trimmed = String(raw || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const iso = boundary === 'start' ? `${trimmed}T00:00:00.000+07:00` : `${trimmed}T23:59:59.999+07:00`;
+      const d = new Date(iso);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Format tanggal voucher '${raw}' tidak valid.`);
+    }
+    return parsed;
+  }
+
+  /**
    * Membuat voucher baru (admin atau partner)
    */
   async createVoucher(input: CreateVoucherInput): Promise<any> {
@@ -324,6 +343,16 @@ export class VoucherService {
       throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Voucher dengan kode '${input.code}' sudah terdaftar.`);
     }
 
+    const validFromDate = input.validFrom ? this.parseVoucherDateWib(input.validFrom, 'start') : new Date();
+    const validUntilDate = this.parseVoucherDateWib(input.validUntil, 'end');
+    if (validUntilDate < validFromDate) {
+      throw new AppError(
+        400,
+        ErrorCode.VALIDATION_ERROR,
+        'Tanggal akhir berlaku voucher tidak boleh lebih awal dari tanggal mulai berlaku.'
+      );
+    }
+
     const created = await this.prisma.voucher.create({
       data: {
         code: input.code,
@@ -332,8 +361,8 @@ export class VoucherService {
         discountValue: input.discountValue,
         minSpend: input.minSpend || 0,
         maxDiscount: input.maxDiscount || null,
-        validFrom: input.validFrom ? new Date(input.validFrom) : new Date(),
-        validUntil: new Date(input.validUntil),
+        validFrom: validFromDate,
+        validUntil: validUntilDate,
         usageLimit: input.usageLimit || 100,
         isActive: input.isActive ?? true,
         partnerId: input.partnerId || null,
@@ -434,6 +463,20 @@ export class VoucherService {
       throw new AppError(400, ErrorCode.VALIDATION_ERROR, 'Diskon persentase tidak boleh melebihi 100%.');
     }
 
+    const nextValidFrom = input.validFrom
+      ? this.parseVoucherDateWib(input.validFrom, 'start')
+      : existing.validFrom;
+    const nextValidUntil = input.validUntil
+      ? this.parseVoucherDateWib(input.validUntil, 'end')
+      : existing.validUntil;
+    if (nextValidUntil < nextValidFrom) {
+      throw new AppError(
+        400,
+        ErrorCode.VALIDATION_ERROR,
+        'Tanggal akhir berlaku voucher tidak boleh lebih awal dari tanggal mulai berlaku.'
+      );
+    }
+
     const data: any = {};
     if (input.code) data.code = input.code;
     if (input.name !== undefined) data.name = input.name || input.code || existing.code;
@@ -441,8 +484,8 @@ export class VoucherService {
     if (input.discountValue !== undefined) data.discountValue = input.discountValue;
     if (input.minSpend !== undefined) data.minSpend = input.minSpend;
     if (input.maxDiscount !== undefined) data.maxDiscount = input.maxDiscount;
-    if (input.validFrom) data.validFrom = new Date(input.validFrom);
-    if (input.validUntil) data.validUntil = new Date(input.validUntil);
+    if (input.validFrom) data.validFrom = nextValidFrom;
+    if (input.validUntil) data.validUntil = nextValidUntil;
     if (input.usageLimit !== undefined) data.usageLimit = input.usageLimit;
     if (input.isActive !== undefined) data.isActive = input.isActive;
     if (input.kioskId !== undefined) data.kioskId = input.kioskId;

@@ -126,6 +126,7 @@ export const PartnerPortal: React.FC = () => {
     setPartnerToken(null);
     setPartnerInfo(null);
     setLoginPassword('');
+    setActiveTab('analytics');
     setMyKiosks([]);
     setMyOperators([]);
     setMyPasses([]);
@@ -133,9 +134,20 @@ export const PartnerPortal: React.FC = () => {
     setSessions([]);
     setFinancialData(null);
     setTransactions([]);
+    setShowCreatePassModal(false);
+    setCreatedPassResult(null);
+    setSelectedPassDetail(null);
     setReceiptPassModalTarget(null);
+    setPassToDelete(null);
+    setPassToRevoke(null);
+    setRevokeReason('');
+    setPassToExtend(null);
+    setPassCustomerNote('');
+    setShowCreateOpModal(false);
+    setNewOpPin('');
     setEditingVoucher(null);
     setEditingOperator(null);
+    setEditOpPin('');
     setOperatorToDelete(null);
     setEditingKiosk(null);
     setPaperModalKiosk(null);
@@ -149,6 +161,8 @@ export const PartnerPortal: React.FC = () => {
     setShowChangePasswordModal(false);
     setShowCreateVoucherModal(false);
     setIsExecutiveModalOpen(false);
+    setActionSuccessMsg(null);
+    setActionErrorMsg(null);
   }, []);
 
   // Tangkap event 401 Unauthorized secara terpusat & watchdog kedaluwarsa JWT proaktif
@@ -4405,12 +4419,13 @@ export const PartnerPortal: React.FC = () => {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 uppercase mb-1">
-                    PIN Keamanan (Minimal 4 Angka)
+                    PIN Keamanan (4–12 Karakter)
                   </label>
                   <input
                     type="password"
                     required
                     minLength={4}
+                    maxLength={12}
                     value={newOpPin}
                     onChange={(e) => setNewOpPin(e.target.value)}
                     placeholder="••••"
@@ -4487,10 +4502,12 @@ export const PartnerPortal: React.FC = () => {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 uppercase mb-1">
-                    PIN Baru (Kosongkan jika tidak diubah)
+                    PIN Baru (4–12 Karakter, kosongkan jika tidak diubah)
                   </label>
                   <input
                     type="password"
+                    minLength={4}
+                    maxLength={12}
                     value={editOpPin}
                     onChange={(e) => setEditOpPin(e.target.value)}
                     placeholder="••••"

@@ -640,16 +640,19 @@ export const OwnerPortal: React.FC = () => {
       return;
     }
     try {
+      const txDateParams = {
+        dateMode: txDateMode,
+        selectedDate: txDateMode === 'today' ? txSelectedDate : undefined,
+        selectedMonth: txDateMode === 'monthly' ? txSelectedMonth : undefined,
+        startDate: txDateMode === 'custom' ? txStartDate : undefined,
+        endDate: txDateMode === 'custom' ? txEndDate : undefined,
+      };
       const [txRes, sumRes] = await Promise.all([
         cloudApi.getOwnerTransactions(
           {
             category: txCategoryFilter,
             status: txStatusFilter,
-            dateMode: txDateMode,
-            selectedDate: txSelectedDate,
-            selectedMonth: txSelectedMonth,
-            startDate: txStartDate,
-            endDate: txEndDate,
+            ...txDateParams,
             partnerId: globalPartnerFilter !== 'ALL' ? globalPartnerFilter : undefined,
             kioskId: globalKioskFilter !== 'ALL' ? globalKioskFilter : undefined,
             search: debouncedTxSearchQuery.trim() || undefined,
@@ -660,11 +663,7 @@ export const OwnerPortal: React.FC = () => {
         ),
         cloudApi.getOwnerTransactionSummary(
           {
-            dateMode: txDateMode,
-            selectedDate: txSelectedDate,
-            selectedMonth: txSelectedMonth,
-            startDate: txStartDate,
-            endDate: txEndDate,
+            ...txDateParams,
             partnerId: globalPartnerFilter !== 'ALL' ? globalPartnerFilter : undefined,
             kioskId: globalKioskFilter !== 'ALL' ? globalKioskFilter : undefined,
           },
@@ -711,10 +710,10 @@ export const OwnerPortal: React.FC = () => {
           category: txCategoryFilter,
           status: txStatusFilter,
           dateMode: txDateMode,
-          selectedDate: txSelectedDate,
-          selectedMonth: txSelectedMonth,
-          startDate: txStartDate,
-          endDate: txEndDate,
+          selectedDate: txDateMode === 'today' ? txSelectedDate : undefined,
+          selectedMonth: txDateMode === 'monthly' ? txSelectedMonth : undefined,
+          startDate: txDateMode === 'custom' ? txStartDate : undefined,
+          endDate: txDateMode === 'custom' ? txEndDate : undefined,
           partnerId: globalPartnerFilter !== 'ALL' ? globalPartnerFilter : undefined,
           kioskId: globalKioskFilter !== 'ALL' ? globalKioskFilter : undefined,
           search: txSearchQuery.trim() || undefined,
@@ -3380,15 +3379,16 @@ export const OwnerPortal: React.FC = () => {
 
               <form onSubmit={handleConfirmResetPin} className="space-y-3.5">
                 <div>
-                  <label className="text-xs font-semibold text-slate-300 block mb-1">PIN Baru (Minimal 4 Digit):</label>
+                  <label className="text-xs font-semibold text-slate-300 block mb-1">PIN Baru (4–12 Karakter):</label>
                   <input
                     type="password"
                     inputMode="numeric"
-                    maxLength={8}
+                    minLength={4}
+                    maxLength={12}
                     required
                     value={newCashierPin}
                     onChange={(e) => setNewCashierPin(e.target.value)}
-                    placeholder="Masukkan 4-6 digit PIN"
+                    placeholder="Masukkan 4-12 karakter PIN"
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-center text-base font-mono tracking-widest text-white focus:outline-none focus:border-amber-500"
                   />
                 </div>

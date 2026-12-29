@@ -11,7 +11,12 @@ import { calculateWibDateRange } from '../utils/date.util.js';
 import { extractPaperEpoch, withNewPaperEpoch } from '../utils/kioskConfig.util.js';
 import { popRemoteCommands, clearRemoteCommands } from '../utils/remoteCommandQueue.util.js';
 import { logAuditEvent } from './audit.service.js';
-import { invalidateBoothAuthCache, registerBoothCacheInvalidator } from '../middleware/auth.middleware.js';
+import {
+  invalidateBoothAuthCache,
+  invalidateOperatorAuthCache,
+  registerBoothCacheInvalidator,
+} from '../middleware/auth.middleware.js';
+import { TransactionEngineService } from './transactionEngine.service.js';
 
 interface CachedHeartbeatKiosk {
   id: string;
@@ -455,17 +460,48 @@ export class KioskService {
       }
     }
 
-    const updated = await this.prisma.kiosk.update({
-      where: { id },
-      data: {
-        name: dto.name ? dto.name.trim() : undefined,
-        location: dto.location ? dto.location.trim() : undefined,
-        paperRollCapacity: dto.paperRollCapacity && dto.paperRollCapacity > 0 ? dto.paperRollCapacity : undefined,
-        partnerId: dto.partnerId !== undefined ? dto.partnerId : undefined,
-      },
-    });
+    const ownerChanged = dto.partnerId !== undefined && dto.partnerId !== existing.partnerId;
+    const runUpdate = async (tx: any) => {
+      if (ownerChanged) {
+        if (tx.operator?.updateMany) {
+          await tx.operator.updateMany({
+            where: dto.partnerId ? { kioskId: id, partnerId: { not: dto.partnerId } } : { kioskId: id },
+            data: { kioskId: null, isActive: false },
+          });
+        }
+        if (tx.accessCode?.updateMany) {
+          await tx.accessCode.updateMany({
+            where: {
+              kioskId: id,
+              status: { not: 'USED' },
+              usedSessionId: null,
+              ...(dto.partnerId ? { partnerId: { not: dto.partnerId } } : {}),
+            },
+            data: { status: 'REVOKED', kioskId: null },
+          });
+        }
+      }
+      return tx.kiosk.update({
+        where: { id },
+        data: {
+          name: dto.name ? dto.name.trim() : undefined,
+          location: dto.location ? dto.location.trim() : undefined,
+          paperRollCapacity: dto.paperRollCapacity && dto.paperRollCapacity > 0 ? dto.paperRollCapacity : undefined,
+          partnerId: dto.partnerId !== undefined ? dto.partnerId : undefined,
+        },
+      });
+    };
+
+    const updated =
+      typeof this.prisma.$transaction === 'function'
+        ? await this.prisma.$transaction((tx) => runUpdate(tx))
+        : await runUpdate(this.prisma);
 
     invalidateBoothAuthCache({ kioskId: id, apiKey: existing.apiKey });
+    if (ownerChanged) {
+      invalidateOperatorAuthCache();
+      TransactionEngineService.invalidateCache();
+    }
     humanLogger.info('KIOSK', `Informasi booth [${updated.code}] berhasil diperbarui.`);
     return updated;
   }
@@ -511,6 +547,8 @@ export class KioskService {
     KioskService.clearPrintCommands(id);
     clearRemoteCommands(id);
     invalidateBoothAuthCache({ kioskId: id, apiKey: existing.apiKey });
+    invalidateOperatorAuthCache();
+    TransactionEngineService.invalidateCache();
 
     await logAuditEvent(this.prisma, {
       action: 'KIOSK_DELETED',

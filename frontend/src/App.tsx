@@ -31,6 +31,54 @@ const LandingPage = lazy(() =>
   import('./pages/public/LandingPage').then((m) => ({ default: m.LandingPage }))
 );
 
+const GalleryRedirectNotice: React.FC = () => (
+  <div className="min-h-[100dvh] w-full flex flex-col items-center justify-center bg-[#FAF9F6] text-[#1A1917] px-6 text-center">
+    <div className="w-8 h-8 rounded-full border-2 border-[#1A1917] border-t-transparent animate-spin mb-3" />
+    <p className="text-sm font-medium">Mengalihkan ke Galeri Digital Minja...</p>
+  </div>
+);
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('[MinjaCloud] Uncaught UI render error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-[100dvh] w-full flex flex-col items-center justify-center bg-[#FAF9F6] text-[#1A1917] px-6 text-center">
+          <div className="max-w-sm rounded-2xl bg-white border border-zinc-200 shadow-sm p-6 space-y-3">
+            <h1 className="text-base font-bold">Terjadi Gangguan Tampilan</h1>
+            <p className="text-xs text-zinc-600 leading-relaxed">
+              Halaman mengalami kendala tak terduga saat memuat data tampilan. Silakan muat ulang halaman.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 rounded-xl bg-black text-white text-xs font-semibold hover:bg-zinc-800 cursor-pointer"
+            >
+              Muat Ulang Halaman
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export const App: React.FC = () => {
   const [currentPath, setCurrentPath] = useState(window.location.pathname.toLowerCase());
   const [currentHost, setCurrentHost] = useState(window.location.hostname.toLowerCase());
@@ -51,16 +99,24 @@ export const App: React.FC = () => {
   const isRichHost = currentHost.startsWith('rich.');
   const isMainBrandDomain = currentHost === 'minja.my.id' || currentHost === 'www.minja.my.id';
 
-  // Sinkronisasi URL pada rich.minja.my.id: jaga parameter ?view=owner / ?view=operator agar reload tidak pindah portal
+  // Sinkronisasi URL pada rich.minja.my.id: pertahankan query parameter lain & hash agar reload/deep-link tidak terpotong
   useEffect(() => {
     if (isRichHost && (currentPath === '/' || currentPath === '')) {
-      const targetPath = currentSearch.includes('view=owner')
-        ? '/owner'
-        : currentSearch.includes('view=operator')
-          ? '/operator'
-          : '/partner';
-      window.history.replaceState(null, '', targetPath);
+      const params = new URLSearchParams(window.location.search);
+      const viewParam = (params.get('view') || '').toLowerCase();
+      const targetPath =
+        viewParam === 'owner'
+          ? '/owner'
+          : viewParam === 'operator'
+            ? '/operator'
+            : '/partner';
+      params.delete('view');
+      const remainingQs = params.toString();
+      const hash = window.location.hash || '';
+      const nextUrl = `${targetPath}${remainingQs ? `?${remainingQs}` : ''}${hash}`;
+      window.history.replaceState(null, '', nextUrl);
       setCurrentPath(targetPath);
+      setCurrentSearch(remainingQs ? `?${remainingQs.toLowerCase()}` : '');
     }
   }, [isRichHost, currentPath, currentSearch]);
 
@@ -107,13 +163,13 @@ export const App: React.FC = () => {
       ActivePortal = PartnerPortal; // rich.minja.my.id/partner (Rute Utama)
     }
   } else if (isMainBrandDomain) {
-    // minja.my.id -> Murni Landing Page Publik (tautan /gallery atau /s/ dialihkan kanonik ke gallery.minja.my.id)
+    // minja.my.id -> Murni Landing Page Publik (jangan mount GalleryPortalPage sebelum redirect agar tidak double-count accessCount)
     if (
       currentPath.startsWith('/gallery') ||
       currentPath.startsWith('/s/') ||
       currentSearch.includes('view=gallery')
     ) {
-      ActivePortal = GalleryPortalPage;
+      ActivePortal = GalleryRedirectNotice;
     } else {
       ActivePortal = LandingPage;
     }
@@ -140,11 +196,14 @@ export const App: React.FC = () => {
     }
   }
 
-  const isPublicPortal = ActivePortal === LandingPage || ActivePortal === GalleryPortalPage;
+  const isPublicPortal =
+    ActivePortal === LandingPage ||
+    ActivePortal === GalleryPortalPage ||
+    ActivePortal === GalleryRedirectNotice;
   const isOwnerPortal = ActivePortal === OwnerPortal;
   const isPartnerPortal = ActivePortal === PartnerPortal;
   const isOperatorPortal = ActivePortal === OperatorPortal;
-  const isGalleryPortal = ActivePortal === GalleryPortalPage;
+  const isGalleryPortal = ActivePortal === GalleryPortalPage || ActivePortal === GalleryRedirectNotice;
 
   // 3. Sinkronisasi Tema, PWA Manifest, Title & SEO Robots per Portal
   useEffect(() => {
@@ -197,27 +256,29 @@ export const App: React.FC = () => {
   }, [isPublicPortal, isOwnerPortal, isPartnerPortal, isOperatorPortal, isGalleryPortal]);
 
   return (
-    <ThemeProvider>
-      <Suspense
-        fallback={
-          isPublicPortal ? (
-            <div className="min-h-[100dvh] bg-[#FBF8FF] flex flex-col items-center justify-center text-[#1A1B22]">
-              <div className="w-10 h-10 border-[3px] border-indigo-500/20 border-t-indigo-600 rounded-full animate-spin mb-3" />
-              <p className="text-zinc-500 text-xs font-medium animate-pulse">
-                {ActivePortal === GalleryPortalPage ? 'Memuat Galeri Foto...' : 'Memuat halaman...'}
-              </p>
-            </div>
-          ) : (
-            <div className="min-h-[100dvh] bg-[#07090E] flex flex-col items-center justify-center text-white">
-              <div className="w-12 h-12 border-4 border-amber-500/20 border-t-amber-500 rounded-full animate-spin mb-4" />
-              <p className="text-slate-400 text-sm font-medium animate-pulse">Memuat Portal Manajemen...</p>
-            </div>
-          )
-        }
-      >
-        <ActivePortal />
-      </Suspense>
-    </ThemeProvider>
+    <AppErrorBoundary>
+      <ThemeProvider>
+        <Suspense
+          fallback={
+            isPublicPortal ? (
+              <div className="min-h-[100dvh] bg-[#FBF8FF] flex flex-col items-center justify-center text-[#1A1B22]">
+                <div className="w-10 h-10 border-[3px] border-indigo-500/20 border-t-indigo-600 rounded-full animate-spin mb-3" />
+                <p className="text-zinc-500 text-xs font-medium animate-pulse">
+                  {ActivePortal === GalleryPortalPage ? 'Memuat Galeri Foto...' : 'Memuat halaman...'}
+                </p>
+              </div>
+            ) : (
+              <div className="min-h-[100dvh] bg-[#07090E] flex flex-col items-center justify-center text-white">
+                <div className="w-12 h-12 border-4 border-amber-500/20 border-t-amber-500 rounded-full animate-spin mb-4" />
+                <p className="text-slate-400 text-sm font-medium animate-pulse">Memuat Portal Manajemen...</p>
+              </div>
+            )
+          }
+        >
+          <ActivePortal />
+        </Suspense>
+      </ThemeProvider>
+    </AppErrorBoundary>
   );
 };
 

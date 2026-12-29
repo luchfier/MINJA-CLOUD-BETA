@@ -317,9 +317,23 @@ describe('Tahap 3: Booth Sync Contract, Package Removal & Transaction Integrity'
           return createdSession;
         },
         update: async ({ data }: any) => {
+          const resolveNum = (cur: number, val: any) =>
+            val && typeof val === 'object' && 'increment' in val ? (cur || 0) + Number(val.increment) : val;
           updatedSession = {
             ...createdSession,
             ...data,
+            additionalPrints:
+              data.additionalPrints !== undefined
+                ? resolveNum(createdSession.additionalPrints || 0, data.additionalPrints)
+                : createdSession.additionalPrints,
+            additionalPrintCost:
+              data.additionalPrintCost !== undefined
+                ? resolveNum(createdSession.additionalPrintCost || 0, data.additionalPrintCost)
+                : createdSession.additionalPrintCost,
+            totalPrice:
+              data.totalPrice !== undefined
+                ? resolveNum(createdSession.totalPrice || 0, data.totalPrice)
+                : createdSession.totalPrice,
           };
           return updatedSession;
         },
@@ -574,8 +588,18 @@ describe('Tahap 3: Booth Sync Contract, Package Removal & Transaction Integrity'
       },
       session: {
         findMany: async () => [],
-        findFirst: async () => null,
+        findFirst: async () => ({
+          id: 'ses-cmd-pending',
+          state: 'AWAITING_PAYMENT',
+          kioskId: 'k-cmd-1',
+          payments: [{ id: 'pay-pend-1', transactionStatus: 'pending', grossAmount: 25000 }],
+        }),
+        update: async ({ data }: any) => ({ id: 'ses-cmd-pending', ...data }),
         updateMany: async () => ({ count: 0 }),
+      },
+      payment: {
+        updateMany: async () => ({ count: 1 }),
+        create: async ({ data }: any) => data,
       },
       package: {
         findFirst: async () => ({ id: 'pkg-1', name: 'Standar', price: 25000, isActive: true }),
@@ -767,15 +791,29 @@ describe('Tahap 3: Booth Sync Contract, Package Removal & Transaction Integrity'
           extraLazySession = { ...data, package: null };
           return extraLazySession;
         },
-        update: async ({ data, where }: any) => ({
-          id: where.id,
-          packageId: null,
-          packageName: extraLazySession?.packageName || 'Paket VIP Lokal',
-          package: null,
-          additionalPrints: data.additionalPrints ?? 0,
-          totalPrice: data.totalPrice ?? 35000,
-          ...data,
-        }),
+        update: async ({ data, where }: any) => {
+          const resolveInc = (base: number, val: any) =>
+            val && typeof val === 'object' && 'increment' in val ? (base || 0) + Number(val.increment) : val;
+          return {
+            id: where.id,
+            packageId: null,
+            packageName: extraLazySession?.packageName || 'Paket VIP Lokal',
+            package: null,
+            ...data,
+            additionalPrints:
+              data.additionalPrints !== undefined
+                ? resolveInc(extraLazySession?.additionalPrints || 0, data.additionalPrints)
+                : 0,
+            additionalPrintCost:
+              data.additionalPrintCost !== undefined
+                ? resolveInc(extraLazySession?.additionalPrintCost || 0, data.additionalPrintCost)
+                : 0,
+            totalPrice:
+              data.totalPrice !== undefined
+                ? resolveInc(extraLazySession?.totalPrice || 0, data.totalPrice)
+                : 35000,
+          };
+        },
       },
       package: {
         findUnique: async () => null,

@@ -3,6 +3,7 @@
 
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
+import { Transform, type Readable } from 'node:stream';
 import type { Archiver } from 'archiver';
 import type { PrismaClient } from '@prisma/client';
 import { StorageService, type SessionGalleryItem } from './storage.service.js';
@@ -264,7 +265,8 @@ export class DeliveryService {
           messageId: sendRes.sent ? sendRes.messageId : null,
           errorMessage: sendRes.sent
             ? null
-            : 'Layanan pengiriman email (Resend / SMTP) belum dikonfigurasi atau gagal mengirim.',
+            : sendRes.errorMessage ||
+              'Layanan pengiriman email (Resend / SMTP) belum dikonfigurasi atau gagal mengirim.',
           sentAt: sendRes.sent ? new Date() : null,
         },
       });
@@ -312,7 +314,7 @@ export class DeliveryService {
       },
     });
 
-    if (!gallery || !this.isTokenOrPinMatch(gallery.token, token)) {
+    if (!gallery || !this.isFullTokenMatch(gallery.token, token)) {
       throw new AppError(
         404,
         ErrorCode.GALLERY_TOKEN_INVALID,
@@ -355,9 +357,70 @@ export class DeliveryService {
     return crypto.timingSafeEqual(hashA, hashB);
   }
 
+  private static readonly PIN_LOCKOUT_MAX_ATTEMPTS = 8;
+  private static readonly PIN_LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+  private static readonly PIN_LOCKOUT_MAX_ENTRIES = 5000;
+  private static pinFailureTracker = new Map<string, { attempts: number; lockedUntilMs: number; updatedAtMs: number }>();
+
+  public static clearSecurityCachesForTesting(): void {
+    DeliveryService.pinFailureTracker.clear();
+  }
+
+  private assertNotPinLocked(lockKey: string): void {
+    const rec = DeliveryService.pinFailureTracker.get(lockKey);
+    if (!rec) return;
+    const now = Date.now();
+    if (rec.lockedUntilMs > now) {
+      const waitMin = Math.max(1, Math.ceil((rec.lockedUntilMs - now) / 60_000));
+      throw new AppError(
+        429,
+        ErrorCode.RATE_LIMITED,
+        `Terlalu banyak percobaan PIN salah untuk sesi ini. Coba lagi dalam ${waitMin} menit.`
+      );
+    }
+    if (now - rec.updatedAtMs > DeliveryService.PIN_LOCKOUT_WINDOW_MS) {
+      DeliveryService.pinFailureTracker.delete(lockKey);
+    }
+  }
+
+  private recordPinFailure(lockKey: string): void {
+    const now = Date.now();
+    if (DeliveryService.pinFailureTracker.size >= DeliveryService.PIN_LOCKOUT_MAX_ENTRIES) {
+      for (const [k, v] of DeliveryService.pinFailureTracker.entries()) {
+        if (v.lockedUntilMs <= now && now - v.updatedAtMs > DeliveryService.PIN_LOCKOUT_WINDOW_MS) {
+          DeliveryService.pinFailureTracker.delete(k);
+        }
+      }
+      if (DeliveryService.pinFailureTracker.size >= DeliveryService.PIN_LOCKOUT_MAX_ENTRIES) {
+        const oldest = DeliveryService.pinFailureTracker.keys().next().value;
+        if (oldest !== undefined) DeliveryService.pinFailureTracker.delete(oldest);
+      }
+    }
+    const prev = DeliveryService.pinFailureTracker.get(lockKey);
+    const attempts =
+      prev && now - prev.updatedAtMs <= DeliveryService.PIN_LOCKOUT_WINDOW_MS
+        ? prev.attempts + 1
+        : 1;
+    const lockedUntilMs =
+      attempts >= DeliveryService.PIN_LOCKOUT_MAX_ATTEMPTS
+        ? now + DeliveryService.PIN_LOCKOUT_WINDOW_MS
+        : 0;
+    DeliveryService.pinFailureTracker.set(lockKey, { attempts, lockedUntilMs, updatedAtMs: now });
+  }
+
   /**
-   * Verifikasi token galeri (full secret token) atau PIN 4-digit eksak.
-   * Mencegah bypass via substring prefix pendek (misal `?token=1`) & timing leak.
+   * Verifikasi ketat token kriptografis PENUH untuk seluruh endpoint langsung (QR / post-lookup).
+   * Mencegah brute-force PIN 4-digit pada /status, /:sessionId, /download, dan /download-zip.
+   */
+  private isFullTokenMatch(storedToken: string, provided: string): boolean {
+    const cleanProvided = (provided || '').trim();
+    if (cleanProvided.length < 4) return false;
+    return this.constantTimeEqual(storedToken, cleanProvided);
+  }
+
+  /**
+   * Verifikasi token galeri penuh atau PIN 4-digit eksak (KHUSUS untuk POST /api/public/gallery/lookup
+   * yang dilengkapi per-session lockout anti brute-force).
    */
   private isTokenOrPinMatch(storedToken: string, provided: string): boolean {
     const cleanProvided = (provided || '').trim();
@@ -417,7 +480,7 @@ export class DeliveryService {
       throw new AppError(404, ErrorCode.GALLERY_NOT_FOUND, 'Galeri tidak ditemukan.');
     }
 
-    if (!this.isTokenOrPinMatch(gallery.token, token)) {
+    if (!this.isFullTokenMatch(gallery.token, token)) {
       throw new AppError(403, ErrorCode.GALLERY_TOKEN_INVALID, 'Token verifikasi galeri tidak cocok.');
     }
 
@@ -452,6 +515,8 @@ export class DeliveryService {
     expiresAt: string;
     createdAt?: string;
     studioAddress?: string;
+    livePhotoEnabled?: boolean;
+    retentionHours?: number;
     message?: string;
     progress?: number;
     totalFilesReceived?: number;
@@ -472,7 +537,11 @@ export class DeliveryService {
       throw new AppError(400, ErrorCode.GALLERY_TOKEN_INVALID, 'PIN galeri minimal 4 karakter.');
     }
 
-    // Jika pelanggan menempelkan full session ID (mis. MJA-20261124-0018), ambil suffix digit akhirnya juga
+    const lockKey = cleanSession.toUpperCase().slice(0, 64);
+    this.assertNotPinLocked(lockKey);
+
+    // Jika pelanggan menempelkan full session ID (mis. MJA-20261124-0018), gunakan lookup indeks unik langsung (0 full-table scan)
+    const isFullSessionIdInput = /^[A-Za-z0-9]+-\d{6,8}-\d{1,8}$/.test(cleanSession);
     const tailSegment = cleanSession.includes('-')
       ? cleanSession.split('-').pop() || cleanSession
       : cleanSession;
@@ -480,27 +549,36 @@ export class DeliveryService {
     const numericSeq = sessionDigits ? String(parseInt(sessionDigits, 10)) : '';
     const padded4 = sessionDigits ? sessionDigits.padStart(4, '0').slice(-4) : '';
 
-    // Cari kandidat berdasarkan nomor sesi / sessionId secara ketat (anti-collision multi-booth)
-    const orConditions: any[] = [
-      { sessionId: cleanSession },
-      { sessionId: cleanSession.toUpperCase() },
-      { sessionId: { endsWith: `-${cleanSession}` } },
-    ];
-
-    if (padded4) {
-      orConditions.push(
-        { sessionId: { endsWith: `-${padded4}` } },
-        { sessionId: { endsWith: padded4 } }
-      );
-    }
-    if (numericSeq && numericSeq !== padded4) {
-      orConditions.push({ sessionId: { endsWith: `-${numericSeq}` } });
+    let whereClause: any;
+    if (isFullSessionIdInput) {
+      const exactVariants = Array.from(new Set([cleanSession, cleanSession.toUpperCase()]));
+      whereClause = {
+        sessionId: exactVariants.length === 1 ? exactVariants[0] : { in: exactVariants },
+      };
+    } else {
+      const orConditions: any[] = [
+        { sessionId: cleanSession },
+        { sessionId: cleanSession.toUpperCase() },
+        { sessionId: { endsWith: `-${cleanSession}` } },
+      ];
+      if (padded4) {
+        orConditions.push(
+          { sessionId: { endsWith: `-${padded4}` } },
+          { sessionId: { endsWith: padded4 } }
+        );
+      }
+      if (numericSeq && numericSeq !== padded4) {
+        orConditions.push({ sessionId: { endsWith: `-${numericSeq}` } });
+      }
+      const recentWindowCutoff = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+      whereClause = {
+        OR: orConditions,
+        expiresAt: { gt: recentWindowCutoff },
+      };
     }
 
     const galleries = await this.prisma.gallery.findMany({
-      where: {
-        OR: orConditions,
-      },
+      where: whereClause,
       select: {
         id: true,
         sessionId: true,
@@ -521,13 +599,19 @@ export class DeliveryService {
 
     const now = new Date();
     const pinMatched = galleries.filter((g) => this.isTokenOrPinMatch(g.token, cleanPin));
-    // Prioritaskan galeri yang masih aktif (< 48 jam) jika ada nomor urut + PIN sama dari hari berbeda
-    const matchedGallery = pinMatched.find((g) => g.expiresAt > now) || pinMatched[0];
+    // Prioritaskan kecocokan sessionId eksak terlebih dahulu, lalu galeri aktif (< 48 jam)
+    const exactMatch = pinMatched.find((g) => g.sessionId.toUpperCase() === cleanSession.toUpperCase());
+    const matchedGallery = exactMatch || pinMatched.find((g) => g.expiresAt > now) || pinMatched[0];
 
     if (!matchedGallery) {
+      this.recordPinFailure(lockKey);
       throw new AppError(404, ErrorCode.GALLERY_TOKEN_INVALID, 'Nomor sesi atau PIN tidak ditemukan.');
     }
 
+    DeliveryService.pinFailureTracker.delete(lockKey);
+
+    const opMeta = await SettingsService.getCachedOperationalMeta(this.prisma);
+    const retentionHours = Math.max(1, Math.min(168, opMeta.retentionHours || 48));
     const studioAddress = await this.resolveStudioAddress((matchedGallery as any).session?.kiosk?.location);
     const createdAtIso = matchedGallery.createdAt.toISOString();
 
@@ -540,11 +624,12 @@ export class DeliveryService {
         expiresAt: matchedGallery.expiresAt.toISOString(),
         createdAt: createdAtIso,
         studioAddress,
-        message: 'Masa aktif galeri foto telah berakhir (maksimal 48 jam).',
+        livePhotoEnabled: opMeta.livePhotoEnabled,
+        retentionHours,
+        message: `Masa aktif galeri foto telah berakhir (maksimal ${retentionHours} jam).`,
       };
     }
 
-    const opMeta = await SettingsService.getCachedOperationalMeta(this.prisma);
     const progressReport = await this.progressEngine.computeSessionProgress(
       matchedGallery.sessionId,
       matchedGallery.createdAt,
@@ -560,6 +645,8 @@ export class DeliveryService {
         expiresAt: matchedGallery.expiresAt.toISOString(),
         createdAt: createdAtIso,
         studioAddress,
+        livePhotoEnabled: opMeta.livePhotoEnabled,
+        retentionHours,
         progress: progressReport.progressPercent,
         totalFilesReceived: progressReport.totalFilesReceived,
         currentPhaseLabel: progressReport.currentPhaseLabel,
@@ -582,6 +669,8 @@ export class DeliveryService {
       expiresAt: matchedGallery.expiresAt.toISOString(),
       createdAt: createdAtIso,
       studioAddress,
+      livePhotoEnabled: opMeta.livePhotoEnabled,
+      retentionHours,
       items: progressReport.items,
     };
   }
@@ -601,6 +690,8 @@ export class DeliveryService {
     expiresAt: string;
     createdAt?: string;
     studioAddress?: string;
+    livePhotoEnabled?: boolean;
+    retentionHours?: number;
     message?: string;
     progress?: number;
     totalFilesReceived?: number;
@@ -660,7 +751,7 @@ export class DeliveryService {
       throw new AppError(404, ErrorCode.GALLERY_NOT_FOUND, 'Galeri tidak ditemukan.');
     }
 
-    if (!this.isTokenOrPinMatch(gallery.token, token)) {
+    if (!this.isFullTokenMatch(gallery.token, token)) {
       throw new AppError(403, ErrorCode.GALLERY_TOKEN_INVALID, 'Token verifikasi galeri tidak cocok.');
     }
 
@@ -681,6 +772,7 @@ export class DeliveryService {
     }
 
     const opMeta = await SettingsService.getCachedOperationalMeta(this.prisma);
+    const retentionHours = Math.max(1, Math.min(168, opMeta.retentionHours || 48));
     const progressReport = await this.progressEngine.computeSessionProgress(
       sessionId,
       gallery.createdAt,
@@ -696,6 +788,8 @@ export class DeliveryService {
         expiresAt: gallery.expiresAt.toISOString(),
         createdAt: createdAtIso,
         studioAddress,
+        livePhotoEnabled: opMeta.livePhotoEnabled,
+        retentionHours,
         progress: progressReport.progressPercent,
         totalFilesReceived: progressReport.totalFilesReceived,
         currentPhaseLabel: progressReport.currentPhaseLabel,
@@ -724,21 +818,117 @@ export class DeliveryService {
       expiresAt: gallery.expiresAt.toISOString(),
       createdAt: createdAtIso,
       studioAddress,
+      livePhotoEnabled: opMeta.livePhotoEnabled,
+      retentionHours,
       items: progressReport.items,
     };
   }
 
   private static activeZipStreams = 0;
   private static readonly MAX_CONCURRENT_ZIP_STREAMS = 3;
-  private static readonly MAX_ZIP_TOTAL_BYTES = 150 * 1024 * 1024; // 150 MB per ZIP
+  private static MAX_ZIP_TOTAL_BYTES = 150 * 1024 * 1024; // 150 MB per ZIP
+  private static readonly MAX_ZIP_DURATION_MS = 3 * 60 * 1000; // 3 menit watchdog total
+  private static readonly MAX_ZIP_FILE_INACTIVITY_MS = 30 * 1000; // 30 detik inactivity per file
+  private static readonly CLEANUP_BACKOFF_MS = 60 * 60 * 1000; // 60 menit backoff untuk baris gagal R2
+  private static readonly CLEANUP_BACKOFF_MAX_ENTRIES = 500;
+  private static failedCleanupBackoff = new Map<string, number>();
+
+  public static getActiveZipStreamsForTesting(): number {
+    return DeliveryService.activeZipStreams;
+  }
+
+  public static setMaxZipBytesForTesting(bytes: number): void {
+    DeliveryService.MAX_ZIP_TOTAL_BYTES = bytes;
+  }
+
+  public static clearCleanupBackoffForTesting(): void {
+    DeliveryService.failedCleanupBackoff.clear();
+  }
+
+  /**
+   * Preflight ringan sebelum memulai unduhan ZIP (mencegah false-success & navigasi ke JSON error di iOS Safari)
+   */
+  async checkGalleryZipAvailability(
+    sessionId: string,
+    token: string
+  ): Promise<{
+    ready: true;
+    totalFiles: number;
+    estimatedBytes: number;
+    zipFileName: string;
+  }> {
+    await this.assertGalleryFeatureEnabled();
+
+    const gallery = await this.prisma.gallery.findUnique({
+      where: { sessionId },
+      select: {
+        id: true,
+        sessionId: true,
+        token: true,
+        expiresAt: true,
+      },
+    });
+
+    if (!gallery || !this.isFullTokenMatch(gallery.token, token)) {
+      throw new AppError(
+        404,
+        ErrorCode.GALLERY_TOKEN_INVALID,
+        'Tautan galeri tidak valid atau token verifikasi salah.'
+      );
+    }
+
+    if (new Date() > gallery.expiresAt) {
+      throw new AppError(
+        410,
+        ErrorCode.GALLERY_EXPIRED,
+        'Masa aktif galeri foto telah berakhir.'
+      );
+    }
+
+    if (DeliveryService.activeZipStreams >= DeliveryService.MAX_CONCURRENT_ZIP_STREAMS) {
+      throw new AppError(
+        503,
+        ErrorCode.INTERNAL_ERROR,
+        'Server sedang memproses beberapa unduhan ZIP sekaligus. Silakan coba lagi dalam beberapa detik.'
+      );
+    }
+
+    const cloudItems = await this.storageService.listSessionGalleryItems(sessionId);
+    if (cloudItems.length === 0) {
+      throw new AppError(
+        404,
+        ErrorCode.NOT_FOUND,
+        'Belum ada berkas foto atau video yang siap diunduh pada sesi ini.'
+      );
+    }
+
+    const estimatedBytes = cloudItems.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
+    if (estimatedBytes > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
+      throw new AppError(
+        413,
+        ErrorCode.VALIDATION_ERROR,
+        'Total ukuran berkas sesi melebihi batas maksimal ZIP (150 MB). Silakan unduh berkas secara individual.'
+      );
+    }
+
+    const sessionCode = formatSessionCode(gallery.sessionId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    return {
+      ready: true,
+      totalFiles: cloudItems.length,
+      estimatedBytes,
+      zipFileName: `Minja_Foto_${sessionCode}.zip`,
+    };
+  }
 
   /**
    * Mengemas dan melakukan streaming file ZIP galeri langsung dari Cloudflare R2 (RAM-friendly)
-   * Dilengkapi pembatas konkurensi, batas total ukuran 150 MB, dan pembatalan bersih saat klien memutus koneksi.
+   * Memakai Transform byte-counter (menjaga backpressure penuh), jaminan pelepasan slot pada error/size-cap,
+   * serta watchdog durasi & inactivity per berkas agar slot global tidak pernah bocor permanen.
    */
   async streamGalleryZip(
     sessionId: string,
-    token: string
+    token: string,
+    options?: { maxDurationMs?: number; fileInactivityMs?: number }
   ): Promise<{
     archive: Archiver;
     zipFileName: string;
@@ -757,7 +947,7 @@ export class DeliveryService {
       },
     });
 
-    const isTokenMatch = Boolean(gallery && this.isTokenOrPinMatch(gallery.token, token));
+    const isTokenMatch = Boolean(gallery && this.isFullTokenMatch(gallery.token, token));
 
     if (!gallery || !isTokenMatch) {
       throw new AppError(
@@ -819,9 +1009,15 @@ export class DeliveryService {
     DeliveryService.activeZipStreams++;
     let slotReleased = false;
     let aborted = false;
-    let currentStream: import('node:stream').Readable | null = null;
+    let currentStream: Readable | null = null;
+    let currentCounter: Transform | null = null;
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
     const releaseSlot = () => {
+      if (watchdogTimer) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
       if (!slotReleased) {
         slotReleased = true;
         DeliveryService.activeZipStreams = Math.max(0, DeliveryService.activeZipStreams - 1);
@@ -829,7 +1025,10 @@ export class DeliveryService {
     };
 
     const cancel = () => {
-      if (aborted) return;
+      if (aborted) {
+        releaseSlot();
+        return;
+      }
       aborted = true;
       try {
         currentStream?.destroy();
@@ -838,12 +1037,30 @@ export class DeliveryService {
       }
       currentStream = null;
       try {
+        currentCounter?.destroy();
+      } catch {
+        // ignore
+      }
+      currentCounter = null;
+      try {
         archive.abort();
       } catch {
         // ignore
       }
       releaseSlot();
     };
+
+    const maxDurationMs = Math.max(100, options?.maxDurationMs ?? DeliveryService.MAX_ZIP_DURATION_MS);
+    const fileInactivityMs = Math.max(100, options?.fileInactivityMs ?? DeliveryService.MAX_ZIP_FILE_INACTIVITY_MS);
+    watchdogTimer = setTimeout(() => {
+      if (!aborted && !slotReleased) {
+        console.warn(`[DeliveryService:ZIP] Watchdog timeout (${maxDurationMs}ms) untuk sesi ${sessionId}. Membatalkan stream.`);
+        cancel();
+      }
+    }, maxDurationMs);
+    if (typeof watchdogTimer.unref === 'function') {
+      watchdogTimer.unref();
+    }
 
     archive.once('end', releaseSlot);
     archive.once('close', releaseSlot);
@@ -856,11 +1073,10 @@ export class DeliveryService {
 
     archive.on('error', (archErr: any) => {
       console.warn(`[DeliveryService:ZIP] Archiver error (${sessionId}):`, archErr?.message || archErr);
-      aborted = true;
-      releaseSlot();
+      cancel();
     });
 
-    // Stream file dari Cloudflare R2 SECARA BERURUTAN (1 socket aktif pada satu waktu — hemat RAM & anti socket timeout)
+    // Stream file dari Cloudflare R2 SECARA BERURUTAN (1 socket aktif pada satu waktu — hemat RAM & backpressure terjaga)
     const feedSequentially = async () => {
       try {
         const usedNames = new Set<string>();
@@ -871,6 +1087,8 @@ export class DeliveryService {
 
           const itemSize = item.sizeBytes || 0;
           if (streamedBytes + itemSize > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
+            console.warn(`[DeliveryService:ZIP] Estimasi ukuran melebihi batas 150 MB (${sessionId}). Membatalkan stream.`);
+            cancel();
             break;
           }
 
@@ -895,41 +1113,103 @@ export class DeliveryService {
             currentStream = stream;
             await new Promise<void>((resolve) => {
               let settled = false;
+              let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+              const clearInactivity = () => {
+                if (inactivityTimer) {
+                  clearTimeout(inactivityTimer);
+                  inactivityTimer = null;
+                }
+              };
+
               const done = () => {
+                clearInactivity();
                 if (!settled) {
                   settled = true;
                   if (currentStream === stream) currentStream = null;
+                  if (currentCounter === counter) currentCounter = null;
                   resolve();
                 }
               };
-              stream.on('data', (chunk: Buffer) => {
-                streamedBytes += chunk.length;
-                if (streamedBytes > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
-                  aborted = true;
-                  stream.destroy();
+
+              const resetInactivity = () => {
+                clearInactivity();
+                inactivityTimer = setTimeout(() => {
+                  if (!aborted) {
+                    console.warn(`[DeliveryService:ZIP] Stream R2 macet >${fileInactivityMs}ms untuk ${item.key}. Membatalkan ZIP.`);
+                    cancel();
+                  }
+                  done();
+                }, fileInactivityMs);
+                if (typeof inactivityTimer.unref === 'function') {
+                  inactivityTimer.unref();
                 }
+              };
+
+              const counter = new Transform({
+                transform(chunk, _encoding, callback) {
+                  resetInactivity();
+                  const chunkLen = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+                  streamedBytes += chunkLen;
+                  if (streamedBytes > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
+                    const capErr = new Error('Ukuran aktual stream ZIP melebihi batas maksimal 150 MB.');
+                    callback(capErr);
+                    return;
+                  }
+                  callback(null, chunk);
+                },
               });
-              stream.once('end', done);
-              stream.once('close', done);
+              currentCounter = counter;
+              resetInactivity();
+
               stream.once('error', (streamErr: any) => {
                 if (!aborted) {
                   console.warn(`[DeliveryService:ZIP] Stream error untuk ${item.key}:`, streamErr?.message || streamErr);
                 }
+                counter.destroy(streamErr);
+                cancel();
                 done();
               });
-              archive.append(stream, { name: entryName });
+
+              counter.once('error', (counterErr: any) => {
+                if (!aborted) {
+                  console.warn(`[DeliveryService:ZIP] Batas/error counter stream ${item.key}:`, counterErr?.message || counterErr);
+                }
+                try {
+                  stream.unpipe(counter);
+                  stream.destroy();
+                } catch {
+                  // ignore
+                }
+                cancel();
+                done();
+              });
+
+              counter.once('end', done);
+              counter.once('close', done);
+
+              // Pipe menjaga backpressure penuh dari archiver -> counter -> R2 stream (tanpa flowing-mode stream.on('data'))
+              stream.pipe(counter);
+              archive.append(counter, { name: entryName });
             });
           } else {
             const buf = await this.storageService.getObjectBuffer(item.key);
             if (aborted) break;
-            if (buf && buf.length > 0 && streamedBytes + buf.length <= DeliveryService.MAX_ZIP_TOTAL_BYTES) {
+            if (buf && buf.length > 0) {
+              if (streamedBytes + buf.length > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
+                console.warn(`[DeliveryService:ZIP] Buffer melebihi batas maksimal 150 MB (${sessionId}). Membatalkan stream.`);
+                cancel();
+                break;
+              }
               streamedBytes += buf.length;
               archive.append(buf, { name: entryName });
             }
           }
         }
 
-        if (!aborted) {
+        if (aborted) {
+          cancel();
+        } else {
           await archive.finalize();
         }
       } catch (err: any) {
@@ -950,8 +1230,36 @@ export class DeliveryService {
     };
   }
 
+  private getActiveCleanupBackoffIds(extraExcludeIds: string[] = []): string[] {
+    const now = Date.now();
+    const excluded = new Set<string>(extraExcludeIds);
+    for (const [id, retryAfterMs] of DeliveryService.failedCleanupBackoff.entries()) {
+      if (retryAfterMs <= now) {
+        DeliveryService.failedCleanupBackoff.delete(id);
+      } else {
+        excluded.add(id);
+      }
+    }
+    return Array.from(excluded);
+  }
+
+  private markCleanupFailureBackoff(galleryId: string): void {
+    const now = Date.now();
+    if (DeliveryService.failedCleanupBackoff.size >= DeliveryService.CLEANUP_BACKOFF_MAX_ENTRIES) {
+      for (const [id, retryAfterMs] of DeliveryService.failedCleanupBackoff.entries()) {
+        if (retryAfterMs <= now) DeliveryService.failedCleanupBackoff.delete(id);
+      }
+      if (DeliveryService.failedCleanupBackoff.size >= DeliveryService.CLEANUP_BACKOFF_MAX_ENTRIES) {
+        const oldest = DeliveryService.failedCleanupBackoff.keys().next().value;
+        if (oldest !== undefined) DeliveryService.failedCleanupBackoff.delete(oldest);
+      }
+    }
+    DeliveryService.failedCleanupBackoff.set(galleryId, now + DeliveryService.CLEANUP_BACKOFF_MS);
+  }
+
   /**
-   * Membersihkan seluruh backlog galeri kedaluwarsa (> 48 jam) secara bertahap agar tidak menumpuk di R2
+   * Membersihkan seluruh backlog galeri kedaluwarsa (> 48 jam) secara bertahap agar tidak menumpuk di R2.
+   * Melompati baris yang sedang gagal R2 (anti-starvation) sehingga galeri kedaluwarsa berikutnya tetap dibersihkan.
    */
   async cleanupAllExpiredGalleries(batchSize = 50, maxBatches = 10): Promise<{
     expiredCount: number;
@@ -959,27 +1267,43 @@ export class DeliveryService {
   }> {
     let totalExpired = 0;
     let totalR2 = 0;
+    const failedIdsInRun: string[] = [];
+
     for (let i = 0; i < maxBatches; i++) {
-      const res = await this.cleanupExpiredGalleries(batchSize);
+      const res = await this.cleanupExpiredGalleries(batchSize, {
+        excludeIds: failedIdsInRun,
+      });
       totalExpired += res.expiredCount;
       totalR2 += res.r2DeletedObjects;
-      if (res.expiredCount < batchSize) break;
+      if (res.failedIds.length > 0) {
+        failedIdsInRun.push(...res.failedIds);
+      }
+      if (res.scannedCount < batchSize) break;
     }
     return { expiredCount: totalExpired, r2DeletedObjects: totalR2 };
   }
 
   /**
    * Membersihkan galeri kedaluwarsa (> 48 jam) beserta objek medianya di Cloudflare R2.
-   * Dirancang hemat egress Supabase: memproses maksimal `batchSize` per siklus terjadwal.
+   * Dirancang hemat egress Supabase: batch DB delete & anti-starvation backoff untuk baris gagal R2.
    */
-  async cleanupExpiredGalleries(batchSize = 25): Promise<{
+  async cleanupExpiredGalleries(
+    batchSize = 25,
+    options?: { excludeIds?: string[] }
+  ): Promise<{
     expiredCount: number;
     r2DeletedObjects: number;
+    scannedCount: number;
+    failedIds: string[];
   }> {
+    const excludedIds = this.getActiveCleanupBackoffIds(options?.excludeIds || []);
+    const whereClause: any = {
+      expiresAt: { lt: new Date() },
+      ...(excludedIds.length > 0 ? { id: { notIn: excludedIds } } : {}),
+    };
+
     const expired = await this.prisma.gallery.findMany({
-      where: {
-        expiresAt: { lt: new Date() },
-      },
+      where: whereClause,
       select: {
         id: true,
         sessionId: true,
@@ -989,33 +1313,80 @@ export class DeliveryService {
     });
 
     if (expired.length === 0) {
-      return { expiredCount: 0, r2DeletedObjects: 0 };
+      return { expiredCount: 0, r2DeletedObjects: 0, scannedCount: 0, failedIds: [] };
     }
 
     let r2DeletedObjects = 0;
-    let cleaned = 0;
+    const cleanedIds: string[] = [];
+    const failedIds: string[] = [];
 
     for (const gal of expired) {
       try {
         if (this.storageService.isCloudStorageActive()) {
           r2DeletedObjects += await this.storageService.deleteSessionObjects(gal.sessionId);
         }
-        await this.prisma.deliveryJob.updateMany({
-          where: { galleryId: gal.id },
-          data: { galleryId: null },
-        });
-        await this.prisma.gallery.delete({
-          where: { id: gal.id },
-        });
-        cleaned++;
+        cleanedIds.push(gal.id);
+        DeliveryService.failedCleanupBackoff.delete(gal.id);
       } catch (err) {
-        console.warn(`[DeliveryService] Gagal membersihkan galeri kedaluwarsa ${gal.sessionId}:`, err);
+        failedIds.push(gal.id);
+        this.markCleanupFailureBackoff(gal.id);
+        console.warn(`[DeliveryService] Gagal membersihkan objek R2 galeri kedaluwarsa ${gal.sessionId}:`, err);
+      }
+    }
+
+    let cleaned = 0;
+    if (cleanedIds.length > 0) {
+      const hasDeleteMany = typeof (this.prisma.gallery as any).deleteMany === 'function';
+      if (hasDeleteMany) {
+        try {
+          await this.prisma.deliveryJob.updateMany({
+            where: { galleryId: { in: cleanedIds } },
+            data: { galleryId: null },
+          });
+          await (this.prisma.gallery as any).deleteMany({
+            where: { id: { in: cleanedIds } },
+          });
+          cleaned = cleanedIds.length;
+        } catch (batchErr) {
+          console.warn('[DeliveryService] Batch delete galeri gagal, fallback hapus satu per satu:', batchErr);
+          for (const id of cleanedIds) {
+            try {
+              await this.prisma.deliveryJob.updateMany({
+                where: { galleryId: id },
+                data: { galleryId: null },
+              });
+              await this.prisma.gallery.delete({ where: { id } });
+              cleaned++;
+            } catch (singleErr) {
+              failedIds.push(id);
+              this.markCleanupFailureBackoff(id);
+              console.warn(`[DeliveryService] Gagal menghapus record galeri ${id}:`, singleErr);
+            }
+          }
+        }
+      } else {
+        for (const id of cleanedIds) {
+          try {
+            await this.prisma.deliveryJob.updateMany({
+              where: { galleryId: id },
+              data: { galleryId: null },
+            });
+            await this.prisma.gallery.delete({ where: { id } });
+            cleaned++;
+          } catch (singleErr) {
+            failedIds.push(id);
+            this.markCleanupFailureBackoff(id);
+            console.warn(`[DeliveryService] Gagal menghapus record galeri ${id}:`, singleErr);
+          }
+        }
       }
     }
 
     return {
       expiredCount: cleaned,
       r2DeletedObjects,
+      scannedCount: expired.length,
+      failedIds,
     };
   }
 }

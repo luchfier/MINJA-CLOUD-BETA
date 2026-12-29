@@ -184,9 +184,10 @@ export class SessionService {
     const hasCloudSessionPass = existingSettledPayments.some(
       (p) => p.paymentType === 'cash_access_code' && !this.isExtraPrintOrderId(p.orderId)
     );
-    const hasCloudExtraPass = existingSettledPayments.some(
-      (p) => p.paymentType === 'cash_access_code' && this.isExtraPrintOrderId(p.orderId)
-    );
+    // Pool 1-to-1 untuk payment cetak ekstra Cloud (CASH-EXT-) agar 1 duplikat tidak menelan extra-print offline lainnya
+    const unmatchedCloudExtraPool = existingSettledPayments
+      .filter((p) => p.paymentType === 'cash_access_code' && this.isExtraPrintOrderId(p.orderId))
+      .map((p) => ({ orderId: String(p.orderId), grossAmount: Math.max(0, Number(p.grossAmount) || 0) }));
 
     // Filter duplikasi transaksi ACCESS_CODE dari client bila Cloud sebelumnya sudah mencatat CASH-CODE- / CASH-EXT-
     const incomingPayments = Array.isArray(input.settledPayments)
@@ -195,8 +196,20 @@ export class SessionService {
           const oid = String(sp.orderId);
           const method = String(sp.paymentMethod || '').toUpperCase();
           if (method === 'ACCESS_CODE') {
-            if (this.isExtraPrintOrderId(oid) && hasCloudExtraPass && !existingSettledPayments.some((ep) => ep.orderId === oid)) {
-              return false;
+            if (this.isExtraPrintOrderId(oid)) {
+              if (existingSettledPayments.some((ep) => ep.orderId === oid)) {
+                return true;
+              }
+              // Cocokkan 1-to-1 terhadap pool CASH-EXT- berdasarkan nominal untuk ORDER-EXTPASS-* dari client
+              if (oid.toUpperCase().startsWith('ORDER-EXTPASS-')) {
+                const amt = Math.max(0, Number(sp.grossAmount) || 0);
+                const poolIdx = unmatchedCloudExtraPool.findIndex((cp) => cp.grossAmount === amt);
+                if (poolIdx >= 0) {
+                  unmatchedCloudExtraPool.splice(poolIdx, 1);
+                  return false;
+                }
+              }
+              return true;
             }
             if (!this.isExtraPrintOrderId(oid) && hasCloudSessionPass && oid.startsWith('ORDER-PASS-')) {
               return false;

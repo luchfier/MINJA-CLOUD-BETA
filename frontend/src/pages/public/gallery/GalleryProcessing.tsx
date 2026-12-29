@@ -17,6 +17,8 @@ export interface GalleryReadyPayload {
   expiresAt?: string;
   createdAt?: string;
   studioAddress?: string;
+  livePhotoEnabled?: boolean;
+  retentionHours?: number;
   items?: GalleryItem[];
 }
 

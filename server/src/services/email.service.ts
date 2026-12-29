@@ -21,10 +21,12 @@ export interface EmailSendResult {
   messageId: string;
   recipientEmail: string;
   isSimulated: boolean;
+  errorMessage?: string;
 }
 
 export class EmailService {
   private transporter: Transporter | null = null;
+  private smtpConfigSignature: string = '';
   private isConfigured: boolean = false;
   private resendApiKey: string = '';
   private resendFrom: string = 'Minja Photobooth <onboarding@resend.dev>';
@@ -44,18 +46,22 @@ export class EmailService {
       if (this.resendApiKey.length > 0) {
         this.isConfigured = true;
       } else if (env.SMTP_USER && env.SMTP_PASS) {
-        this.transporter = nodemailer.createTransport({
-          host: env.SMTP_HOST || 'smtp.gmail.com',
-          port: env.SMTP_PORT || 587,
-          secure: env.SMTP_SECURE || false,
-          connectionTimeout: 10_000,
-          greetingTimeout: 10_000,
-          socketTimeout: 15_000,
-          auth: {
-            user: env.SMTP_USER,
-            pass: env.SMTP_PASS,
-          },
-        });
+        const nextSig = `${env.SMTP_HOST || 'smtp.gmail.com'}:${env.SMTP_PORT || 587}:${Boolean(env.SMTP_SECURE)}:${env.SMTP_USER}`;
+        if (!this.transporter || this.smtpConfigSignature !== nextSig) {
+          this.transporter = nodemailer.createTransport({
+            host: env.SMTP_HOST || 'smtp.gmail.com',
+            port: env.SMTP_PORT || 587,
+            secure: env.SMTP_SECURE || false,
+            connectionTimeout: 10_000,
+            greetingTimeout: 10_000,
+            socketTimeout: 15_000,
+            auth: {
+              user: env.SMTP_USER,
+              pass: env.SMTP_PASS,
+            },
+          });
+          this.smtpConfigSignature = nextSig;
+        }
         this.isConfigured = true;
       } else {
         this.isConfigured = false;
@@ -174,6 +180,8 @@ export class EmailService {
 </html>
     `;
 
+    let lastError: string | undefined;
+
     // 1. Prioritas Utama: Kirim via Resend HTTPS REST API (Port 443 — Bebas Blokir ISP)
     if (this.resendApiKey && process.env['NODE_ENV'] !== 'test') {
       try {
@@ -211,6 +219,7 @@ export class EmailService {
           isSimulated: false,
         };
       } catch (err: any) {
+        lastError = `Resend: ${err?.message || 'Unknown error'}`;
         console.warn(
           `[EmailService:Resend] Gagal kirim email via Resend API: ${err?.message}. Mencoba fallback...`
         );
@@ -245,16 +254,20 @@ export class EmailService {
           isSimulated: false,
         };
       } catch (err: any) {
+        lastError = lastError
+          ? `${lastError}; SMTP: ${err?.message || 'Unknown error'}`
+          : `SMTP: ${err?.message || 'Unknown error'}`;
         console.warn(`[EmailService:SMTP] Koneksi SMTP gagal: ${err?.message}`);
       }
     }
 
-    // 4. Jika tidak ada kredensial aktif sama sekali
+    // 4. Jika tidak ada kredensial aktif sama sekali atau seluruh provider gagal
     return {
       sent: false,
       messageId: '',
       recipientEmail,
       isSimulated: false,
+      errorMessage: lastError,
     };
   }
 }

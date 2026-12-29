@@ -44,6 +44,7 @@ export interface SessionGalleryItem {
   url: string;
   downloadUrl?: string;
   sizeBytes?: number;
+  lastModifiedMs?: number;
 }
 
 export class StorageService {
@@ -63,8 +64,8 @@ export class StorageService {
     }
     this.s3Endpoint = env.S3_ENDPOINT || '';
     this.s3Bucket = env.S3_BUCKET_NAME || 'minjaphotobooth';
-    const rawR2Domain = (env.R2_PUBLIC_DOMAIN || 'https://tampung.minja.my.id').trim();
-    this.r2PublicDomain = rawR2Domain ? rawR2Domain.replace(/\/+$/, '') : 'https://tampung.minja.my.id';
+    const rawR2Domain = String(env.R2_PUBLIC_DOMAIN || '').trim();
+    this.r2PublicDomain = rawR2Domain ? rawR2Domain.replace(/\/+$/, '') : '';
     this.useSignedUrls = env.R2_USE_SIGNED_URLS !== false && String(env.R2_USE_SIGNED_URLS || '').toLowerCase() !== 'false';
     this.isS3Configured =
       this.s3Endpoint.trim().length > 0 &&
@@ -167,7 +168,7 @@ export class StorageService {
         objectKey,
         contentType: canonicalMime,
         putUrl,
-        publicUrl: `${this.r2PublicDomain}/${this.encodeKeyPath(objectKey)}`,
+        publicUrl: this.r2PublicDomain ? `${this.r2PublicDomain}/${this.encodeKeyPath(objectKey)}` : '',
         expiresInSeconds: clampedExpiry,
       });
     }
@@ -212,10 +213,25 @@ export class StorageService {
         return signedUrl;
       } catch (err) {
         console.warn(`[StorageService:R2] Gagal membuat presigned URL untuk ${key}:`, err);
+        if (this.useSignedUrls) {
+          throw new AppError(
+            503,
+            ErrorCode.INTERNAL_ERROR,
+            'Gagal menandatangani tautan unduhan media dari penyimpanan Cloud R2.'
+          );
+        }
       }
     }
 
-    return `${this.r2PublicDomain}/${this.encodeKeyPath(key)}`;
+    if (!this.useSignedUrls && this.r2PublicDomain) {
+      return `${this.r2PublicDomain}/${this.encodeKeyPath(key)}`;
+    }
+
+    throw new AppError(
+      503,
+      ErrorCode.INTERNAL_ERROR,
+      'Penyimpanan Cloudflare R2 belum siap untuk menerbitkan tautan media bertanda tangan.'
+    );
   }
 
   /**
@@ -227,7 +243,7 @@ export class StorageService {
 
     if (this.s3Client && this.isS3Configured) {
       try {
-        const allContents: Array<{ Key?: string; Size?: number }> = [];
+        const allContents: Array<{ Key?: string; Size?: number; LastModified?: Date }> = [];
         let continuationToken: string | undefined;
         let pageCount = 0;
         const prefix = `${sessionId}/`;
@@ -238,7 +254,8 @@ export class StorageService {
               Bucket: this.s3Bucket,
               Prefix: prefix,
               ContinuationToken: continuationToken,
-            })
+            }),
+            { abortSignal: AbortSignal.timeout(15_000) }
           );
           if (res.Contents && res.Contents.length > 0) {
             allContents.push(...res.Contents);
@@ -268,33 +285,45 @@ export class StorageService {
             } else if (lower.includes('strip') || lower.includes('layout') || lower.includes('4r') || lower.includes('design') || lower.includes('frame')) {
               fileType = 'layout_4r';
               label = 'Photo Frame';
-            } else if (lower.includes('photo') || lower.includes('pose') || lower.includes('raw') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png')) {
+            } else if (
+              lower.includes('photo') ||
+              lower.includes('pose') ||
+              lower.includes('raw') ||
+              lower.endsWith('.jpg') ||
+              lower.endsWith('.jpeg') ||
+              lower.endsWith('.png') ||
+              lower.endsWith('.webp')
+            ) {
               fileType = 'raw_photo';
               label = 'Single Cut';
             }
 
-            let dedupeKey = fileName;
+            const baseNoExt = lower.replace(/\.[a-z0-9]{2,5}$/, '');
+            let dedupeKey = baseNoExt || lower;
             if (fileType === 'layout_4r') {
-              const match = lower.match(/(?:frame|design|slot|strip)[-_]?(\d+)/i) || lower.match(/[-_](\d+)\.[a-z0-9]+$/i);
-              dedupeKey = match && match[1] ? `frame_${parseInt(match[1], 10)}` : 'frame_1';
+              const strictNum = baseNoExt.match(/^(?:frame|design|slot|strip|layout)[-_]?(\d+)$/i);
+              dedupeKey = strictNum && strictNum[1]
+                ? `frame_${parseInt(strictNum[1], 10)}`
+                : `frame_${baseNoExt}`;
             } else if (fileType === 'raw_photo') {
-              const match = lower.match(/(?:pose|photo|cut)[-_]?(\d+)/i) || lower.match(/[-_](\d+)\.[a-z0-9]+$/i);
-              if (match && match[1]) {
-                dedupeKey = `pose_${parseInt(match[1], 10)}`;
-              }
+              const strictNum = baseNoExt.match(/^(?:pose|photo|cut|raw)[-_]?(\d+)$/i);
+              dedupeKey = strictNum && strictNum[1]
+                ? `pose_${parseInt(strictNum[1], 10)}`
+                : `pose_${baseNoExt}`;
             } else if (fileType === 'live_video') {
-              if (lower.includes('slideshow')) {
+              if (baseNoExt === 'slideshow' || /^slideshow[-_]?1$/.test(baseNoExt)) {
                 dedupeKey = 'slideshow';
+              } else if (lower.includes('slideshow')) {
+                dedupeKey = `slideshow_${baseNoExt}`;
               } else {
                 const numberedLiveMatch =
-                  lower.match(/(?:layout_live_4r|layout_live|live_layout|live_frame|live_photo)[-_](\d+)/i) ||
-                  lower.match(/[-_](\d+)\.[a-z0-9]+$/i);
+                  baseNoExt.match(/^(?:layout_live_4r|layout_live|live_layout|live_frame|live_photo)[-_]?(\d+)$/i);
                 if (numberedLiveMatch && numberedLiveMatch[1]) {
                   dedupeKey = `live_frame_${parseInt(numberedLiveMatch[1], 10)}`;
-                } else if (lower.includes('layout_live_4r') || lower.includes('layout_live')) {
+                } else if (baseNoExt === 'layout_live_4r' || baseNoExt === 'layout_live') {
                   dedupeKey = 'live_frame_1';
                 } else {
-                  dedupeKey = `live_frame_${fileName}`;
+                  dedupeKey = `live_frame_${baseNoExt}`;
                 }
               }
             }
@@ -319,6 +348,7 @@ export class StorageService {
               url: viewUrl,
               downloadUrl,
               sizeBytes: obj.Size,
+              lastModifiedMs: obj.LastModified instanceof Date ? obj.LastModified.getTime() : undefined,
             });
           }
         }
@@ -355,9 +385,9 @@ export class StorageService {
   }
 
   /**
-   * Mengambil konten binary objek dari R2/S3 sebagai Buffer
+   * Mengambil konten binary objek dari R2/S3 sebagai Buffer (dengan batas waktu per permintaan)
    */
-  async getObjectBuffer(key: string): Promise<Buffer | null> {
+  async getObjectBuffer(key: string, timeoutMs = 25_000): Promise<Buffer | null> {
     if (!this.s3Client || !this.isS3Configured) {
       return null;
     }
@@ -366,7 +396,9 @@ export class StorageService {
         Bucket: this.s3Bucket,
         Key: key,
       });
-      const response = await this.s3Client.send(command);
+      const response = await this.s3Client.send(command, {
+        abortSignal: AbortSignal.timeout(timeoutMs),
+      });
       if (!response.Body) return null;
       const byteArray = await (response.Body as any).transformToByteArray();
       return Buffer.from(byteArray);
@@ -378,9 +410,12 @@ export class StorageService {
 
   /**
    * Mengambil konten binary objek dari Cloudflare R2 / S3 sebagai Readable Stream
-   * Menghemat memori RAM VPS saat streaming unduhan file & ZIP galeri
+   * Dilengkapi abort timeout agar koneksi macet tidak menggantung slot streaming VPS.
    */
-  async getObjectStream(key: string): Promise<import('node:stream').Readable | null> {
+  async getObjectStream(
+    key: string,
+    timeoutMs = 45_000
+  ): Promise<import('node:stream').Readable | null> {
     if (!this.s3Client || !this.isS3Configured) {
       return null;
     }
@@ -389,8 +424,19 @@ export class StorageService {
         Bucket: this.s3Bucket,
         Key: key,
       });
-      const response = await this.s3Client.send(command);
-      return (response.Body as import('node:stream').Readable) || null;
+      const response = await this.s3Client.send(command, {
+        abortSignal: AbortSignal.timeout(timeoutMs),
+      });
+      const stream = (response.Body as import('node:stream').Readable) || null;
+      if (stream) {
+        if (typeof response.ContentLength === 'number' && Number.isFinite(response.ContentLength) && response.ContentLength >= 0) {
+          (stream as any)._contentLength = response.ContentLength;
+        }
+        if (typeof response.ContentType === 'string' && response.ContentType.trim()) {
+          (stream as any)._contentType = response.ContentType;
+        }
+      }
+      return stream;
     } catch (err) {
       console.warn(`[StorageService:R2] Gagal getObjectStream untuk key: ${key}`, err);
       return null;
@@ -432,7 +478,8 @@ export class StorageService {
           Bucket: this.s3Bucket,
           Prefix: `${sessionId}/`,
           ContinuationToken: continuationToken,
-        })
+        }),
+        { abortSignal: AbortSignal.timeout(15_000) }
       );
 
       const keys = (listed.Contents || [])
@@ -447,7 +494,8 @@ export class StorageService {
               Objects: keys.map((Key) => ({ Key })),
               Quiet: false,
             },
-          })
+          }),
+          { abortSignal: AbortSignal.timeout(20_000) }
         );
         if (delRes.Errors && delRes.Errors.length > 0) {
           const sampleErr = delRes.Errors[0];

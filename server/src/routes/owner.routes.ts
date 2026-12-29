@@ -281,7 +281,7 @@ export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
     async (req, reply) => {
       const { id } = req.params as { id: string };
       const schema = z.object({
-        newPin: z.string().min(4, 'PIN minimal 4 digit angka'),
+        newPin: z.string().trim().min(4, 'PIN minimal 4 karakter').max(12, 'PIN maksimal 12 karakter'),
       });
       const parsed = schema.parse(req.body);
 
