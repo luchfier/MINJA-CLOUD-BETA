@@ -446,6 +446,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   }, [sessionId, refreshSignedUrls]);
 
   const [selectedVideoIndex, setSelectedVideoIndex] = useState<number>(0);
+  const [videoDimensions, setVideoDimensions] = useState<{ width: number; height: number } | null>(null);
 
   // Filter & sort items (pisahkan ketat gambar vs video agar .mp4 tidak pernah dirender di <img>)
   const frameItems = useMemo(
@@ -485,6 +486,16 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   }, [videoItems, selectedVideoIndex]);
 
   const activeVideoKey = activeVideo ? getStableItemId(activeVideo, selectedVideoIndex) : null;
+
+  // Reset dimensi pratinjau saat berpindah klip video agar kontainer langsung pas mengikuti rasio video baru
+  useEffect(() => {
+    const el = liveVideoRef.current;
+    if (el && el.videoWidth > 0 && el.videoHeight > 0) {
+      setVideoDimensions({ width: el.videoWidth, height: el.videoHeight });
+    } else {
+      setVideoDimensions(null);
+    }
+  }, [activeVideoKey]);
 
   // Kontrol autoplay & boomerang loop HANYA saat tab Video sedang aktif (pause saat pindah tab / background agar hemat server & baterai)
   useEffect(() => {
@@ -1392,38 +1403,67 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                     </div>
                   )}
 
-                  <div className="relative w-full min-h-[240px] max-h-[420px] rounded-xl overflow-hidden bg-black mx-auto flex items-center justify-center shadow-inner group">
-                    <video
-                      ref={liveVideoRef}
-                      key={activeVideoKey || getStableItemId(activeVideo)}
-                      src={activeVideo.url}
-                      autoPlay={activeTab === 'live'}
-                      loop
-                      muted
-                      controls
-                      playsInline
-                      preload={activeTab === 'live' ? 'auto' : 'none'}
-                      onLoadedData={(e) => {
-                        if (activeTab === 'live' && (typeof document === 'undefined' || !document.hidden)) {
-                          const v = e.currentTarget;
-                          v.defaultMuted = true;
-                          v.muted = true;
-                          v.loop = true;
-                          if (v.paused) {
-                            v.play().catch(() => {});
-                          }
-                        }
-                      }}
-                      onError={() => handleMediaLoadError(activeVideo)}
-                      className="w-full max-h-[420px] object-contain"
-                    />
-                    <div className="absolute top-3 left-3 flex items-center gap-1 bg-black/60 backdrop-blur px-2 py-0.5 rounded-full text-white pointer-events-none">
-                      <span className="material-symbols-outlined text-[12px]">hd</span>
-                      <span className="text-[10px] font-bold font-['JetBrains_Mono']">
-                        {activeVideo.fileName?.toLowerCase().includes('slideshow') ? 'SLIDESHOW' : 'LIVE'}
-                      </span>
-                    </div>
-                  </div>
+                  {(() => {
+                    const isSlideshowClip = Boolean(activeVideo.fileName?.toLowerCase().includes('slideshow'));
+                    const frameW = videoDimensions?.width || (isSlideshowClip ? 3 : 2);
+                    const frameH = videoDimensions?.height || (isSlideshowClip ? 2 : 3);
+                    return (
+                      <div className="w-full flex items-center justify-center">
+                        <div
+                          className="relative max-w-full rounded-xl overflow-hidden shadow-lg border border-zinc-200/80 bg-[#e9e7f5] group"
+                          style={{
+                            aspectRatio: `${frameW} / ${frameH}`,
+                            width: `min(100%, calc(440px * ${frameW} / ${frameH}))`,
+                            maxHeight: '440px',
+                          }}
+                        >
+                          <video
+                            ref={liveVideoRef}
+                            key={activeVideoKey || getStableItemId(activeVideo)}
+                            src={activeVideo.url}
+                            autoPlay={activeTab === 'live'}
+                            loop
+                            muted
+                            controls
+                            playsInline
+                            preload={activeTab === 'live' ? 'auto' : 'none'}
+                            onLoadedMetadata={(e) => {
+                              const v = e.currentTarget;
+                              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                                setVideoDimensions({ width: v.videoWidth, height: v.videoHeight });
+                              }
+                            }}
+                            onLoadedData={(e) => {
+                              const v = e.currentTarget;
+                              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                                setVideoDimensions((prev) =>
+                                  prev && prev.width === v.videoWidth && prev.height === v.videoHeight
+                                    ? prev
+                                    : { width: v.videoWidth, height: v.videoHeight }
+                                );
+                              }
+                              if (activeTab === 'live' && (typeof document === 'undefined' || !document.hidden)) {
+                                v.defaultMuted = true;
+                                v.muted = true;
+                                v.loop = true;
+                                if (v.paused) {
+                                  v.play().catch(() => {});
+                                }
+                              }
+                            }}
+                            onError={() => handleMediaLoadError(activeVideo)}
+                            className="block w-full h-full object-cover [&:fullscreen]:object-contain [&:-webkit-full-screen]:object-contain"
+                          />
+                          <div className="absolute top-3 left-3 flex items-center gap-1 bg-black/60 backdrop-blur px-2 py-0.5 rounded-full text-white pointer-events-none">
+                            <span className="material-symbols-outlined text-[12px]">hd</span>
+                            <span className="text-[10px] font-bold font-['JetBrains_Mono']">
+                              {isSlideshowClip ? 'SLIDESHOW' : 'LIVE'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                   <div className="flex flex-col mt-3.5 px-0.5">
                     <p className="text-[12px] text-[#47464b] leading-relaxed mb-3">
                       {activeVideo.fileName?.toLowerCase().includes('slideshow')
