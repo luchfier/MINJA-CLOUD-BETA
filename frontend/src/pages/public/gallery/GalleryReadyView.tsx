@@ -265,6 +265,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   const isIos = useMemo(() => isIosDevice(), []);
   const isAndroidWebView = useMemo(() => isAndroidInAppWebView(), []);
   const trackRef = useRef<HTMLDivElement>(null);
+  const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const isSharingIosRef = useRef<boolean>(false);
   const zipCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -482,6 +483,51 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     }
     return videoItems[0];
   }, [videoItems, selectedVideoIndex]);
+
+  const activeVideoKey = activeVideo ? getStableItemId(activeVideo, selectedVideoIndex) : null;
+
+  // Kontrol autoplay & boomerang loop HANYA saat tab Video sedang aktif (pause saat pindah tab / background agar hemat server & baterai)
+  useEffect(() => {
+    const el = liveVideoRef.current;
+    if (!el) return;
+
+    if (activeTab === 'live' && activeVideoKey) {
+      el.defaultMuted = true;
+      el.muted = true;
+      el.loop = true;
+      if (typeof document === 'undefined' || !document.hidden) {
+        const playPromise = el.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            // Browser memblokir autoplay sementara; fallback onCanPlay / tombol controls tetap aktif
+          });
+        }
+      }
+    } else {
+      el.pause();
+    }
+  }, [activeTab, activeVideoKey]);
+
+  // Pause video saat pengguna berpindah aplikasi / layar mati, lalu lanjutkan otomatis saat kembali di tab Video
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleVisibility = () => {
+      const el = liveVideoRef.current;
+      if (!el) return;
+      if (document.hidden || activeTab !== 'live') {
+        el.pause();
+      } else if (activeVideoKey) {
+        el.defaultMuted = true;
+        el.muted = true;
+        el.loop = true;
+        el.play().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [activeTab, activeVideoKey]);
 
   const getVideoLabel = (item: GalleryItem, index: number): string => {
     const name = (item.fileName || item.url).toLowerCase();
@@ -1348,11 +1394,26 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
                   <div className="relative w-full min-h-[240px] max-h-[420px] rounded-xl overflow-hidden bg-black mx-auto flex items-center justify-center shadow-inner group">
                     <video
-                      key={getStableItemId(activeVideo)}
+                      ref={liveVideoRef}
+                      key={activeVideoKey || getStableItemId(activeVideo)}
                       src={activeVideo.url}
+                      autoPlay={activeTab === 'live'}
+                      loop
+                      muted
                       controls
                       playsInline
-                      preload="metadata"
+                      preload={activeTab === 'live' ? 'auto' : 'none'}
+                      onLoadedData={(e) => {
+                        if (activeTab === 'live' && (typeof document === 'undefined' || !document.hidden)) {
+                          const v = e.currentTarget;
+                          v.defaultMuted = true;
+                          v.muted = true;
+                          v.loop = true;
+                          if (v.paused) {
+                            v.play().catch(() => {});
+                          }
+                        }
+                      }}
                       onError={() => handleMediaLoadError(activeVideo)}
                       className="w-full max-h-[420px] object-contain"
                     />
@@ -1366,7 +1427,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                   <div className="flex flex-col mt-3.5 px-0.5">
                     <p className="text-[12px] text-[#47464b] leading-relaxed mb-3">
                       {activeVideo.fileName?.toLowerCase().includes('slideshow')
-                        ? 'Video kompilasi dari semua pose studio dengan ritme musik beat-cut ceria, siap untuk Instagram Reels, TikTok, atau WhatsApp Story.'
+                        ? 'Video kompilasi dari semua pose foto sesi Anda, siap untuk Instagram Reels, TikTok, atau WhatsApp Story.'
                         : 'Video Live Photo sinkron yang bergerak di dalam bingkai cetak studio pilihanmu.'}
                     </p>
                     <button
