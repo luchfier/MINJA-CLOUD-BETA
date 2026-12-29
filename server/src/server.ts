@@ -57,7 +57,8 @@ async function startServer() {
     app = await buildCloudApp();
     const env = getEnv();
 
-    const host = '0.0.0.0';
+    // Bind eksklusif ke loopback (127.0.0.1) agar backend hanya diakses melalui reverse proxy (Caddy/Nginx)
+    const host = '127.0.0.1';
     const port = env.PORT || 3000;
 
     await app.listen({ port, host });

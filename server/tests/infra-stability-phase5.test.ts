@@ -6,6 +6,8 @@
 // - TTL 15 menit & batas kapasitas antrean remoteCommandQueue & KioskService print queue
 // - SessionNameEngine in-memory date counter pruning (anti memory leak multi-bulan)
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { assertSafeTestEnvironment } from './setup.js';
 import { parseSafeInt, formatWibDateYmd, calculateWibDateRange } from '../src/utils/date.util.js';
@@ -133,5 +135,19 @@ describe('Fase 5 — Infra Stability, Queue TTL, Safe Pagination & Rule 8 Test G
     }
     const internalSize = ((engine as any).inMemorySeqByDate as Map<string, number>).size;
     expect(internalSize).toBeLessThanOrEqual(30);
+  });
+
+  it('VPS Deployment Guard: server.ts bind ke 127.0.0.1, tsconfig mengecualikan test, dan vitest terdaftar di devDependencies', () => {
+    const serverRoot = path.resolve(import.meta.dirname, '..');
+    const serverSrc = fs.readFileSync(path.join(serverRoot, 'src', 'server.ts'), 'utf8');
+    expect(serverSrc).toContain("const host = '127.0.0.1';");
+    expect(serverSrc).not.toContain("const host = '0.0.0.0';");
+
+    const tsconfig = JSON.parse(fs.readFileSync(path.join(serverRoot, 'tsconfig.json'), 'utf8'));
+    expect(tsconfig.exclude).toContain('src/**/__tests__/**');
+    expect(tsconfig.exclude).toContain('src/**/*.test.ts');
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(serverRoot, 'package.json'), 'utf8'));
+    expect(typeof pkg.devDependencies?.vitest).toBe('string');
   });
 });
