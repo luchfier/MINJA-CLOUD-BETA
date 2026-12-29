@@ -186,13 +186,29 @@ export class DeliveryService {
     }
     const expiresAt = new Date(Date.now() + retentionMs);
 
-    const created = await this.prisma.gallery.create({
-      data: {
-        sessionId,
-        token,
-        expiresAt,
-      },
-    });
+    let created: any;
+    try {
+      created = await this.prisma.gallery.create({
+        data: {
+          sessionId,
+          token,
+          expiresAt,
+        },
+      });
+    } catch (createErr: any) {
+      if (createErr?.code === 'P2002') {
+        const raced = await this.prisma.gallery.findUnique({ where: { sessionId } });
+        if (raced) {
+          created = raced;
+          token = raced.token;
+          pin = raced.token.includes('-') ? raced.token.split('-')[0] : raced.token.slice(0, 4);
+        } else {
+          throw createErr;
+        }
+      } else {
+        throw createErr;
+      }
+    }
 
     if (this.storageService.isCloudStorageActive()) {
       this.storageService.publishCloudGallery(
@@ -656,10 +672,14 @@ export class DeliveryService {
       };
     }
 
-    await this.prisma.gallery.update({
-      where: { id: matchedGallery.id },
-      data: { accessCount: { increment: 1 } },
-    });
+    try {
+      await this.prisma.gallery.update({
+        where: { id: matchedGallery.id },
+        data: { accessCount: { increment: 1 } },
+      });
+    } catch {
+      // Non-fatal bila gagal catat counter
+    }
 
     return {
       status: 'ready',
@@ -735,6 +755,8 @@ export class DeliveryService {
           },
         });
         if (expiredSession && expiredSession.expiresAt && new Date() > new Date(expiredSession.expiresAt)) {
+          const opMetaExp = await SettingsService.getCachedOperationalMeta(this.prisma);
+          const retentionHoursExp = Math.max(1, Math.min(168, opMetaExp.retentionHours || 48));
           const studioAddress = await this.resolveStudioAddress(expiredSession.kiosk?.location);
           return {
             status: 'expired',
@@ -744,6 +766,8 @@ export class DeliveryService {
             expiresAt: new Date(expiredSession.expiresAt).toISOString(),
             createdAt: expiredSession.createdAt ? new Date(expiredSession.createdAt).toISOString() : undefined,
             studioAddress,
+            livePhotoEnabled: opMetaExp.livePhotoEnabled,
+            retentionHours: retentionHoursExp,
             message: 'Masa aktif galeri foto telah berakhir dan berkas telah dibersihkan secara otomatis.',
           };
         }
@@ -755,6 +779,8 @@ export class DeliveryService {
       throw new AppError(403, ErrorCode.GALLERY_TOKEN_INVALID, 'Token verifikasi galeri tidak cocok.');
     }
 
+    const opMeta = await SettingsService.getCachedOperationalMeta(this.prisma);
+    const retentionHours = Math.max(1, Math.min(168, opMeta.retentionHours || 48));
     const studioAddress = await this.resolveStudioAddress((gallery as any).session?.kiosk?.location);
     const createdAtIso = gallery.createdAt.toISOString();
 
@@ -767,12 +793,12 @@ export class DeliveryService {
         expiresAt: gallery.expiresAt.toISOString(),
         createdAt: createdAtIso,
         studioAddress,
-        message: 'Masa aktif galeri telah berakhir.',
+        livePhotoEnabled: opMeta.livePhotoEnabled,
+        retentionHours,
+        message: `Masa aktif galeri telah berakhir (maksimal ${retentionHours} jam).`,
       };
     }
 
-    const opMeta = await SettingsService.getCachedOperationalMeta(this.prisma);
-    const retentionHours = Math.max(1, Math.min(168, opMeta.retentionHours || 48));
     const progressReport = await this.progressEngine.computeSessionProgress(
       sessionId,
       gallery.createdAt,
@@ -893,7 +919,7 @@ export class DeliveryService {
       );
     }
 
-    const cloudItems = await this.storageService.listSessionGalleryItems(sessionId);
+    const cloudItems = await this.storageService.listSessionGalleryItems(sessionId, { skipSigning: true });
     if (cloudItems.length === 0) {
       throw new AppError(
         404,
@@ -928,7 +954,11 @@ export class DeliveryService {
   async streamGalleryZip(
     sessionId: string,
     token: string,
-    options?: { maxDurationMs?: number; fileInactivityMs?: number }
+    options?: {
+      maxDurationMs?: number;
+      fileInactivityMs?: number;
+      onFatalError?: (err: Error) => void;
+    }
   ): Promise<{
     archive: Archiver;
     zipFileName: string;
@@ -961,10 +991,11 @@ export class DeliveryService {
       throw new AppError(
         410,
         ErrorCode.GALLERY_EXPIRED,
-        'Masa aktif galeri foto telah berakhir (maksimal 48 jam).'
+        'Masa aktif galeri foto telah berakhir.'
       );
     }
 
+    // Reservasi slot secara sinkron SEBELUM await I/O R2/DB agar bebas TOCTOU concurrency > 3
     if (DeliveryService.activeZipStreams >= DeliveryService.MAX_CONCURRENT_ZIP_STREAMS) {
       throw new AppError(
         503,
@@ -972,47 +1003,9 @@ export class DeliveryService {
         'Server sedang memproses beberapa unduhan ZIP sekaligus. Silakan coba lagi dalam beberapa detik.'
       );
     }
-
-    const cloudItems = await this.storageService.listSessionGalleryItems(sessionId);
-
-    if (cloudItems.length === 0) {
-      throw new AppError(
-        404,
-        ErrorCode.NOT_FOUND,
-        'Belum ada berkas foto atau video yang siap diunduh pada sesi ini.'
-      );
-    }
-
-    const totalEstimatedBytes = cloudItems.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
-    if (totalEstimatedBytes > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
-      throw new AppError(
-        413,
-        ErrorCode.VALIDATION_ERROR,
-        'Total ukuran berkas sesi melebihi batas maksimal ZIP (150 MB). Silakan unduh berkas secara individual.'
-      );
-    }
-
-    await this.prisma.gallery.update({
-      where: { id: gallery.id },
-      data: { accessCount: { increment: 1 } },
-      select: { id: true },
-    });
-
-    const sessionCode = formatSessionCode(gallery.sessionId).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const zipFileName = `Minja_Foto_${sessionCode}.zip`;
-
-    // Media JPG/MP4 sudah terkompresi -> gunakan store:true (0% waste CPU VPS & streaming instan)
-    const archive = createZipArchive({
-      store: true,
-    });
-
     DeliveryService.activeZipStreams++;
     let slotReleased = false;
-    let aborted = false;
-    let currentStream: Readable | null = null;
-    let currentCounter: Transform | null = null;
     let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-
     const releaseSlot = () => {
       if (watchdogTimer) {
         clearTimeout(watchdogTimer);
@@ -1024,7 +1017,54 @@ export class DeliveryService {
       }
     };
 
-    const cancel = () => {
+    let cloudItems: SessionGalleryItem[];
+    try {
+      cloudItems = await this.storageService.listSessionGalleryItems(sessionId, { skipSigning: true });
+
+      if (cloudItems.length === 0) {
+        throw new AppError(
+          404,
+          ErrorCode.NOT_FOUND,
+          'Belum ada berkas foto atau video yang siap diunduh pada sesi ini.'
+        );
+      }
+
+      const totalEstimatedBytes = cloudItems.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
+      if (totalEstimatedBytes > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
+        throw new AppError(
+          413,
+          ErrorCode.VALIDATION_ERROR,
+          'Total ukuran berkas sesi melebihi batas maksimal ZIP (150 MB). Silakan unduh berkas secara individual.'
+        );
+      }
+
+      try {
+        await this.prisma.gallery.update({
+          where: { id: gallery.id },
+          data: { accessCount: { increment: 1 } },
+          select: { id: true },
+        });
+      } catch {
+        // Non-fatal
+      }
+    } catch (preErr) {
+      releaseSlot();
+      throw preErr;
+    }
+
+    const sessionCode = formatSessionCode(gallery.sessionId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const zipFileName = `Minja_Foto_${sessionCode}.zip`;
+
+    // Media JPG/MP4 sudah terkompresi -> gunakan store:true (0% waste CPU VPS & streaming instan)
+    const archive = createZipArchive({
+      store: true,
+    });
+
+    let aborted = false;
+    let currentStream: Readable | null = null;
+    let currentCounter: Transform | null = null;
+
+    const abortWithFatal = (reasonErr?: Error) => {
       if (aborted) {
         releaseSlot();
         return;
@@ -1043,19 +1083,34 @@ export class DeliveryService {
       }
       currentCounter = null;
       try {
-        archive.abort();
+        // Hancurkan archive (bukan sekadar archive.abort()) agar archiver@8 TIDAK menggantung HTTP
+        // maupun mengeluarkan EOF HTTP 200 korup!
+        if (typeof (archive as any).destroy === 'function') {
+          (archive as any).destroy(reasonErr);
+        } else {
+          archive.abort();
+        }
       } catch {
         // ignore
       }
       releaseSlot();
+      if (reasonErr && options?.onFatalError) {
+        try {
+          options.onFatalError(reasonErr);
+        } catch {
+          // ignore
+        }
+      }
     };
+
+    const cancel = () => abortWithFatal(undefined);
 
     const maxDurationMs = Math.max(100, options?.maxDurationMs ?? DeliveryService.MAX_ZIP_DURATION_MS);
     const fileInactivityMs = Math.max(100, options?.fileInactivityMs ?? DeliveryService.MAX_ZIP_FILE_INACTIVITY_MS);
     watchdogTimer = setTimeout(() => {
       if (!aborted && !slotReleased) {
         console.warn(`[DeliveryService:ZIP] Watchdog timeout (${maxDurationMs}ms) untuk sesi ${sessionId}. Membatalkan stream.`);
-        cancel();
+        abortWithFatal(new Error('ZIP stream watchdog timeout'));
       }
     }, maxDurationMs);
     if (typeof watchdogTimer.unref === 'function') {
@@ -1073,14 +1128,15 @@ export class DeliveryService {
 
     archive.on('error', (archErr: any) => {
       console.warn(`[DeliveryService:ZIP] Archiver error (${sessionId}):`, archErr?.message || archErr);
-      cancel();
+      abortWithFatal(archErr instanceof Error ? archErr : new Error(String(archErr || 'Archiver error')));
     });
 
-    // Stream file dari Cloudflare R2 SECARA BERURUTAN (1 socket aktif pada satu waktu — hemat RAM & backpressure terjaga)
+    // Stream file dari Cloudflare R2 SECARA BERURUTAN (1 socket aktif pada satu waktu — hemat RAM, tanpa fallback RAM buffer)
     const feedSequentially = async () => {
       try {
         const usedNames = new Set<string>();
         let streamedBytes = 0;
+        let appendedCount = 0;
 
         for (const item of cloudItems) {
           if (aborted) break;
@@ -1088,7 +1144,7 @@ export class DeliveryService {
           const itemSize = item.sizeBytes || 0;
           if (streamedBytes + itemSize > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
             console.warn(`[DeliveryService:ZIP] Estimasi ukuran melebihi batas 150 MB (${sessionId}). Membatalkan stream.`);
-            cancel();
+            abortWithFatal(new Error('ZIP size limit exceeded'));
             break;
           }
 
@@ -1103,112 +1159,111 @@ export class DeliveryService {
           }
           usedNames.add(entryName);
 
-          const stream = await this.storageService.getObjectStream(item.key);
+          let stream = await this.storageService.getObjectStream(item.key);
+          if (!stream && !aborted) {
+            // 1x retry ringan untuk gangguan sementara R2 (JANGAN fallback ke RAM buffer penuh)
+            stream = await this.storageService.getObjectStream(item.key);
+          }
           if (aborted) {
             stream?.destroy();
             break;
           }
 
-          if (stream) {
-            currentStream = stream;
-            await new Promise<void>((resolve) => {
-              let settled = false;
-              let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
-
-              const clearInactivity = () => {
-                if (inactivityTimer) {
-                  clearTimeout(inactivityTimer);
-                  inactivityTimer = null;
-                }
-              };
-
-              const done = () => {
-                clearInactivity();
-                if (!settled) {
-                  settled = true;
-                  if (currentStream === stream) currentStream = null;
-                  if (currentCounter === counter) currentCounter = null;
-                  resolve();
-                }
-              };
-
-              const resetInactivity = () => {
-                clearInactivity();
-                inactivityTimer = setTimeout(() => {
-                  if (!aborted) {
-                    console.warn(`[DeliveryService:ZIP] Stream R2 macet >${fileInactivityMs}ms untuk ${item.key}. Membatalkan ZIP.`);
-                    cancel();
-                  }
-                  done();
-                }, fileInactivityMs);
-                if (typeof inactivityTimer.unref === 'function') {
-                  inactivityTimer.unref();
-                }
-              };
-
-              const counter = new Transform({
-                transform(chunk, _encoding, callback) {
-                  resetInactivity();
-                  const chunkLen = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
-                  streamedBytes += chunkLen;
-                  if (streamedBytes > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
-                    const capErr = new Error('Ukuran aktual stream ZIP melebihi batas maksimal 150 MB.');
-                    callback(capErr);
-                    return;
-                  }
-                  callback(null, chunk);
-                },
-              });
-              currentCounter = counter;
-              resetInactivity();
-
-              stream.once('error', (streamErr: any) => {
-                if (!aborted) {
-                  console.warn(`[DeliveryService:ZIP] Stream error untuk ${item.key}:`, streamErr?.message || streamErr);
-                }
-                counter.destroy(streamErr);
-                cancel();
-                done();
-              });
-
-              counter.once('error', (counterErr: any) => {
-                if (!aborted) {
-                  console.warn(`[DeliveryService:ZIP] Batas/error counter stream ${item.key}:`, counterErr?.message || counterErr);
-                }
-                try {
-                  stream.unpipe(counter);
-                  stream.destroy();
-                } catch {
-                  // ignore
-                }
-                cancel();
-                done();
-              });
-
-              counter.once('end', done);
-              counter.once('close', done);
-
-              // Pipe menjaga backpressure penuh dari archiver -> counter -> R2 stream (tanpa flowing-mode stream.on('data'))
-              stream.pipe(counter);
-              archive.append(counter, { name: entryName });
-            });
-          } else {
-            const buf = await this.storageService.getObjectBuffer(item.key);
-            if (aborted) break;
-            if (buf && buf.length > 0) {
-              if (streamedBytes + buf.length > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
-                console.warn(`[DeliveryService:ZIP] Buffer melebihi batas maksimal 150 MB (${sessionId}). Membatalkan stream.`);
-                cancel();
-                break;
-              }
-              streamedBytes += buf.length;
-              archive.append(buf, { name: entryName });
-            }
+          if (!stream) {
+            console.warn(`[DeliveryService:ZIP] Gagal membuka stream R2 untuk ${item.key}. Membatalkan ZIP agar tidak menghasilkan arsip parsial.`);
+            abortWithFatal(new Error(`Gagal membaca berkas ${item.fileName} dari R2.`));
+            break;
           }
+
+          currentStream = stream;
+          appendedCount++;
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+            const clearInactivity = () => {
+              if (inactivityTimer) {
+                clearTimeout(inactivityTimer);
+                inactivityTimer = null;
+              }
+            };
+
+            const done = () => {
+              clearInactivity();
+              if (!settled) {
+                settled = true;
+                if (currentStream === stream) currentStream = null;
+                if (currentCounter === counter) currentCounter = null;
+                resolve();
+              }
+            };
+
+            const resetInactivity = () => {
+              clearInactivity();
+              inactivityTimer = setTimeout(() => {
+                if (!aborted) {
+                  console.warn(`[DeliveryService:ZIP] Stream R2 macet >${fileInactivityMs}ms untuk ${item.key}. Membatalkan ZIP.`);
+                  abortWithFatal(new Error('R2 file stream inactivity timeout'));
+                }
+                done();
+              }, fileInactivityMs);
+              if (typeof inactivityTimer.unref === 'function') {
+                inactivityTimer.unref();
+              }
+            };
+
+            const counter = new Transform({
+              transform(chunk, _encoding, callback) {
+                resetInactivity();
+                const chunkLen = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+                streamedBytes += chunkLen;
+                if (streamedBytes > DeliveryService.MAX_ZIP_TOTAL_BYTES) {
+                  const capErr = new Error('Ukuran aktual stream ZIP melebihi batas maksimal 150 MB.');
+                  callback(capErr);
+                  return;
+                }
+                callback(null, chunk);
+              },
+            });
+            currentCounter = counter;
+            resetInactivity();
+
+            stream.once('error', (streamErr: any) => {
+              if (!aborted) {
+                console.warn(`[DeliveryService:ZIP] Stream error untuk ${item.key}:`, streamErr?.message || streamErr);
+              }
+              counter.destroy(streamErr);
+              abortWithFatal(streamErr instanceof Error ? streamErr : new Error('R2 stream error'));
+              done();
+            });
+
+            counter.once('error', (counterErr: any) => {
+              if (!aborted) {
+                console.warn(`[DeliveryService:ZIP] Batas/error counter stream ${item.key}:`, counterErr?.message || counterErr);
+              }
+              try {
+                stream.unpipe(counter);
+                stream.destroy();
+              } catch {
+                // ignore
+              }
+              abortWithFatal(counterErr instanceof Error ? counterErr : new Error('ZIP counter error'));
+              done();
+            });
+
+            counter.once('end', done);
+            counter.once('close', done);
+
+            // Pipe menjaga backpressure penuh dari archiver -> counter -> R2 stream
+            stream.pipe(counter);
+            archive.append(counter, { name: entryName });
+          });
         }
 
         if (aborted) {
           cancel();
+        } else if (appendedCount === 0) {
+          abortWithFatal(new Error('Tidak ada berkas valid yang dapat dikemas ke ZIP.'));
         } else {
           await archive.finalize();
         }
@@ -1216,7 +1271,7 @@ export class DeliveryService {
         if (!aborted) {
           console.warn(`[DeliveryService:ZIP] Gagal menyelesaikan stream ZIP (${sessionId}):`, err?.message || err);
         }
-        cancel();
+        abortWithFatal(err instanceof Error ? err : new Error(String(err || 'ZIP finalize error')));
       }
     };
 

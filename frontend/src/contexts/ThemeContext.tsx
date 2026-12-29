@@ -3,7 +3,7 @@ import { PublicBrandingConfig } from '../types/theme';
 import { getApiBaseUrl } from '../services/cloudApi';
 
 export const defaultBranding: PublicBrandingConfig = {
-  boothName: 'MinjaPhotobooth',
+  boothName: 'MinjaBooth',
   tagline: 'Momen Istimewa, Abadi Bersama',
   logoUrl: '',
   wallpaperUrl: '',
@@ -32,7 +32,17 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [branding, setBranding] = useState<PublicBrandingConfig>(() => {
     try {
       const saved = localStorage.getItem('minja_public_branding');
-      return saved ? { ...defaultBranding, ...JSON.parse(saved) } : defaultBranding;
+      if (!saved) return defaultBranding;
+      const parsed = JSON.parse(saved);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return defaultBranding;
+      }
+      // Jangan kunci halaman galeri dari cache localStorage basi (tunggu konfirmasi live /api/settings)
+      return {
+        ...defaultBranding,
+        ...parsed,
+        galleryEnabled: true,
+      };
     } catch {
       return defaultBranding;
     }
@@ -77,9 +87,11 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           studioAddress: remote.studioAddress ?? prev.studioAddress,
           promoHeadline: remote.promoHeadline ?? prev.promoHeadline,
           promoSubheadline: remote.promoSubheadline ?? prev.promoSubheadline,
-          eventPackages: remote.eventPackages ?? prev.eventPackages,
-          pageBuilderLanding: remote.pageBuilderLanding ?? prev.pageBuilderLanding,
-          pageBuilderGallery: remote.pageBuilderGallery ?? prev.pageBuilderGallery,
+          eventPackages: 'eventPackages' in remote ? remote.eventPackages : prev.eventPackages,
+          pageBuilderLanding:
+            'pageBuilderLanding' in remote ? remote.pageBuilderLanding : prev.pageBuilderLanding,
+          pageBuilderGallery:
+            'pageBuilderGallery' in remote ? remote.pageBuilderGallery : prev.pageBuilderGallery,
           customCss: typeof remote.customCss === 'string' ? remote.customCss : prev.customCss,
           galleryEnabled:
             typeof remote.galleryEnabled === 'boolean' ? remote.galleryEnabled : prev.galleryEnabled,

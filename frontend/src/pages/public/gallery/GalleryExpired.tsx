@@ -10,6 +10,7 @@ export interface GalleryExpiredProps {
   sessionCode?: string;
   studioAddress?: string;
   createdAt?: string;
+  retentionHours?: number;
   onBackToInput?: () => void;
   builderConfig?: import('../../../types/pageBuilder').PageBuilderGalleryConfig['expired'];
 }
@@ -18,6 +19,7 @@ export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
   sessionCode,
   studioAddress,
   createdAt,
+  retentionHours = 48,
   onBackToInput,
   builderConfig,
 }) => {
@@ -25,7 +27,9 @@ export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
   const igInfo = sanitizeInstagramHandle(branding.instagramHandle);
   const formattedIgHandle = igInfo.displayHandle;
   const igUrl = igInfo.url;
-  const brandFooterName = branding.boothName || 'Minja Studio';
+  const brandFooterName = /^minja\s*photo\s*booth(\s+studio)?$/i.test((branding.boothName || '').trim())
+    ? 'MinjaBooth'
+    : branding.boothName || 'MinjaBooth';
   const currentYear = new Date().getFullYear();
   const displayVenue = studioAddress || branding.studioAddress;
   // Format tanggal sesi WIB (aman terhadap Invalid Date)
@@ -65,7 +69,7 @@ export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
         <p className="text-[13px] text-[#47464b] max-w-[320px] leading-relaxed mb-3">
           {builderConfig?.subheadline ||
             builderConfig?.expiredDescription ||
-            'Foto sesi digital otomatis dihapus setelah 48 jam demi keamanan dan privasi Anda.'}
+            `Foto sesi digital otomatis dihapus setelah ${retentionHours} jam demi keamanan dan privasi Anda.`}
         </p>
 
         {/* Informasi Subheader: Lokasi Venue, No Resi & Tanggal Sesi */}
@@ -138,7 +142,7 @@ export const GalleryExpired: React.FC<GalleryExpiredProps> = ({
         {/* Footer Minimalis */}
         <footer className="w-full pt-6 mt-4 text-center border-t border-zinc-200/80">
           <p className="text-[11px] text-[#47464b]/70 tracking-wide font-['JetBrains_Mono']">
-            © {currentYear} {brandFooterName} • SELF-SERVE PHOTOBOOTH
+            © {currentYear} {brandFooterName} • SELF-SERVE BOOTH
           </p>
         </footer>
       </div>

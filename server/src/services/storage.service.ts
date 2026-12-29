@@ -23,7 +23,7 @@ export interface PresignedUploadUrlItem {
   expiresInSeconds: number;
 }
 
-const ALLOWED_UPLOAD_EXT_TO_MIME: Record<string, string> = {
+export const ALLOWED_UPLOAD_EXT_TO_MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
@@ -236,18 +236,25 @@ export class StorageService {
 
   /**
    * Mengambil daftar file digital galeri secara terstruktur (Layout Cetak, Live Video, Raw Poses)
-   * 100% dari Cloudflare R2 Object Storage (Zero Local VPS Disk I/O)
+   * 100% dari Cloudflare R2 Object Storage (Zero Local VPS Disk I/O).
+   * - Memisahkan error ListObjectsV2 (lempar 503 agar galeri tidak ter-wipe) dari error signing per-objek.
+   * - Menegakkan allowlist ekstensi media & ukuran >= 100 byte (tolak 0-byte, dotfile, .zip, folder marker).
+   * - Dedupe .webm vs .mp4 per-basename (tidak membuang live_frame.webm hanya karena ada slideshow.mp4).
    */
-  async listSessionGalleryItems(sessionId: string): Promise<SessionGalleryItem[]> {
+  async listSessionGalleryItems(
+    sessionId: string,
+    options?: { skipSigning?: boolean }
+  ): Promise<SessionGalleryItem[]> {
     const itemsMap = new Map<string, SessionGalleryItem>();
+    const skipSigning = Boolean(options?.skipSigning);
 
     if (this.s3Client && this.isS3Configured) {
-      try {
-        const allContents: Array<{ Key?: string; Size?: number; LastModified?: Date }> = [];
-        let continuationToken: string | undefined;
-        let pageCount = 0;
-        const prefix = `${sessionId}/`;
+      const allContents: Array<{ Key?: string; Size?: number; LastModified?: Date }> = [];
+      let continuationToken: string | undefined;
+      let pageCount = 0;
+      const prefix = `${sessionId}/`;
 
+      try {
         do {
           const res = await this.s3Client.send(
             new ListObjectsV2Command({
@@ -263,97 +270,122 @@ export class StorageService {
           continuationToken = res.IsTruncated ? res.NextContinuationToken : undefined;
           pageCount++;
         } while (continuationToken && pageCount < 5);
+      } catch (err) {
+        console.warn(`[StorageService:R2] Gagal sync ListObjects dari R2 untuk sesi ${sessionId}:`, err);
+        throw new AppError(
+          503,
+          ErrorCode.INTERNAL_ERROR,
+          'Penyimpanan media Cloud R2 sedang sibuk. Silakan coba sesaat lagi.'
+        );
+      }
 
-        if (allContents.length > 0) {
-          const hasR2Mp4 = allContents.some((c) => (c.Key || '').toLowerCase().endsWith('.mp4'));
-
-          for (const obj of allContents) {
-            if (!obj.Key) continue;
-            const fileName = path.basename(obj.Key);
-            const lower = fileName.toLowerCase();
-            if (lower.includes('gallery.html')) continue;
-            if (lower.endsWith('.gif')) continue;
-            if (lower.endsWith('.webm') && hasR2Mp4) continue;
-            if (obj.Size && obj.Size < 100) continue;
-
-            let fileType: SessionGalleryItem['fileType'] = 'other';
-            let label = 'File Foto';
-
-            if (lower.endsWith('.mp4') || lower.endsWith('.webm') || lower.endsWith('.mov')) {
-              fileType = 'live_video';
-              label = lower.includes('slideshow') ? 'Video Slideshow' : 'Live Motion';
-            } else if (lower.includes('strip') || lower.includes('layout') || lower.includes('4r') || lower.includes('design') || lower.includes('frame')) {
-              fileType = 'layout_4r';
-              label = 'Photo Frame';
-            } else if (
-              lower.includes('photo') ||
-              lower.includes('pose') ||
-              lower.includes('raw') ||
-              lower.endsWith('.jpg') ||
-              lower.endsWith('.jpeg') ||
-              lower.endsWith('.png') ||
-              lower.endsWith('.webp')
-            ) {
-              fileType = 'raw_photo';
-              label = 'Single Cut';
-            }
-
-            const baseNoExt = lower.replace(/\.[a-z0-9]{2,5}$/, '');
-            let dedupeKey = baseNoExt || lower;
-            if (fileType === 'layout_4r') {
-              const strictNum = baseNoExt.match(/^(?:frame|design|slot|strip|layout)[-_]?(\d+)$/i);
-              dedupeKey = strictNum && strictNum[1]
-                ? `frame_${parseInt(strictNum[1], 10)}`
-                : `frame_${baseNoExt}`;
-            } else if (fileType === 'raw_photo') {
-              const strictNum = baseNoExt.match(/^(?:pose|photo|cut|raw)[-_]?(\d+)$/i);
-              dedupeKey = strictNum && strictNum[1]
-                ? `pose_${parseInt(strictNum[1], 10)}`
-                : `pose_${baseNoExt}`;
-            } else if (fileType === 'live_video') {
-              if (baseNoExt === 'slideshow' || /^slideshow[-_]?1$/.test(baseNoExt)) {
-                dedupeKey = 'slideshow';
-              } else if (lower.includes('slideshow')) {
-                dedupeKey = `slideshow_${baseNoExt}`;
-              } else {
-                const numberedLiveMatch =
-                  baseNoExt.match(/^(?:layout_live_4r|layout_live|live_layout|live_frame|live_photo)[-_]?(\d+)$/i);
-                if (numberedLiveMatch && numberedLiveMatch[1]) {
-                  dedupeKey = `live_frame_${parseInt(numberedLiveMatch[1], 10)}`;
-                } else if (baseNoExt === 'layout_live_4r' || baseNoExt === 'layout_live') {
-                  dedupeKey = 'live_frame_1';
-                } else {
-                  dedupeKey = `live_frame_${baseNoExt}`;
-                }
-              }
-            }
-
-            if (itemsMap.has(dedupeKey)) {
-              const existing = itemsMap.get(dedupeKey)!;
-              if ((obj.Size || 0) <= (existing.sizeBytes || 0)) {
-                continue;
-              }
-            }
-
-            const viewUrl = await this.getPresignedDownloadUrl(obj.Key, 1800);
-            const relPath = obj.Key.startsWith(prefix) ? obj.Key.slice(prefix.length) : fileName;
-            const nestedQuery = relPath !== fileName ? `?key=${encodeURIComponent(relPath)}` : '';
-            const downloadUrl = `/api/public/gallery/${encodeURIComponent(sessionId)}/download/${encodeURIComponent(fileName)}${nestedQuery}`;
-
-            itemsMap.set(dedupeKey, {
-              key: obj.Key,
-              fileName,
-              fileType,
-              label,
-              url: viewUrl,
-              downloadUrl,
-              sizeBytes: obj.Size,
-              lastModifiedMs: obj.LastModified instanceof Date ? obj.LastModified.getTime() : undefined,
-            });
+      if (allContents.length > 0) {
+        const mp4Stems = new Set<string>();
+        for (const c of allContents) {
+          const k = c.Key || '';
+          if (!k || k.endsWith('/')) continue;
+          const fn = path.basename(k).toLowerCase();
+          if (fn.endsWith('.mp4')) {
+            mp4Stems.add(fn.slice(0, -4));
           }
         }
-      } catch (err) {
-        console.warn(`[StorageService:R2] Gagal sync ListObjects dari R2:`, err);
+
+        for (const obj of allContents) {
+          if (!obj.Key || obj.Key.endsWith('/')) continue;
+          const fileName = path.basename(obj.Key);
+          const lower = fileName.toLowerCase();
+          if (!fileName || fileName.startsWith('.')) continue;
+          if (lower.includes('gallery.html')) continue;
+          const ext = path.extname(lower);
+          if (!ALLOWED_UPLOAD_EXT_TO_MIME[ext]) continue;
+          if (ext === '.webm' && mp4Stems.has(lower.slice(0, -5))) continue;
+          if ((obj.Size ?? 0) < 100) continue;
+
+          let fileType: SessionGalleryItem['fileType'] = 'other';
+          let label = 'File Foto';
+
+          if (ext === '.mp4' || ext === '.webm' || ext === '.mov') {
+            fileType = 'live_video';
+            label = lower.includes('slideshow') ? 'Video Slideshow' : 'Live Motion';
+          } else if (
+            lower.includes('strip') ||
+            lower.includes('layout') ||
+            lower.includes('4r') ||
+            lower.includes('design') ||
+            lower.includes('frame')
+          ) {
+            fileType = 'layout_4r';
+            label = 'Photo Frame';
+          } else {
+            fileType = 'raw_photo';
+            label = 'Single Cut';
+          }
+
+          const baseNoExt = lower.replace(/\.[a-z0-9]{2,5}$/, '');
+          let dedupeKey = baseNoExt || lower;
+          if (fileType === 'layout_4r') {
+            const strictNum = baseNoExt.match(/^(?:frame|design|slot|strip|layout)[-_]?(\d+)$/i);
+            dedupeKey =
+              strictNum && strictNum[1]
+                ? `frame_${parseInt(strictNum[1], 10)}`
+                : `frame_${baseNoExt}`;
+          } else if (fileType === 'raw_photo') {
+            const strictNum = baseNoExt.match(/^(?:pose|photo|cut|raw)[-_]?(\d+)$/i);
+            dedupeKey =
+              strictNum && strictNum[1]
+                ? `pose_${parseInt(strictNum[1], 10)}`
+                : `pose_${baseNoExt}`;
+          } else if (fileType === 'live_video') {
+            if (baseNoExt === 'slideshow' || /^slideshow[-_]?1$/.test(baseNoExt)) {
+              dedupeKey = 'slideshow';
+            } else if (lower.includes('slideshow')) {
+              dedupeKey = `slideshow_${baseNoExt}`;
+            } else {
+              const numberedLiveMatch = baseNoExt.match(
+                /^(?:layout_live_4r|layout_live|live_layout|live_frame|live_photo)[-_]?(\d+)$/i
+              );
+              if (numberedLiveMatch && numberedLiveMatch[1]) {
+                dedupeKey = `live_frame_${parseInt(numberedLiveMatch[1], 10)}`;
+              } else if (baseNoExt === 'layout_live_4r' || baseNoExt === 'layout_live') {
+                dedupeKey = 'live_frame_1';
+              } else {
+                dedupeKey = `live_frame_${baseNoExt}`;
+              }
+            }
+          }
+
+          if (itemsMap.has(dedupeKey)) {
+            const existing = itemsMap.get(dedupeKey)!;
+            if ((obj.Size || 0) <= (existing.sizeBytes || 0)) {
+              continue;
+            }
+          }
+
+          const relPath = obj.Key.startsWith(prefix) ? obj.Key.slice(prefix.length) : fileName;
+          const nestedQuery = relPath !== fileName ? `?key=${encodeURIComponent(relPath)}` : '';
+          const downloadUrl = `/api/public/gallery/${encodeURIComponent(sessionId)}/download/${encodeURIComponent(fileName)}${nestedQuery}`;
+
+          let viewUrl = '';
+          if (!skipSigning) {
+            try {
+              viewUrl = await this.getPresignedDownloadUrl(obj.Key, 1800);
+            } catch (signErr) {
+              console.warn(`[StorageService:R2] Melewati objek ${obj.Key} karena gagal signing URL:`, signErr);
+              continue;
+            }
+          }
+
+          itemsMap.set(dedupeKey, {
+            key: obj.Key,
+            fileName,
+            fileType,
+            label,
+            url: viewUrl,
+            downloadUrl,
+            sizeBytes: obj.Size,
+            lastModifiedMs: obj.LastModified instanceof Date ? obj.LastModified.getTime() : undefined,
+          });
+        }
       }
     }
 
@@ -362,7 +394,7 @@ export class StorageService {
 
   /**
    * Menyelesaikan R2 object key secara aman untuk endpoint /download/:fileName
-   * Mendukung file di root sesi maupun subfolder (melalui ?key= atau pencarian listSessionGalleryItems)
+   * Mendukung file di root sesi maupun subfolder (melalui ?key= dengan validasi basename ketat)
    */
   async resolveSessionObjectKey(
     sessionId: string,
@@ -376,7 +408,13 @@ export class StorageService {
       const normalized = path.posix
         .normalize(relativeKey.replace(/\\/g, '/'))
         .replace(/^\/+/, '');
-      if (normalized && !normalized.startsWith('..') && !normalized.includes('/../')) {
+      const segments = normalized.split('/');
+      const hasTraversal = segments.some((seg) => seg === '..' || seg === '.');
+      if (
+        normalized &&
+        !hasTraversal &&
+        path.posix.basename(normalized) === safeFileName
+      ) {
         return `${safeSessionId}/${normalized}`;
       }
     }
@@ -409,15 +447,23 @@ export class StorageService {
   }
 
   /**
-   * Mengambil konten binary objek dari Cloudflare R2 / S3 sebagai Readable Stream
-   * Dilengkapi abort timeout agar koneksi macet tidak menggantung slot streaming VPS.
+   * Mengambil konten binary objek dari Cloudflare R2 / S3 sebagai Readable Stream.
+   * Menggunakan AbortController connect/header timeout (dibatalkan seketika setelah header tiba)
+   * agar unduhan video lambat di jaringan seluler TIDAK pernah terpotong di tengah jalan saat byte aktif mengalir.
    */
   async getObjectStream(
     key: string,
-    timeoutMs = 45_000
+    connectTimeoutMs = 20_000
   ): Promise<import('node:stream').Readable | null> {
     if (!this.s3Client || !this.isS3Configured) {
       return null;
+    }
+    const controller = new AbortController();
+    const connectTimer = setTimeout(() => {
+      controller.abort(new Error(`R2 GetObject header timeout (${connectTimeoutMs}ms)`));
+    }, connectTimeoutMs);
+    if (typeof connectTimer.unref === 'function') {
+      connectTimer.unref();
     }
     try {
       const command = new GetObjectCommand({
@@ -425,8 +471,10 @@ export class StorageService {
         Key: key,
       });
       const response = await this.s3Client.send(command, {
-        abortSignal: AbortSignal.timeout(timeoutMs),
+        abortSignal: controller.signal,
       });
+      // Header R2 sudah diterima -> matikan connect timer agar streaming file besar tetap bebas mengalir
+      clearTimeout(connectTimer);
       const stream = (response.Body as import('node:stream').Readable) || null;
       if (stream) {
         if (typeof response.ContentLength === 'number' && Number.isFinite(response.ContentLength) && response.ContentLength >= 0) {
@@ -438,6 +486,7 @@ export class StorageService {
       }
       return stream;
     } catch (err) {
+      clearTimeout(connectTimer);
       console.warn(`[StorageService:R2] Gagal getObjectStream untuk key: ${key}`, err);
       return null;
     }

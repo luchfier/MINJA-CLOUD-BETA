@@ -306,7 +306,7 @@ export class SettingsService {
           ? Math.min(168, Math.round(rawRetention))
           : 48;
       const meta: CachedOperationalSettingsMeta = {
-        boothName: row?.boothName?.trim() || 'Minja Photobooth',
+        boothName: row?.boothName?.trim() || 'MinjaBooth',
         studioAddress: row?.studioAddress?.trim() || 'Lokasi Booth Minja Studio',
         galleryEnabled: row?.galleryEnabled !== false,
         emailDeliveryEnabled: row?.emailDeliveryEnabled !== false,
@@ -318,7 +318,7 @@ export class SettingsService {
       return meta;
     } catch {
       return {
-        boothName: 'Minja Photobooth',
+        boothName: 'MinjaBooth',
         studioAddress: 'Lokasi Booth Minja Studio',
         galleryEnabled: true,
         emailDeliveryEnabled: true,
@@ -418,8 +418,8 @@ export class SettingsService {
     if (!settings) {
       settings = await this.prisma.settings.create({
         data: {
-          boothName: 'MinjaPhotobooth',
-          brandTitle: 'Minja Photobooth',
+          boothName: 'MinjaBooth',
+          brandTitle: 'MinjaBooth',
           welcomeText: 'Selamat datang!',
           primaryColor: '#6C5CE7',
           secondaryColor: '#A29BFE',
@@ -471,8 +471,8 @@ export class SettingsService {
     if (!existing) {
       existing = await this.prisma.settings.create({
         data: {
-          boothName: 'MinjaPhotobooth',
-          brandTitle: 'Minja Photobooth',
+          boothName: 'MinjaBooth',
+          brandTitle: 'MinjaBooth',
           welcomeText: 'Selamat datang!',
           primaryColor: '#6C5CE7',
           secondaryColor: '#A29BFE',

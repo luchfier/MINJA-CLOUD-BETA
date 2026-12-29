@@ -42,6 +42,36 @@ function syncSessionAddressBar(sId: string, tok: string): void {
   }
 }
 
+function normalizeGalleryBrandWordmark(raw?: string | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'MinjaBooth';
+  if (/^minja\s*photo\s*booth(\s+studio)?$/i.test(trimmed)) {
+    return 'MinjaBooth';
+  }
+  return trimmed;
+}
+
+function resolveSafeHeaderBackground(hexOrColor?: string): string {
+  const raw = (hexOrColor || '').trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(raw)) {
+    return `${raw}EB`;
+  }
+  return 'rgba(251, 248, 255, 0.92)';
+}
+
+function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  externalController?: AbortController
+): Promise<Response> {
+  const controller = externalController || new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...init, signal: controller.signal }).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
 export const GalleryPortalPage: React.FC = () => {
   const { branding } = useTheme();
   const builderGallery: any = branding.pageBuilderGallery || DEFAULT_PAGE_BUILDER_GALLERY;
@@ -90,17 +120,27 @@ export const GalleryPortalPage: React.FC = () => {
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const brandDisplayName =
+  const rawBrandTitle =
     builderGallery?.elements?.header?.customTitle ||
     builderGallery?.header?.customTitle ||
     branding.boothName ||
-    'Minja Studio';
-  const brandShortName =
-    (branding.boothName || brandDisplayName || 'MINJA').trim().split(/\s+/)[0].toUpperCase();
+    'MinjaBooth';
+  const brandDisplayName = normalizeGalleryBrandWordmark(rawBrandTitle);
+  const headerWordmark = brandDisplayName.trim().split(/\s+/)[0].toUpperCase();
 
-  // Sinkronisasi target status & durasi animasi interaktif (min 1.2 detik)
+  // Sinkronisasi target status & durasi animasi interaktif (min 1.2 detik) + guard race request
   const isAnimationFinishedRef = useRef<boolean>(false);
   const pendingTargetRef = useRef<GalleryViewState | null>(null);
+  const requestSeqRef = useRef<number>(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current++;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, []);
 
   const handleAnimationComplete = useCallback(() => {
     isAnimationFinishedRef.current = true;
@@ -120,6 +160,11 @@ export const GalleryPortalPage: React.FC = () => {
   }, []);
 
   const resetToInput = useCallback((nextError: string | null = null) => {
+    // Batalkan seluruh fetch in-flight agar respons lama tidak pernah membajak tampilan kembali ke sesi lama
+    requestSeqRef.current++;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    setIsLoading(false);
     setViewState('input');
     setSessionId('');
     setSessionCode('');
@@ -198,6 +243,11 @@ export const GalleryPortalPage: React.FC = () => {
   // Fetch status saat dibuka via URL langsung atau setelah selesai processing
   const fetchSessionStatus = useCallback(
     async (sId: string, tok: string, options?: { trackAccess?: boolean; immediate?: boolean }) => {
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const reqSeq = ++requestSeqRef.current;
+
       setIsLoading(true);
       setErrorMessage(null);
       try {
@@ -205,10 +255,14 @@ export const GalleryPortalPage: React.FC = () => {
         if (tok) params.set('token', tok);
         if (options?.trackAccess) params.set('init', '1');
         const qStr = params.toString() ? `?${params.toString()}` : '';
-        const res = await fetch(
-          `${getApiBaseUrl().replace(/\/+$/, '')}/public/gallery/${encodeURIComponent(sId)}/status${qStr}`
+        const res = await fetchWithTimeout(
+          `${getApiBaseUrl().replace(/\/+$/, '')}/public/gallery/${encodeURIComponent(sId)}/status${qStr}`,
+          undefined,
+          15_000,
+          controller
         );
         const data = await res.json().catch(() => null);
+        if (reqSeq !== requestSeqRef.current) return;
 
         if (data?.success && data?.data) {
           const d = data.data;
@@ -238,8 +292,13 @@ export const GalleryPortalPage: React.FC = () => {
             applyState('processing');
           } else if (d.status === 'ready') {
             setInitialProcessingState(null);
-            setItems(d.items || []);
+            setItems(Array.isArray(d.items) ? d.items : []);
             applyState('ready');
+          } else {
+            setErrorMessage('Status galeri tidak dikenali. Silakan coba lagi.');
+            isAnimationFinishedRef.current = false;
+            pendingTargetRef.current = null;
+            setViewState('input');
           }
           return;
         }
@@ -249,14 +308,21 @@ export const GalleryPortalPage: React.FC = () => {
         isAnimationFinishedRef.current = false;
         pendingTargetRef.current = null;
         setViewState('input');
-      } catch {
-        setErrorMessage('Terjadi gangguan saat menghubungkan ke server galeri. Mohon coba sesaat lagi.');
+      } catch (err: any) {
+        if (reqSeq !== requestSeqRef.current) return;
+        setErrorMessage(
+          err?.name === 'AbortError'
+            ? 'Koneksi ke server galeri terlalu lambat (timeout). Mohon periksa jaringan lalu coba lagi.'
+            : 'Terjadi gangguan saat menghubungkan ke server galeri. Mohon coba sesaat lagi.'
+        );
         setItems([]);
         isAnimationFinishedRef.current = false;
         pendingTargetRef.current = null;
         setViewState('input');
       } finally {
-        setIsLoading(false);
+        if (reqSeq === requestSeqRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [applyResolvedStatus]
@@ -281,6 +347,11 @@ export const GalleryPortalPage: React.FC = () => {
   // Handle Form Submit Input Manual (State 1)
   const handleLookupSubmit = useCallback(
     async (inputSession: string, inputPin: string) => {
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const reqSeq = ++requestSeqRef.current;
+
       setIsLoading(true);
       setErrorMessage(null);
 
@@ -294,13 +365,19 @@ export const GalleryPortalPage: React.FC = () => {
       setViewState('unlocking');
 
       try {
-        const res = await fetch(`${getApiBaseUrl().replace(/\/+$/, '')}/public/gallery/lookup`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionNumber: sNum, pin: pVal }),
-        });
+        const res = await fetchWithTimeout(
+          `${getApiBaseUrl().replace(/\/+$/, '')}/public/gallery/lookup`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionNumber: sNum, pin: pVal }),
+          },
+          15_000,
+          controller
+        );
 
         const data = await res.json().catch(() => null);
+        if (reqSeq !== requestSeqRef.current) return;
 
         if (data?.success && data?.data) {
           const d = data.data;
@@ -329,8 +406,13 @@ export const GalleryPortalPage: React.FC = () => {
             applyResolvedStatus('processing');
           } else if (d.status === 'ready') {
             setInitialProcessingState(null);
-            setItems(d.items || []);
+            setItems(Array.isArray(d.items) ? d.items : []);
             applyResolvedStatus('ready');
+          } else {
+            isAnimationFinishedRef.current = false;
+            pendingTargetRef.current = null;
+            setViewState('input');
+            setErrorMessage('Status galeri tidak dikenali. Silakan coba sesaat lagi.');
           }
           return;
         }
@@ -345,30 +427,46 @@ export const GalleryPortalPage: React.FC = () => {
         }
 
         setErrorMessage('Nomor sesi atau PIN tidak ditemukan di database.');
-      } catch {
+      } catch (err: any) {
+        if (reqSeq !== requestSeqRef.current) return;
         isAnimationFinishedRef.current = false;
         pendingTargetRef.current = null;
         setViewState('input');
-        setErrorMessage('Terjadi gangguan saat menghubungkan ke server. Mohon coba sesaat lagi.');
+        setErrorMessage(
+          err?.name === 'AbortError'
+            ? 'Koneksi terlalu lambat (timeout). Periksa internet lalu coba lagi.'
+            : 'Terjadi gangguan saat menghubungkan ke server. Mohon coba sesaat lagi.'
+        );
       } finally {
-        setIsLoading(false);
+        if (reqSeq === requestSeqRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [applyResolvedStatus]
   );
 
   // Buka galeri ketika pengguna menekan "Buka Foto Masuk" saat sinkronisasi lambat
-  const handleForceOpenGallery = useCallback(async () => {
+  const handleForceOpenGallery = useCallback(async (): Promise<boolean> => {
     if (!sessionId) {
-      return;
+      return false;
     }
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const reqSeq = ++requestSeqRef.current;
+
     setIsLoading(true);
     try {
       const qToken = token ? `?token=${encodeURIComponent(token)}` : '';
-      const res = await fetch(
-        `${getApiBaseUrl().replace(/\/+$/, '')}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`
+      const res = await fetchWithTimeout(
+        `${getApiBaseUrl().replace(/\/+$/, '')}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`,
+        undefined,
+        15_000,
+        controller
       );
       const data = await res.json().catch(() => null);
+      if (reqSeq !== requestSeqRef.current) return false;
       if (data?.success && data?.data) {
         const d = data.data;
         const resolvedId = d.sessionId || sessionId;
@@ -385,17 +483,21 @@ export const GalleryPortalPage: React.FC = () => {
 
         if (d.status === 'expired') {
           setViewState('expired');
-          return;
+          return true;
         }
         if (Array.isArray(d.items) && d.items.length > 0) {
           setItems(d.items);
           setViewState('ready');
+          return true;
         }
       }
+      return false;
     } catch {
-      // Tetap di layar processing agar tidak menampilkan galeri kosong
+      return false;
     } finally {
-      setIsLoading(false);
+      if (reqSeq === requestSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [sessionId, token, sessionCode, expiresAt, studioAddress]);
 
@@ -448,29 +550,29 @@ export const GalleryPortalPage: React.FC = () => {
         fontFamily: builderGallery.theme?.fontFamily || 'Plus Jakarta Sans',
       }}
     >
-      {/* Top Header Minimalist Navigation (Presisi Sesuai Stitch Lumina) */}
+      {/* Top Header Minimalist Navigation — Stitch Lumina (Rapi & Lega di Mobile 360px+) */}
       <header
-        className="sticky top-0 w-full z-40 backdrop-blur-md border-b border-black/[0.04]"
-        style={{ backgroundColor: builderGallery.theme?.backgroundColor ? `${builderGallery.theme.backgroundColor}E6` : 'rgba(251, 248, 255, 0.9)' }}
+        className="sticky top-0 w-full z-40 backdrop-blur-md border-b border-black/[0.05]"
+        style={{ backgroundColor: resolveSafeHeaderBackground(builderGallery.theme?.backgroundColor) }}
       >
         <div className="pt-safe">
-          <div className="h-14 px-5 max-w-md mx-auto flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-[17px] tracking-tight text-[#1A1B22] leading-none">
-                {brandShortName}
+          <div className="h-14 px-4 sm:px-5 max-w-md mx-auto flex items-center justify-between gap-2">
+            {/* Brand Lockup Bertumpuk 2 Baris: lega, bersih, tanpa berbenturan di layar sempit */}
+            <div className="flex flex-col justify-center min-w-0">
+              <span className="font-bold text-[15px] sm:text-[16px] tracking-tight text-[#1A1B22] leading-none truncate">
+                {headerWordmark}
               </span>
-              <span className="w-1 h-1 rounded-full bg-zinc-400" />
-              <span className="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold font-['JetBrains_Mono']">
-                {viewState === 'ready' ? 'STUDIO GALLERY' : 'SELF-SERVE PHOTOBOOTH'}
+              <span className="text-[9.5px] uppercase tracking-[0.12em] text-zinc-500 font-semibold font-['JetBrains_Mono'] leading-none mt-1 whitespace-nowrap">
+                {viewState === 'ready' ? 'STUDIO GALLERY' : 'SELF-SERVE BOOTH'}
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 whitespace-nowrap">
               {(viewState === 'ready' || viewState === 'processing' || viewState === 'expired') && (
                 <button
                   type="button"
                   onClick={() => resetToInput(null)}
-                  className="px-2.5 py-1 rounded-full text-[11px] font-medium text-zinc-500 hover:text-zinc-900 hover:bg-zinc-200/60 transition-colors cursor-pointer"
+                  className="px-2 py-1 rounded-full text-[11px] font-medium text-zinc-500 hover:text-zinc-900 hover:bg-zinc-200/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   title="Buka sesi foto lainnya"
                 >
                   Ganti Sesi
@@ -478,40 +580,40 @@ export const GalleryPortalPage: React.FC = () => {
               )}
 
               {viewState === 'ready' ? (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/80 border border-zinc-200/80 shadow-sm text-[#1A1B22]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  <span className="text-[11px] font-semibold text-zinc-700 tracking-normal leading-none">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/90 border border-zinc-200/80 shadow-sm text-[#1A1B22] shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                  <span className="text-[11px] font-semibold text-zinc-700 leading-none">
                     Siap Unduh
                   </span>
                 </div>
               ) : viewState === 'unlocking' ? (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#f4f2fd] border border-[#e1e0ff] shadow-sm text-[#4648d4]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#4648d4] animate-pulse" />
-                  <span className="text-[11px] font-semibold tracking-normal leading-none">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#f4f2fd] border border-[#e1e0ff] shadow-sm text-[#4648d4] shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#4648d4] animate-pulse shrink-0" />
+                  <span className="text-[11px] font-semibold leading-none">
                     Membuka
                   </span>
                 </div>
               ) : viewState === 'processing' ? (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#eeedf7] border border-zinc-200/80 shadow-sm text-[#1A1B22]">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#eeedf7] border border-zinc-200/80 shadow-sm text-[#1A1B22] shrink-0">
                   <span className="relative flex h-2 w-2 shrink-0">
                     <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-500 opacity-75" />
                     <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500" />
                   </span>
-                  <span className="text-[11px] font-semibold text-zinc-700 tracking-normal leading-none">
+                  <span className="text-[11px] font-semibold text-zinc-700 leading-none">
                     Proses
                   </span>
                 </div>
               ) : viewState === 'expired' ? (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 text-rose-600 border border-rose-200/80 shadow-sm">
-                  <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
-                  <span className="text-[11px] font-semibold tracking-normal leading-none uppercase font-['JetBrains_Mono']">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 text-rose-600 border border-rose-200/80 shadow-sm shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
+                  <span className="text-[11px] font-semibold leading-none">
                     Kedaluwarsa
                   </span>
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/80 border border-zinc-200/80 shadow-sm text-[#1A1B22]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  <span className="text-[11px] font-semibold text-zinc-700 tracking-normal leading-none">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/90 border border-zinc-200/80 shadow-sm text-[#1A1B22] shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                  <span className="text-[11px] font-semibold text-zinc-700 leading-none">
                     Siap Akses
                   </span>
                 </div>
@@ -522,7 +624,7 @@ export const GalleryPortalPage: React.FC = () => {
       </header>
 
       {/* Main Dynamic Viewport */}
-      <main className="flex flex-col relative w-full px-5 pt-3 pb-safe flex-1 max-w-md mx-auto">
+      <main className="flex flex-col relative w-full px-4 sm:px-5 pt-3 pb-safe flex-1 max-w-md mx-auto">
         {branding.galleryEnabled === false ? (
           <div className="my-auto py-12 text-center bg-white rounded-3xl p-6 border border-zinc-200/80 shadow-sm space-y-3">
             <div className="w-14 h-14 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
@@ -540,11 +642,13 @@ export const GalleryPortalPage: React.FC = () => {
             onSubmit={handleLookupSubmit}
             isLoading={isLoading}
             error={errorMessage}
+            onClearError={() => setErrorMessage(null)}
           />
         )}
 
         {viewState === 'unlocking' && (
           <GalleryUnlocking
+            key={sessionId || sessionCode || 'unlocking'}
             sessionCode={sessionCode}
             onAnimationComplete={handleAnimationComplete}
           />
@@ -552,10 +656,12 @@ export const GalleryPortalPage: React.FC = () => {
 
         {viewState === 'processing' && (
           <GalleryProcessing
+            key={sessionId || 'processing'}
             sessionId={sessionId}
             sessionCode={sessionCode}
             studioAddress={studioAddress || branding.studioAddress}
             token={token}
+            retentionHours={retentionHours}
             initialState={initialProcessingState}
             onReady={handleProcessingReady}
             onExpired={handleSessionExpired}
@@ -566,6 +672,7 @@ export const GalleryPortalPage: React.FC = () => {
 
         {viewState === 'ready' && (
           <GalleryReadyView
+            key={sessionId || 'ready'}
             sessionId={sessionId}
             sessionCode={sessionCode}
             token={token}
@@ -581,9 +688,11 @@ export const GalleryPortalPage: React.FC = () => {
 
         {viewState === 'expired' && (
           <GalleryExpired
+            key={sessionId || 'expired'}
             sessionCode={sessionCode}
             studioAddress={studioAddress || branding.studioAddress}
             createdAt={createdAt}
+            retentionHours={retentionHours}
             builderConfig={builderGallery.expired || builderGallery.elements?.states}
             onBackToInput={() => resetToInput(null)}
           />

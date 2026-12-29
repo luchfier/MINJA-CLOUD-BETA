@@ -7,6 +7,7 @@ import { AppError, ErrorCode } from '../types/common.types.js';
 import { formatSessionCode } from '../utils/session.util.js';
 import { humanLogger } from '../utils/humanLogger.js';
 import { TransactionEngineService } from './transactionEngine.service.js';
+import { SettingsService } from './settings.service.js';
 import { extractPaperEpoch } from '../utils/kioskConfig.util.js';
 import type {
   CreateSessionInput,
@@ -285,6 +286,10 @@ export class SessionService {
       }
     }
 
+    const opMetaForExpiry = await SettingsService.getCachedOperationalMeta(this.prisma);
+    const retentionHoursForExpiry = Math.max(1, Math.min(168, opMetaForExpiry.retentionHours || 48));
+    const galleryTargetExpiresAt = new Date(Date.now() + retentionHoursForExpiry * 3600 * 1000);
+
     let updated: any;
 
     if (!existing) {
@@ -333,7 +338,7 @@ export class SessionService {
           shotsTaken: input.shotsTaken,
           photosSelected: input.photosSelected,
           photosPrinted: input.photosPrinted,
-          expiresAt: new Date(Date.now() + 48 * 3600 * 1000),
+          expiresAt: galleryTargetExpiresAt,
         },
         include: {
           package: true,
@@ -381,6 +386,10 @@ export class SessionService {
           shotsTaken: input.shotsTaken,
           photosSelected: input.photosSelected,
           photosPrinted: input.photosPrinted,
+          // Perpanjang Session.expiresAt dari 15 mnt awal ke masa retensi galeri agar pembuatan/cek galeri tidak 410
+          ...(!existing.expiresAt || new Date(existing.expiresAt) < galleryTargetExpiresAt
+            ? { expiresAt: galleryTargetExpiresAt }
+            : {}),
           ...(validPackageId ? { packageId: validPackageId } : {}),
           ...(resolvedPackageName ? { packageName: resolvedPackageName } : {}),
           ...(finalBasePriceUpdate !== undefined ? { basePrice: finalBasePriceUpdate } : {}),

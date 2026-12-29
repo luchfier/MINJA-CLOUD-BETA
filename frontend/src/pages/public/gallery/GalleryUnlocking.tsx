@@ -99,7 +99,7 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
         </motion.div>
       </div>
 
-      {/* 2. Badge Sesi Terverifikasi */}
+      {/* 2. Badge Sesi (Netral sampai server mengonfirmasi akses) */}
       <motion.div
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
@@ -111,7 +111,7 @@ export const GalleryUnlocking: React.FC<GalleryUnlockingProps> = ({
           {formattedCode}
         </span>
         <span className="text-[10px] text-zinc-400">•</span>
-        <span className="text-[11px] font-semibold text-zinc-600">Terverifikasi</span>
+        <span className="text-[11px] font-semibold text-zinc-600">Memverifikasi</span>
       </motion.div>
 
       {/* 3. Teks Headline & Subtitle */}

@@ -9,15 +9,19 @@ export interface GallerySessionInputProps {
   onSubmit: (sessionNumber: string, pin: string) => void;
   isLoading?: boolean;
   error?: string | null;
+  onClearError?: () => void;
 }
 
 export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
   onSubmit,
   isLoading = false,
   error = null,
+  onClearError,
 }) => {
   const { branding } = useTheme();
-  const brandName = branding.boothName || 'Minja Studio';
+  const brandName = /^minja\s*photo\s*booth(\s+studio)?$/i.test((branding.boothName || '').trim())
+    ? 'MinjaBooth'
+    : branding.boothName || 'MinjaBooth';
   const igInfo = sanitizeInstagramHandle(branding.instagramHandle);
   const formattedIgHandle = igInfo.displayHandle;
   const igUrl = igInfo.url;
@@ -25,34 +29,38 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
 
   const [sessionNumber, setSessionNumber] = useState('');
   const [pin, setPin] = useState('');
+  const [localError, setLocalError] = useState<string | null>(null);
   const sessionInputRef = useRef<HTMLInputElement>(null);
   const pinInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    sessionInputRef.current?.focus();
+    // Hanya autofocus pada desktop non-touch agar keyboard Android tidak muncul tiba-tiba menutupi layar
+    if (typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches) {
+      sessionInputRef.current?.focus();
+    }
   }, []);
 
   const submitForm = () => {
     const sNum = sessionNumber.trim();
     const pVal = pin.trim();
 
-    if (!sNum && !pVal) {
-      sessionInputRef.current?.focus();
-      return;
-    }
-
     if (!sNum) {
+      setLocalError('Masukkan Nomor Sesi dari layar photobooth terlebih dahulu.');
       sessionInputRef.current?.focus();
       return;
     }
 
-    if (!pVal) {
+    if (pVal.length < 4) {
+      setLocalError('Masukkan 4 digit PIN galeri Anda.');
       pinInputRef.current?.focus();
       return;
     }
 
+    setLocalError(null);
     onSubmit(sNum, pVal);
   };
+
+  const activeError = localError || error;
 
   return (
     <div className="w-full max-w-md mx-auto animate-in fade-in duration-300">
@@ -70,10 +78,13 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
           </p>
         </div>
 
-        {error && (
-          <div className="mb-4 p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs text-center font-medium flex items-center justify-center gap-1.5 animate-in fade-in">
+        {activeError && (
+          <div
+            role="alert"
+            className="mb-4 p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs text-center font-medium flex items-center justify-center gap-1.5 animate-in fade-in"
+          >
             <span className="material-symbols-outlined text-[16px] shrink-0">error</span>
-            <span>{error}</span>
+            <span>{activeError}</span>
           </div>
         )}
 
@@ -98,10 +109,12 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
               type="text"
               inputMode="text"
               autoComplete="off"
-              placeholder="Contoh: 0018 atau MJA-20261124-0018"
+              placeholder="Contoh: 0018"
               value={sessionNumber}
               onChange={(e) => {
-                const raw = e.target.value.trim();
+                if (localError) setLocalError(null);
+                if (error) onClearError?.();
+                const raw = e.target.value.trim().replace(/^#+/, '');
                 // Dukung paste kode sesi lengkap (mis. MJA-20261124-0018) secara utuh untuk mencegah kolisi antar-booth
                 const fullCodeMatch = raw.match(/^[A-Za-z0-9]+-\d{6,8}-\d{1,8}$/);
                 if (fullCodeMatch) {
@@ -110,7 +123,7 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
                   return;
                 }
                 const prevLen = sessionNumber.length;
-                const clean = raw.replace(/^#+/, '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 28);
+                const clean = raw.replace(/[^a-zA-Z0-9-]/g, '').toUpperCase().slice(0, 28);
                 setSessionNumber(clean);
                 if (prevLen === 3 && /^\d{4}$/.test(clean)) {
                   pinInputRef.current?.focus();
@@ -141,7 +154,11 @@ export const GallerySessionInput: React.FC<GallerySessionInputProps> = ({
               autoComplete="one-time-code"
               placeholder="Contoh: 7821"
               value={pin}
-              onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              onChange={(e) => {
+                if (localError) setLocalError(null);
+                if (error) onClearError?.();
+                setPin(e.target.value.replace(/\D/g, '').slice(0, 6));
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Backspace' && !pin) sessionInputRef.current?.focus();
               }}

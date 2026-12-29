@@ -58,7 +58,8 @@ export async function buildCloudApp() {
     }
 
     if (reply.statusCode >= 400) {
-      humanLogger.warn('VPS-API', `${request.method} ${url} -> Status ${reply.statusCode}`);
+      const safeLogUrl = url.replace(/([?&]token=)[^&]+/gi, '$1[REDACTED]');
+      humanLogger.warn('VPS-API', `${request.method} ${safeLogUrl} -> Status ${reply.statusCode}`);
     }
     done();
   });

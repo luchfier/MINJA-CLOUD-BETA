@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { DeliveryService } from '../services/delivery.service.js';
+import { ALLOWED_UPLOAD_EXT_TO_MIME } from '../services/storage.service.js';
+import { AppError } from '../types/common.types.js';
 import { sendEmailSchema } from '../schemas/delivery.schema.js';
 import { requireBoothAuth } from '../middleware/auth.middleware.js';
 import { sendSuccess } from '../middleware/error.middleware.js';
@@ -241,25 +243,31 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
 
       try {
         const sessionCode = formatSessionDigits(sessionId);
-        const sessionTitle = escapeHtmlAttr(`Foto Sesi #${sessionCode} — Galeri Minja Studio`);
+        const sessionTitle = escapeHtmlAttr(`Foto Sesi #${sessionCode} — Galeri MinjaBooth`);
         const sessionDesc = escapeHtmlAttr(
-          `Lihat dan unduh foto studio resolusi tinggi serta video momen sesi #${sessionCode} dari Minja Photobooth.`
+          `Lihat dan unduh foto studio resolusi tinggi serta video momen sesi #${sessionCode} dari MinjaBooth.`
         );
         const sessionUrl = escapeHtmlAttr(
           `https://gallery.minja.my.id/s/${encodeURIComponent(sessionId)}${token ? `?token=${encodeURIComponent(token)}` : ''}`
         );
 
         let imageUrl = 'https://minja.my.id/images/landing/showcase-candid-1.jpg';
-        // Hanya baca thumbnail sesi dari R2 jika token verifikasi valid & belum kedaluwarsa
+        // Hanya baca thumbnail sesi dari R2 jika token verifikasi valid & belum kedaluwarsa (tanpa signing semua video)
         if (token) {
           try {
             await deliveryService.verifyGalleryAccess(sessionId, token);
-            const items = await deliveryService.storageService.listSessionGalleryItems(sessionId);
+            const items = await deliveryService.storageService.listSessionGalleryItems(sessionId, {
+              skipSigning: true,
+            });
             const firstFrame =
               items.find((i) => i.fileType === 'layout_4r') ||
               items.find((i) => i.fileType === 'raw_photo');
-            if (firstFrame?.url) {
-              imageUrl = firstFrame.url;
+            if (firstFrame?.key) {
+              // Tanda tangani 1 gambar OG hingga 48 jam agar preview WhatsApp/IG tidak langsung 403 setelah 30 menit
+              imageUrl = await deliveryService.storageService.getPresignedDownloadUrl(
+                firstFrame.key,
+                48 * 3600
+              );
             }
           } catch {
             // Tetap pakai gambar default jika token belum valid / kedaluwarsa
@@ -267,19 +275,23 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
         }
         const safeImageUrl = escapeHtmlAttr(imageUrl);
 
+        // Gunakan function replacer agar karakter $ (mis. $&, $1) tidak pernah merusak HTML OG tag
         html = html
-          .replace(/<title>.*?<\/title>/i, `<title>${sessionTitle}</title>`)
-          .replace(/<meta\s+property="og:title"\s+content=".*?"\s*\/?>/i, `<meta property="og:title" content="${sessionTitle}" />`)
-          .replace(/<meta\s+name="twitter:title"\s+content=".*?"\s*\/?>/i, `<meta name="twitter:title" content="${sessionTitle}" />`)
-          .replace(/<meta\s+property="og:description"[\s\S]*?\/?>/i, `<meta property="og:description" content="${sessionDesc}" />`)
-          .replace(/<meta\s+name="twitter:description"[\s\S]*?\/?>/i, `<meta name="twitter:description" content="${sessionDesc}" />`)
-          .replace(/<meta\s+property="og:image"\s+content=".*?"\s*\/?>/i, `<meta property="og:image" content="${safeImageUrl}" />`)
-          .replace(/<meta\s+name="twitter:image"\s+content=".*?"\s*\/?>/i, `<meta name="twitter:image" content="${safeImageUrl}" />`)
-          .replace(/<meta\s+property="og:url"\s+content=".*?"\s*\/?>/i, `<meta property="og:url" content="${sessionUrl}" />`);
+          .replace(/<title>.*?<\/title>/i, () => `<title>${sessionTitle}</title>`)
+          .replace(/<meta\s+property="og:title"\s+content=".*?"\s*\/?>/i, () => `<meta property="og:title" content="${sessionTitle}" />`)
+          .replace(/<meta\s+name="twitter:title"\s+content=".*?"\s*\/?>/i, () => `<meta name="twitter:title" content="${sessionTitle}" />`)
+          .replace(/<meta\s+property="og:description"[\s\S]*?\/?>/i, () => `<meta property="og:description" content="${sessionDesc}" />`)
+          .replace(/<meta\s+name="twitter:description"[\s\S]*?\/?>/i, () => `<meta name="twitter:description" content="${sessionDesc}" />`)
+          .replace(/<meta\s+property="og:image"\s+content=".*?"\s*\/?>/i, () => `<meta property="og:image" content="${safeImageUrl}" />`)
+          .replace(/<meta\s+name="twitter:image"\s+content=".*?"\s*\/?>/i, () => `<meta name="twitter:image" content="${safeImageUrl}" />`)
+          .replace(/<meta\s+property="og:url"\s+content=".*?"\s*\/?>/i, () => `<meta property="og:url" content="${sessionUrl}" />`);
       } catch {
         // Fallback ke template default tanpa injeksi
       }
 
+      if (token) {
+        reply.header('Cache-Control', 'private, no-store');
+      }
       return reply.type('text/html; charset=utf-8').send(html);
     }
 
@@ -321,6 +333,15 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
 
       const safeSessionId = path.basename(sessionId);
       const safeFileName = path.basename(fileName);
+      const ext = path.extname(safeFileName).toLowerCase();
+      const mime = ALLOWED_UPLOAD_EXT_TO_MIME[ext];
+      if (!mime) {
+        return reply.status(404).send({
+          success: false,
+          error: { code: 'FILE_NOT_FOUND', message: 'Jenis berkas tidak didukung untuk unduhan galeri.' },
+        });
+      }
+
       const objectKey = await deliveryService.storageService.resolveSessionObjectKey(
         safeSessionId,
         safeFileName,
@@ -329,8 +350,10 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
 
       let stream = await deliveryService.storageService.getObjectStream(objectKey);
       if (!stream && !key) {
-        // Fallback jika file berada di subfolder R2
-        const items = await deliveryService.storageService.listSessionGalleryItems(safeSessionId);
+        // Fallback jika file berada di subfolder R2 (tanpa signing sia-sia)
+        const items = await deliveryService.storageService.listSessionGalleryItems(safeSessionId, {
+          skipSigning: true,
+        });
         const matched = items.find((it) => it.fileName === safeFileName);
         if (matched && matched.key !== objectKey) {
           stream = await deliveryService.storageService.getObjectStream(matched.key);
@@ -338,26 +361,20 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
       }
 
       if (stream) {
-        const ext = path.extname(safeFileName).toLowerCase();
-        const mime =
-          ext === '.mp4'
-            ? 'video/mp4'
-            : ext === '.webm'
-              ? 'video/webm'
-              : ext === '.mov'
-                ? 'video/quicktime'
-                : ext === '.png'
-                  ? 'image/png'
-                  : ext === '.webp'
-                    ? 'image/webp'
-                    : 'image/jpeg';
-
-        // Pastikan stream R2 langsung dihancurkan bila klien memutus koneksi di tengah unduhan
+        // Pastikan stream R2 langsung dihancurkan bila klien memutus koneksi atau socket idle > 35 dtk
         reply.raw.once('close', () => {
           if (!reply.raw.writableEnded && typeof stream?.destroy === 'function') {
             stream.destroy();
           }
         });
+        if (typeof reply.raw.setTimeout === 'function') {
+          reply.raw.setTimeout(35_000, () => {
+            if (!reply.raw.writableEnded) {
+              stream?.destroy();
+              reply.raw.destroy();
+            }
+          });
+        }
         stream.once('error', (streamErr: any) => {
           console.warn(`[DeliveryRoutes] Download stream error (${safeSessionId}/${safeFileName}):`, streamErr?.message || streamErr);
           if (!reply.raw.writableEnded) {
@@ -430,7 +447,13 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
       }
 
       try {
-        const { archive, zipFileName, cancel } = await deliveryService.streamGalleryZip(sessionId, token);
+        const { archive, zipFileName, cancel } = await deliveryService.streamGalleryZip(sessionId, token, {
+          onFatalError: () => {
+            if (!reply.raw.writableEnded) {
+              reply.raw.destroy();
+            }
+          },
+        });
 
         // Deteksi pemutusan koneksi klien saat streaming ZIP (reply.raw.writableEnded=false berarti terputus di tengah jalan)
         reply.raw.once('close', () => {
@@ -446,14 +469,16 @@ export async function deliveryRoutes(app: FastifyInstance): Promise<void> {
 
         return reply.send(archive);
       } catch (err: any) {
-        const statusCode = err.statusCode || 400;
-        return reply.status(statusCode).send({
-          success: false,
-          error: {
-            code: err.code || 'ZIP_DOWNLOAD_FAILED',
-            message: err.message || 'Gagal mengemas berkas ZIP galeri.',
-          },
-        });
+        if (err instanceof AppError) {
+          return reply.status(err.statusCode).send({
+            success: false,
+            error: {
+              code: err.code || 'ZIP_DOWNLOAD_FAILED',
+              message: err.message || 'Gagal mengemas berkas ZIP galeri.',
+            },
+          });
+        }
+        throw err;
       }
     }
   );

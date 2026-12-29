@@ -49,7 +49,7 @@
     if (appleTitleEl) appleTitleEl.setAttribute('content', 'Minja Partner');
     document.title = 'Minja Partner — Portal Manajemen Mitra';
   } else if (isGalleryHost) {
-    document.title = 'Minja Studio — Galeri Foto Digital';
+    document.title = 'MinjaBooth — Galeri Foto Digital';
   }
 
   // Blokir indeks mesin pencari pada subdomain manajemen & galeri privat pelanggan

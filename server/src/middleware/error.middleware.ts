@@ -79,8 +79,9 @@ export function globalErrorHandler(
     return;
   }
 
-  // Kasus 3: Error tidak terduga
-  logger.error({ err: error, url: request.url, method: request.method }, 'Unhandled error');
+  // Kasus 3: Error tidak terduga (sensor parameter ?token= agar tidak bocor di log)
+  const safeReqUrl = String(request.url || '').replace(/([?&]token=)[^&]+/gi, '$1[REDACTED]');
+  logger.error({ err: error, url: safeReqUrl, method: request.method }, 'Unhandled error');
   sendError(
     reply,
     500,

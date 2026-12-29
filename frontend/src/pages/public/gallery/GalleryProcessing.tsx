@@ -39,11 +39,12 @@ export interface GalleryProcessingProps {
   sessionCode?: string;
   studioAddress?: string;
   token?: string;
+  retentionHours?: number;
   initialState?: GalleryInitialProcessingState | null;
   onReady: (readyData?: GalleryReadyPayload) => void;
   onExpired?: () => void;
   onError?: (message: string) => void;
-  onForceOpen?: () => void;
+  onForceOpen?: () => Promise<boolean> | void;
 }
 
 export interface StepItemState {
@@ -57,6 +58,7 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
   sessionCode,
   studioAddress,
   token,
+  retentionHours = 48,
   initialState,
   onReady,
   onExpired,
@@ -66,14 +68,17 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
   const callbacksRef = useRef({ onReady, onExpired, onError });
   callbacksRef.current = { onReady, onExpired, onError };
   const { branding } = useTheme();
-  const displayStudio = studioAddress || branding.studioAddress || branding.boothName || 'Minja Photobooth';
-  const brandFooterName = branding.boothName || 'Minja Studio';
-  const livePhotoEnabled = branding.livePhotoEnabled !== false;
+  const normalizedBrandName = /^minja\s*photo\s*booth(\s+studio)?$/i.test((branding.boothName || '').trim())
+    ? 'MinjaBooth'
+    : branding.boothName || 'MinjaBooth';
+  const displayStudio = studioAddress || branding.studioAddress || normalizedBrandName;
+  const brandFooterName = normalizedBrandName;
+  const [livePhotoEnabled, setLivePhotoEnabled] = useState<boolean>(branding.livePhotoEnabled !== false);
   const currentYear = new Date().getFullYear();
 
   const initialPct =
     typeof initialState?.progress === 'number' && initialState.progress >= 15
-      ? Math.min(99, initialState.progress)
+      ? Math.min(99, Math.round(initialState.progress))
       : 15;
 
   const [progress, setProgress] = useState<number>(initialPct);
@@ -106,9 +111,17 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
   const [isSlowSync, setIsSlowSync] = useState<boolean>(false);
   const [isPollingPaused, setIsPollingPaused] = useState<boolean>(false);
   const [isManualChecking, setIsManualChecking] = useState<boolean>(false);
+  const [isForceOpening, setIsForceOpening] = useState<boolean>(false);
   const [networkNotice, setNetworkNotice] = useState<string | null>(null);
   const [copySuccess, setCopySuccess] = useState<boolean>(false);
   const manualRetryFnRef = useRef<(() => void) | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setIsSlowSync(false);
@@ -151,14 +164,16 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
     }
     if (copied) {
       setCopySuccess(true);
-      setTimeout(() => setCopySuccess(false), 2500);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopySuccess(false), 2500);
     }
   };
 
-  // Animasi angka progres meluncur mulus (smooth counter ticker)
+  // Animasi angka progres meluncur mulus (bulatkan integer agar tidak pernah osilasi tak terbatas)
   useEffect(() => {
-    if (displayProgress === progress) return;
-    const diff = progress - displayProgress;
+    const targetPct = Math.round(progress);
+    if (displayProgress === targetPct) return;
+    const diff = targetPct - displayProgress;
     const step = diff > 0 ? 1 : -1;
     const intervalTime = Math.max(12, Math.min(40, Math.floor(400 / Math.abs(diff))));
     const timer = setTimeout(() => {
@@ -177,12 +192,18 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
     let attemptCount = 0;
     const MAX_ATTEMPTS = 24; // ~2,5 menit total dengan backoff progresif
     let timerId: ReturnType<typeof setTimeout> | null = null;
+    let readyDelayTimerId: ReturnType<typeof setTimeout> | null = null;
     let activeController: AbortController | null = null;
+    let lastResumeCheckAt = 0;
 
     const stopPolling = () => {
       if (timerId) {
         clearTimeout(timerId);
         timerId = null;
+      }
+      if (readyDelayTimerId) {
+        clearTimeout(readyDelayTimerId);
+        readyDelayTimerId = null;
       }
       if (activeController) {
         activeController.abort();
@@ -278,14 +299,17 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
               });
             }
             // Kirim payload ready langsung ke parent agar 0 request /status tambahan!
-            setTimeout(() => {
+            readyDelayTimerId = setTimeout(() => {
               if (isMounted) callbacksRef.current.onReady(d);
             }, 450);
             return;
           }
 
-          if (typeof d.progress === 'number') {
-            setProgress((prev) => Math.max(prev, Math.min(99, d.progress)));
+          if (typeof d.livePhotoEnabled === 'boolean') {
+            setLivePhotoEnabled(d.livePhotoEnabled);
+          }
+          if (typeof d.progress === 'number' && Number.isFinite(d.progress)) {
+            setProgress((prev) => Math.max(prev, Math.min(99, Math.round(d.progress))));
           }
           if (d.currentPhaseLabel) {
             setPhaseLabel(d.currentPhaseLabel);
@@ -293,8 +317,12 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
           if (d.message) {
             setMessage(d.message);
           }
-          if (d.steps) {
-            setSteps(d.steps);
+          if (d.steps && typeof d.steps === 'object') {
+            setSteps((prev) => ({
+              studioPhotos: d.steps.studioPhotos || prev.studioPhotos,
+              frameLayouts: d.steps.frameLayouts || prev.frameLayouts,
+              liveVideo: d.steps.liveVideo || prev.liveVideo,
+            }));
             const counted =
               typeof d.totalFilesReceived === 'number'
                 ? d.totalFilesReceived
@@ -329,10 +357,13 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
       void checkStatus(true);
     };
 
-    // Segera cek ulang saat pengguna kembali ke tab browser (dari WhatsApp/app lain) atau sinyal kembali online
+    // Segera cek ulang saat pengguna kembali ke tab browser (dibatasi cooldown 3 dtk agar tidak membanjiri server)
     const handleResumeCheck = () => {
       if (!isMounted || resolved) return;
       if (typeof document !== 'undefined' && document.hidden) return;
+      const now = Date.now();
+      if (now - lastResumeCheckAt < 3000) return;
+      lastResumeCheckAt = now;
       void checkStatus(true);
     };
 
@@ -354,10 +385,27 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
     manualRetryFnRef.current?.();
   }, []);
 
+  const handleForceOpenClick = useCallback(async () => {
+    if (isForceOpening) return;
+    if (!onForceOpen) {
+      onReady();
+      return;
+    }
+    setIsForceOpening(true);
+    try {
+      const opened = await onForceOpen();
+      if (opened === false) {
+        setNetworkNotice('Berkas foto masih dalam antrean unggah dari booth. Mohon tunggu beberapa detik lagi.');
+      }
+    } finally {
+      setIsForceOpening(false);
+    }
+  }, [isForceOpening, onForceOpen, onReady]);
+
   const hasPartialFiles =
     filesReceived > 0 ||
-    steps.studioPhotos.status === 'done' ||
-    steps.frameLayouts.status === 'done';
+    steps?.studioPhotos?.status === 'done' ||
+    steps?.frameLayouts?.status === 'done';
 
   // Circumference 2 * PI * 26 ≈ 163.36
   const strokeOffset = 163.36 - (163.36 * displayProgress) / 100;
@@ -476,20 +524,20 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
         {/* Checklist Progres Riil Terhubung ke Backend Engine */}
         <div className="space-y-1 bg-[#f4f2fd] p-3 rounded-xl">
           <div className="flex items-center gap-2 py-0.5">
-            {renderStepIcon(steps.studioPhotos.status)}
+            {renderStepIcon(steps?.studioPhotos?.status || 'processing')}
             <span className="flex-1 text-[13px] font-medium text-[#1a1b22]">📸 Foto hasil studio</span>
-            {renderStepBadge(steps.studioPhotos.status, steps.studioPhotos.label)}
+            {renderStepBadge(steps?.studioPhotos?.status || 'processing', steps?.studioPhotos?.label || 'Lagi disiapin...')}
           </div>
           <div className="flex items-center gap-2 py-0.5">
-            {renderStepIcon(steps.frameLayouts.status)}
+            {renderStepIcon(steps?.frameLayouts?.status || 'waiting')}
             <span className="flex-1 text-[13px] font-medium text-[#1a1b22]">🖼️ Pasang bingkai foto</span>
-            {renderStepBadge(steps.frameLayouts.status, steps.frameLayouts.label)}
+            {renderStepBadge(steps?.frameLayouts?.status || 'waiting', steps?.frameLayouts?.label || 'Menunggu...')}
           </div>
           {livePhotoEnabled && (
             <div className="flex items-center gap-2 py-0.5">
-              {renderStepIcon(steps.liveVideo.status)}
+              {renderStepIcon(steps?.liveVideo?.status || 'waiting')}
               <span className="flex-1 text-[13px] font-medium text-[#1a1b22]">🎬 Klip video momen seru</span>
-              {renderStepBadge(steps.liveVideo.status, steps.liveVideo.label)}
+              {renderStepBadge(steps?.liveVideo?.status || 'waiting', steps?.liveVideo?.label || 'Menunggu...')}
             </div>
           )}
         </div>
@@ -513,7 +561,7 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
               <p className="text-[11.5px] text-amber-800/90 leading-relaxed mt-0.5">
                 {hasPartialFiles
                   ? 'Sebagian foto sudah berhasil masuk! Anda bisa langsung membuka foto yang tersedia sekarang atau menunggu video selesai.'
-                  : 'Koneksi di mesin booth sedang lambat dan berkas masih antre diunggah. Tenang, foto tersimpan aman 48 jam — ketuk Cek Ulang atau simpan link sesi.'}
+                  : `Koneksi di mesin booth sedang lambat dan berkas masih antre diunggah. Tenang, foto tersimpan aman ${retentionHours} jam — ketuk Cek Ulang atau simpan link sesi.`}
               </p>
             </div>
           </div>
@@ -522,11 +570,14 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
             {hasPartialFiles ? (
               <button
                 type="button"
-                onClick={onForceOpen || (() => onReady())}
-                className="h-10 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 active:scale-95 transition-all text-white text-[12px] font-bold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                disabled={isForceOpening}
+                onClick={handleForceOpenClick}
+                className="h-10 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 active:scale-95 transition-all text-white text-[12px] font-bold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-70"
               >
-                <span className="material-symbols-outlined text-[16px]">visibility</span>
-                <span>Buka Foto Masuk</span>
+                <span className={`material-symbols-outlined text-[16px] ${isForceOpening ? 'animate-spin' : ''}`}>
+                  {isForceOpening ? 'progress_activity' : 'visibility'}
+                </span>
+                <span>{isForceOpening ? 'Membuka...' : 'Buka Foto Masuk'}</span>
               </button>
             ) : (
               <button
@@ -575,11 +626,11 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
         </div>
       </div>
 
-      {/* Informasi Penyimpanan 48 Jam */}
+      {/* Informasi Penyimpanan Dinamis */}
       <div className="p-3 rounded-xl bg-white border border-zinc-200/80 flex items-center gap-2.5 shadow-sm">
         <span className="material-symbols-outlined text-[18px] text-[#47464b] shrink-0">lock_clock</span>
         <p className="text-[11px] text-[#47464b] leading-tight">
-          <span className="font-semibold text-[#1a1b22]">⏳ Penyimpanan Aman 48 Jam:</span> Seluruh file foto &amp; video dapat diunduh tanpa batas sebelum dihapus otomatis.
+          <span className="font-semibold text-[#1a1b22]">⏳ Penyimpanan Aman {retentionHours} Jam:</span> Seluruh file foto &amp; video dapat diunduh tanpa batas sebelum dihapus otomatis.
         </p>
       </div>
 
@@ -587,7 +638,7 @@ export const GalleryProcessing: React.FC<GalleryProcessingProps> = ({
       <div className="py-2 text-center flex flex-col items-center justify-center space-y-1">
         <div className="w-full h-px bg-zinc-200/80 mb-3"></div>
         <span className="text-[10px] text-[#47464b] opacity-75 font-['JetBrains_Mono']">
-          © {currentYear} {brandFooterName} • SELF-SERVE PHOTOBOOTH
+          © {currentYear} {brandFooterName} • SELF-SERVE BOOTH
         </span>
       </div>
     </div>

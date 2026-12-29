@@ -11,7 +11,56 @@ import { sanitizeInstagramHandle } from '../../../utils/formatters';
 
 const API_BASE = getApiBaseUrl().replace(/\/+$/, '');
 const MAX_ZIP_BYTES = 150 * 1024 * 1024;
-const SIGNED_URL_STALE_REFRESH_MS = 20 * 60 * 1000; // Refresh otomatis sebelum presigned URL R2 30 mnt kedaluwarsa
+const MAX_IN_MEMORY_BLOB_BYTES = 30 * 1024 * 1024; // Hindari OOM Safari iOS saat buffering video > 30 MB
+const SIGNED_URL_STALE_REFRESH_MS = 25 * 60 * 1000; // Refresh otomatis saat mendekati batas 30 mnt presigned R2
+const SIGNED_URL_REFRESH_COOLDOWN_MS = 20_000; // Cegah badai refresh beruntun dari banyak onError
+
+function fetchWithTimeout(url: string, init: RequestInit | undefined, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
+function isAndroidInAppWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (!/Android/i.test(ua)) return false;
+  return /\bwv\b|Instagram|FBAN|FBAV|Line\/|MicroMessenger|Bytedance|Musical_ly/i.test(ua);
+}
+
+function normalizeGalleryBrandName(raw?: string | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'MinjaBooth';
+  if (/^minja\s*photo\s*booth(\s+studio)?$/i.test(trimmed)) return 'MinjaBooth';
+  return trimmed;
+}
+
+/**
+ * Memicu unduhan berkas dari endpoint same-origin Content-Disposition: attachment
+ * TANPA memanggil window.location.assign() — mencegah polusi riwayat Back/bfcache iOS Safari
+ * (yang dapat memicu unduhan ulang tak terduga) sekaligus mencegah tab pindah ke halaman error JSON.
+ */
+function triggerSafeAttachmentDownload(url: string, filename: string, useHiddenIframe: boolean): void {
+  if (typeof document === 'undefined') return;
+  if (useHiddenIframe) {
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.style.display = 'none';
+    iframe.src = url;
+    document.body.appendChild(iframe);
+    setTimeout(() => {
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+    }, 60_000);
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
 
 function getStableItemId(item: GalleryItem, fallbackIdx?: number): string {
   if (item.key) return item.key;
@@ -189,16 +238,18 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   const igInfo = sanitizeInstagramHandle(branding.instagramHandle);
   const formattedIgHandle = igInfo.displayHandle;
   const igUrl = igInfo.url;
-  const brandFooterName = branding.boothName || 'Minja Studio';
-  const brandShort = (branding.boothName || 'Minja').trim().split(/\s+/)[0];
+  const brandFooterName = normalizeGalleryBrandName(branding.boothName);
+  const brandShort = brandFooterName.trim().split(/\s+/)[0];
   const displayVenue = studioAddress || branding.studioAddress;
   const currentYear = new Date().getFullYear();
 
   const [activeTab, setActiveTab] = useState<'strip' | 'single' | 'live'>('strip');
+  const [hasVisitedLiveTab, setHasVisitedLiveTab] = useState<boolean>(false);
   const [currentStripIndex, setCurrentStripIndex] = useState(0);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [isZipping, setIsZipping] = useState(false);
+  const [isSharingIos, setIsSharingIos] = useState(false);
   const [zipSuccess, setZipSuccess] = useState(false);
   const [zipError, setZipError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -212,7 +263,22 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     fallbackUrl?: string;
   } | null>(null);
   const isIos = useMemo(() => isIosDevice(), []);
+  const isAndroidWebView = useMemo(() => isAndroidInAppWebView(), []);
   const trackRef = useRef<HTMLDivElement>(null);
+  const isSharingIosRef = useRef<boolean>(false);
+  const zipCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'live') {
+      setHasVisitedLiveTab(true);
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    return () => {
+      if (zipCooldownTimerRef.current) clearTimeout(zipCooldownTimerRef.current);
+    };
+  }, []);
 
   // Escape-to-close untuk modal iOS Ready-to-Save
   useEffect(() => {
@@ -231,6 +297,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   const onExpiredRef = useRef(onExpired);
   onExpiredRef.current = onExpired;
   const lastSignedAtRef = useRef<number>(Date.now());
+  const lastRefreshCompletedAtRef = useRef<number>(0);
   const refreshInFlightRef = useRef<boolean>(false);
   const refreshedErrorKeysRef = useRef<Set<string>>(new Set());
 
@@ -244,6 +311,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     return currentItems.find((it) => getStableItemId(it) === zoomPhotoId) || null;
   }, [currentItems, zoomPhotoId]);
   const zoomPhotoUrl = activeZoomItem?.url || zoomPhotoFallbackUrl;
+  const isZoomOpen = Boolean(zoomPhotoUrl);
 
   const openZoomPhoto = (item: GalleryItem) => {
     setZoomPhotoId(getStableItemId(item));
@@ -257,9 +325,9 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     setZoomImgFailed(false);
   };
 
-  // Lightbox UX: tutup dengan tombol Escape & kunci scroll background saat terbuka
+  // Lightbox UX: tutup dengan tombol Escape & kunci scroll background (stabil saat URL refresh)
   useEffect(() => {
-    if (!zoomPhotoUrl) return;
+    if (!isZoomOpen) return;
     setZoomImgFailed(false);
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -271,49 +339,83 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [zoomPhotoUrl]);
+  }, [isZoomOpen]);
 
+  // Sinkronkan items hanya ketika prop items benar-benar berubah (jangan reset saat hanya expectLiveVideo berubah!)
   useEffect(() => {
     setCurrentItems(items);
     itemsRef.current = items;
     lastSignedAtRef.current = Date.now();
     refreshedErrorKeysRef.current.clear();
-    if (!expectLiveVideo || items.some((i) => isVideoGalleryItem(i))) {
+  }, [items]);
+
+  useEffect(() => {
+    if (!expectLiveVideo || itemsRef.current.some((i) => isVideoGalleryItem(i))) {
       setIsVideoChecking(false);
     }
-  }, [items, expectLiveVideo]);
+  }, [expectLiveVideo, items]);
 
-  // Refresh presigned URL R2 (otomatis dipicu bila tab kembali aktif >= 20 menit atau saat media 403 error sekali)
-  const refreshSignedUrls = useCallback(async () => {
-    if (!sessionId || refreshInFlightRef.current) return;
-    refreshInFlightRef.current = true;
-    try {
-      const qToken = token ? `?token=${encodeURIComponent(token)}` : '';
-      const res = await fetch(`${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`);
-      if (!res.ok) {
-        if (res.status === 410) {
-          onExpiredRef.current?.();
+  // Refresh presigned URL R2 secara presisi:
+  // - Bila dipicu onError 1 item (`targetItemId`): HANYA ganti URL item bermasalah agar <video>/<img> lain tidak reload ke 0:00!
+  // - Dilengkapi cooldown global 20 dtk agar kegagalan banyak gambar tidak memicu badai refresh beruntun.
+  const refreshSignedUrls = useCallback(
+    async (targetItemId?: string) => {
+      if (!sessionId || refreshInFlightRef.current) return;
+      const now = Date.now();
+      if (targetItemId && now - lastRefreshCompletedAtRef.current < SIGNED_URL_REFRESH_COOLDOWN_MS) {
+        return;
+      }
+      refreshInFlightRef.current = true;
+      try {
+        const qToken = token ? `?token=${encodeURIComponent(token)}` : '';
+        const res = await fetchWithTimeout(
+          `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`,
+          undefined,
+          12_000
+        );
+        if (!res.ok) {
+          if (res.status === 410) {
+            onExpiredRef.current?.();
+          }
+          return;
         }
-        return;
+        const data = await res.json().catch(() => null);
+        if (!data?.success || !data?.data) return;
+        if (data.data.status === 'expired') {
+          onExpiredRef.current?.();
+          return;
+        }
+        if (Array.isArray(data.data.items) && data.data.items.length > 0) {
+          const freshItems: GalleryItem[] = data.data.items;
+          lastRefreshCompletedAtRef.current = Date.now();
+          if (targetItemId) {
+            const freshById = new Map<string, GalleryItem>();
+            freshItems.forEach((f, idx) => freshById.set(getStableItemId(f, idx), f));
+            const patched = itemsRef.current.map((prev, idx) => {
+              const sid = getStableItemId(prev, idx);
+              if (sid === targetItemId) {
+                const updated = freshById.get(sid);
+                return updated ? { ...prev, ...updated } : prev;
+              }
+              return prev;
+            });
+            itemsRef.current = patched;
+            setCurrentItems(patched);
+          } else {
+            lastSignedAtRef.current = Date.now();
+            itemsRef.current = freshItems;
+            setCurrentItems(freshItems);
+          }
+          setZoomImgFailed(false);
+        }
+      } catch {
+        // Abaikan gangguan jaringan sementara
+      } finally {
+        refreshInFlightRef.current = false;
       }
-      const data = await res.json().catch(() => null);
-      if (!data?.success || !data?.data) return;
-      if (data.data.status === 'expired') {
-        onExpiredRef.current?.();
-        return;
-      }
-      if (Array.isArray(data.data.items) && data.data.items.length > 0) {
-        lastSignedAtRef.current = Date.now();
-        itemsRef.current = data.data.items;
-        setCurrentItems(data.data.items);
-        setZoomImgFailed(false);
-      }
-    } catch {
-      // Abaikan gangguan jaringan sementara
-    } finally {
-      refreshInFlightRef.current = false;
-    }
-  }, [sessionId, token]);
+    },
+    [sessionId, token]
+  );
 
   const handleMediaLoadError = useCallback(
     (item?: GalleryItem | null) => {
@@ -322,13 +424,13 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
         return false;
       }
       refreshedErrorKeysRef.current.add(stableId);
-      void refreshSignedUrls();
+      void refreshSignedUrls(item ? stableId : undefined);
       return true;
     },
     [refreshSignedUrls]
   );
 
-  // Auto-refresh presigned URL bila pelanggan kembali ke tab setelah >20 menit (sebelum batas 30 menit R2)
+  // Auto-refresh presigned URL bila pelanggan kembali ke tab setelah >= 25 menit (mendekati batas 30 menit R2)
   useEffect(() => {
     if (!sessionId || typeof document === 'undefined') return;
     const onVisibilityChange = () => {
@@ -354,7 +456,10 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     [currentItems]
   );
   const fallbackImageItems = useMemo(
-    () => currentItems.filter((i) => !isVideoGalleryItem(i)),
+    () =>
+      currentItems.filter(
+        (i) => i.fileType !== 'other' && !isVideoGalleryItem(i)
+      ),
     [currentItems]
   );
   const videoItems = useMemo(() => {
@@ -410,9 +515,11 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     let inFlight = false;
     let pollCount = 0;
     let consecutiveStablePolls = 0;
-    // Jika video sudah hadir saat mount, cukup maks 2 pengecekan tambahan; bila belum, maks 8 x 6s (~48 detik)
-    const maxPolls = initialHasVideo || !expectLiveVideo ? 2 : 8;
-    const stableStopThreshold = initialHasVideo || !expectLiveVideo ? 2 : 4;
+    // Jika frame cetak sudah hadir dan fitur video sudah lengkap (atau nonaktif), cukup maks 2 cek;
+    // jika frame ATAU video belum masuk, tetap polling hingga 8 x 6s (~48 detik) agar bingkai/video susulan muncul otomatis.
+    const isInitialComplete = initialHasFrame && (!expectLiveVideo || initialHasVideo);
+    const maxPolls = isInitialComplete ? 2 : 8;
+    const stableStopThreshold = isInitialComplete ? 2 : 4;
 
     const poller = setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -421,7 +528,11 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       pollCount++;
       try {
         const qToken = token ? `?token=${encodeURIComponent(token)}` : '';
-        const res = await fetch(`${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`);
+        const res = await fetchWithTimeout(
+          `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/status${qToken}`,
+          undefined,
+          10_000
+        );
         if (!res.ok) {
           if (res.status === 410 && isMounted) {
             clearInterval(poller);
@@ -440,7 +551,11 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
         if (Array.isArray(data.data.items)) {
           const freshItems: GalleryItem[] = data.data.items;
+          // JANGAN pernah menghapus galeri yang sudah tampil jika respons sementara R2 kosong []
+          if (freshItems.length === 0) return;
+
           const freshVideos = freshItems.filter((i) => isVideoGalleryItem(i));
+          const freshHasFrame = freshItems.some((i) => i.fileType === 'layout_4r' && !isVideoGalleryItem(i));
 
           if (freshVideos.length > 0) {
             setIsVideoChecking(false);
@@ -478,7 +593,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
           }
 
           if (
-            (freshVideos.length > 0 && consecutiveStablePolls >= 2) ||
+            (freshHasFrame && (!expectLiveVideo || freshVideos.length > 0) && consecutiveStablePolls >= 2) ||
             consecutiveStablePolls >= stableStopThreshold
           ) {
             setIsVideoChecking(false);
@@ -612,7 +727,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     url: string,
     filename: string,
     key?: string,
-    fallbackDownloadUrl?: string
+    fallbackDownloadUrl?: string,
+    sizeBytes?: number
   ): Promise<boolean> => {
     setDownloadError(null);
     if (!url || url === '#') {
@@ -622,16 +738,27 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
     const tier3Url = buildAttachmentFallbackUrl(url, fallbackDownloadUrl);
 
+    // 0. Android In-App WebView (Instagram/WhatsApp/LINE) sering gagal diam-diam pada blob: URL,
+    // dan video besar (>30 MB) berisiko OOM di Safari iOS -> langsung gunakan streaming server attachment!
+    const skipBlobBuffering =
+      Boolean(fallbackDownloadUrl) &&
+      (isAndroidWebView || (isIos && typeof sizeBytes === 'number' && sizeBytes > MAX_IN_MEMORY_BLOB_BYTES));
+
+    if (skipBlobBuffering) {
+      triggerSafeAttachmentDownload(tier3Url, filename, isIos);
+      return true;
+    }
+
     if (key) setDownloadingKey(key);
     let fetchedBlob: Blob | null = null;
     try {
       // 1. Prioritas utama: fetch langsung dari Presigned URL R2 (0 beban bandwidth VPS bila CORS R2 aktif)
       try {
-        const res = await fetch(url, { mode: 'cors' });
+        const res = await fetchWithTimeout(url, { mode: 'cors' }, 30_000);
         if (res.ok) {
           fetchedBlob = await res.blob();
         } else if (res.status === 404 || res.status === 410) {
-          setDownloadError('Berkas tidak ditemukan atau masa simpan 48 jam telah berakhir.');
+          setDownloadError(`Berkas tidak ditemukan atau masa simpan ${retentionHours} jam telah berakhir.`);
           return false;
         }
       } catch {
@@ -641,11 +768,11 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       // 2. Fallback Same-Origin Fetch (bebas CORS — menjamin iOS tetap mendapat Blob untuk Apple Photos Share Sheet!)
       if (!fetchedBlob && fallbackDownloadUrl) {
         try {
-          const sameOriginRes = await fetch(tier3Url);
+          const sameOriginRes = await fetchWithTimeout(tier3Url, undefined, 30_000);
           if (sameOriginRes.ok) {
             fetchedBlob = await sameOriginRes.blob();
           } else if (sameOriginRes.status === 404 || sameOriginRes.status === 410) {
-            setDownloadError('Berkas tidak ditemukan atau masa simpan 48 jam telah berakhir.');
+            setDownloadError(`Berkas tidak ditemukan atau masa simpan ${retentionHours} jam telah berakhir.`);
             return false;
           }
         } catch {
@@ -656,24 +783,38 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       if (fetchedBlob) {
         // TIER 1: Khusus iOS / iPadOS -> Simpan langsung ke Camera Roll / Photos via Web Share API
         if (isIos && typeof navigator !== 'undefined' && 'canShare' in navigator) {
+          const lowerFile = filename.toLowerCase();
           const mimeType =
             fetchedBlob.type && fetchedBlob.type !== 'application/octet-stream'
               ? fetchedBlob.type
-              : filename.endsWith('.mp4')
+              : lowerFile.endsWith('.mp4')
                 ? 'video/mp4'
-                : filename.endsWith('.mov')
-                  ? 'video/quicktime'
-                  : filename.endsWith('.png')
-                    ? 'image/png'
-                    : filename.endsWith('.webp')
-                      ? 'image/webp'
-                      : 'image/jpeg';
-          const file = new File([fetchedBlob], filename, { type: mimeType });
-          if (navigator.canShare({ files: [file] })) {
+                : lowerFile.endsWith('.webm')
+                  ? 'video/webm'
+                  : lowerFile.endsWith('.mov')
+                    ? 'video/quicktime'
+                    : lowerFile.endsWith('.png')
+                      ? 'image/png'
+                      : lowerFile.endsWith('.webp')
+                        ? 'image/webp'
+                        : 'image/jpeg';
+
+          let shareFile: File | null = null;
+          let canShareFiles = false;
+          try {
+            shareFile = new File([fetchedBlob], filename, { type: mimeType });
+            canShareFiles = Boolean(navigator.canShare({ files: [shareFile] }));
+          } catch {
+            // WKWebView / in-app browser tertentu melempar TypeError pada File/canShare -> fallback bersih ke Tier 2/3
+            shareFile = null;
+            canShareFiles = false;
+          }
+
+          if (shareFile && canShareFiles) {
             try {
               await navigator.share({
-                files: [file],
-                title: branding.boothName || 'Minja Photobooth',
+                files: [shareFile],
+                title: brandFooterName,
               });
               return true;
             } catch (shareErr: any) {
@@ -681,18 +822,16 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                 return false;
               }
               // NotAllowedError: unduhan file besar (>5 dtk) melewati batas user gesture iOS Safari.
-              // Simpan File yang sudah siap di memori dan munculkan tombol 1-ketuk instan ke Apple Photos!
               if (shareErr?.name === 'NotAllowedError') {
                 setPendingIosShare({
-                  file,
+                  file: shareFile,
                   filename,
                   fallbackUrl: fallbackDownloadUrl ? tier3Url : undefined,
                 });
                 return false;
               }
-              // Error share lain -> fallback ke attachment server atau blob
               if (fallbackDownloadUrl) {
-                window.location.assign(tier3Url);
+                triggerSafeAttachmentDownload(tier3Url, filename, true);
               } else {
                 triggerBlobDownload(fetchedBlob, filename);
               }
@@ -701,7 +840,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
           }
         }
 
-        // TIER 2: Desktop & Android -> Direct Auto Download tanpa popup Share Sheet
+        // TIER 2: Desktop & Android Chrome -> Direct Auto Download tanpa popup Share Sheet
         triggerBlobDownload(fetchedBlob, filename);
         return true;
       }
@@ -709,52 +848,42 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       if (key) setDownloadingKey(null);
     }
 
-    // TIER 3: Fallback attachment endpoint server langsung (stabil di iOS Safari & Android WebView)
+    // TIER 3: Fallback attachment endpoint server langsung (tanpa window.location.assign agar tidak mengotori riwayat Safari)
     if (fallbackDownloadUrl) {
-      if (isIos) {
-        window.location.assign(tier3Url);
-      } else {
-        const a = document.createElement('a');
-        a.href = tier3Url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-      }
+      triggerSafeAttachmentDownload(tier3Url, filename, isIos);
       return true;
     }
 
-    const a = document.createElement('a');
-    a.href = tier3Url;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    triggerSafeAttachmentDownload(tier3Url, filename, false);
     return true;
   };
 
   const handleConfirmPendingIosShare = async () => {
-    if (!pendingIosShare) return;
+    if (!pendingIosShare || isSharingIosRef.current) return;
+    isSharingIosRef.current = true;
+    setIsSharingIos(true);
     const { file, filename, fallbackUrl } = pendingIosShare;
     try {
       await navigator.share({
         files: [file],
-        title: branding.boothName || 'Minja Photobooth',
+        title: brandFooterName,
       });
       setPendingIosShare(null);
       setSaveSuccess('Berhasil Disimpan ke Galeri!');
       setTimeout(() => setSaveSuccess(null), 2000);
     } catch (err: any) {
-      if (err?.name === 'AbortError') {
+      if (err?.name === 'AbortError' || err?.name === 'InvalidStateError') {
         return;
       }
       setPendingIosShare(null);
       if (fallbackUrl) {
-        window.location.assign(fallbackUrl);
+        triggerSafeAttachmentDownload(fallbackUrl, filename, true);
       } else {
         triggerBlobDownload(file, filename);
       }
+    } finally {
+      isSharingIosRef.current = false;
+      setIsSharingIos(false);
     }
   };
 
@@ -766,7 +895,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     }
     const ext = getFileExtension(selectedItem, '.jpg');
     const filename = `Minja_Foto_Frame_${currentStripIndex + 1}_${sessionId}${ext}`;
-    const ok = await universalDownload(selectedItem.url, filename, 'strip', selectedItem.downloadUrl);
+    const ok = await universalDownload(selectedItem.url, filename, 'strip', selectedItem.downloadUrl, selectedItem.sizeBytes);
 
     if (ok) {
       setSaveSuccess(`Frame ${currentStripIndex + 1} Berhasil Disimpan!`);
@@ -779,7 +908,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
   const handleSaveSinglePose = async (poseItem: GalleryItem, index: number) => {
     const ext = getFileExtension(poseItem, '.jpg');
     const filename = `Minja_Pose_Raw_${index + 1}_${sessionId}${ext}`;
-    await universalDownload(poseItem.url, filename, `pose_${index}`, poseItem.downloadUrl);
+    await universalDownload(poseItem.url, filename, `pose_${index}`, poseItem.downloadUrl, poseItem.sizeBytes);
   };
 
   const handleSaveLiveVideo = async () => {
@@ -793,7 +922,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       const customName = isSlideshow
         ? `Minja_Slideshow_${sessionId}${ext}`
         : `Minja_Live_Desain_${frameNum}_${sessionId}${ext}`;
-      await universalDownload(videoToSave.url, customName, 'video', videoToSave.downloadUrl);
+      await universalDownload(videoToSave.url, customName, 'video', videoToSave.downloadUrl, videoToSave.sizeBytes);
     }
   };
 
@@ -801,7 +930,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     if (!zoomPhotoUrl) return;
     const matchedItem = activeZoomItem || currentItems.find((i) => i.url === zoomPhotoUrl);
     const ext = getFileExtension(matchedItem, '.jpg');
-    await universalDownload(zoomPhotoUrl, `Minja_Foto_HD_${sessionId}${ext}`, 'zoom', matchedItem?.downloadUrl);
+    await universalDownload(zoomPhotoUrl, `Minja_Foto_HD_${sessionId}${ext}`, 'zoom', matchedItem?.downloadUrl, matchedItem?.sizeBytes);
   };
 
   const handleCopyGalleryLink = async () => {
@@ -841,7 +970,10 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     }
   };
 
-  // Native Streaming ZIP Download (Preflight slot/expiry/limit terlebih dahulu agar iOS Safari tidak diarahkan ke JSON error & bebas false-success)
+  // Native Streaming ZIP Download:
+  // - Pakai fetchWithTimeout (kompatibel iOS < 16 & Android WebView lama)
+  // - Pakai hidden iframe pada iOS (tidak mengotori riwayat Back/bfcache Safari & tidak menimpa SPA ke JSON error)
+  // - Cooldown tombol 3 detik agar ketukan ganda tidak menghabiskan slot ZIP server
   const handleDownloadZip = async () => {
     if (isZipping || currentItems.length === 0) return;
     if (!token) {
@@ -858,12 +990,13 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
     setIsZipping(true);
     setZipError(null);
     setZipSuccess(false);
+    let launched = false;
 
     try {
-      // Validasi prasyarat nyata endpoint ZIP (slot aktif < 3, token valid, masa berlaku, batas 150 MB)
-      const probeRes = await fetch(
+      const probeRes = await fetchWithTimeout(
         `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/download-zip/preflight?token=${encodeURIComponent(token)}`,
-        { signal: AbortSignal.timeout(8000) }
+        undefined,
+        8000
       );
       const probeJson = await probeRes.json().catch(() => null);
       if (!probeRes.ok || !probeJson?.success) {
@@ -877,24 +1010,22 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
       }
 
       const zipUrl = `${API_BASE}/public/gallery/${encodeURIComponent(sessionId)}/download-zip?token=${encodeURIComponent(token)}`;
-      if (isIos) {
-        // Navigasi langsung pada attachment ZIP stabil di iOS Safari ketika preflight sudah menjamin 200 attachment
-        window.location.assign(zipUrl);
-      } else {
-        const link = document.createElement('a');
-        link.href = zipUrl;
-        link.download = probeJson?.data?.zipFileName || `Minja_Semua_Foto_${sessionId}.zip`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      }
+      const zipFilename = probeJson?.data?.zipFileName || `Minja_Semua_Foto_${sessionId}.zip`;
+      triggerSafeAttachmentDownload(zipUrl, zipFilename, isIos);
 
+      launched = true;
       setZipSuccess(true);
-      setTimeout(() => setZipSuccess(false), 3000);
+      if (zipCooldownTimerRef.current) clearTimeout(zipCooldownTimerRef.current);
+      zipCooldownTimerRef.current = setTimeout(() => {
+        setIsZipping(false);
+        setZipSuccess(false);
+      }, 3000);
     } catch {
       setZipError('Koneksi ke server galeri terputus. Periksa jaringan internet Anda lalu coba lagi.');
     } finally {
-      setIsZipping(false);
+      if (!launched) {
+        setIsZipping(false);
+      }
     }
   };
 
@@ -964,8 +1095,8 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
         </div>
       </div>
 
-      {/* Tab Content Panels */}
-      <div className="w-full flex flex-col">
+      {/* Tab Content Panels (min-h stabil agar tombol ZIP tidak melompat ke zona jempol saat ganti tab) */}
+      <div className="w-full flex flex-col min-h-[340px]">
         {/* PANEL 1: PHOTO STRIP / FRAME CETAK DENGAN TAMPILAN NYATA */}
         {activeTab === 'strip' && (
           <div className="flex-col items-center w-full mb-4 flex animate-in fade-in duration-200">
@@ -1177,9 +1308,9 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
           </div>
         )}
 
-        {/* PANEL 3: LIVE VIDEO MOMEN */}
-        {activeTab === 'live' && (
-          <div className="flex-col w-full mb-4 flex animate-in fade-in duration-200">
+        {/* PANEL 3: LIVE VIDEO MOMEN (tetap termount setelah dikunjungi agar video tidak hilang buffer saat pindah tab) */}
+        {(activeTab === 'live' || hasVisitedLiveTab) && (
+          <div className={`${activeTab === 'live' ? 'flex' : 'hidden'} flex-col w-full mb-4`}>
             <div className="flex items-center justify-between mb-3 px-1">
               <div className="flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-[#1a1b22] text-[18px]">videocam</span>
@@ -1313,7 +1444,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
 
         {isIos && (
           <p className="text-[11px] text-center text-[#47464b] px-2 leading-snug">
-            Tip iPhone/iPad: File ZIP tersimpan di aplikasi <strong>Files → Downloads</strong> (ketuk file untuk mengekstrak), atau gunakan tombol <strong>Simpan</strong> di tiap foto/video untuk langsung masuk ke <strong>Photos</strong>.
+            Tip iPhone/iPad: File ZIP tersimpan di aplikasi <strong>Files → Downloads</strong> (ketuk file untuk mengekstrak), atau gunakan tombol <strong>Download</strong> di tiap foto/video untuk langsung masuk ke <strong>Photos</strong>.
           </p>
         )}
 
@@ -1354,7 +1485,7 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
         </div>
         <div className="text-center pb-2 pt-1">
           <p className="text-[11px] text-[#47464b]/70 font-['JetBrains_Mono']">
-            © {currentYear} {brandFooterName} • SELF-SERVE PHOTOBOOTH
+            © {currentYear} {brandFooterName} • SELF-SERVE BOOTH
           </p>
         </div>
       </div>
@@ -1383,11 +1514,12 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
             </div>
             <button
               type="button"
+              disabled={isSharingIos}
               onClick={handleConfirmPendingIosShare}
-              className="w-full h-12 rounded-xl bg-black text-white font-bold text-[14px] flex items-center justify-center gap-2 active:scale-[0.98] transition-transform cursor-pointer shadow-md"
+              className="w-full h-12 rounded-xl bg-black text-white font-bold text-[14px] flex items-center justify-center gap-2 active:scale-[0.98] transition-transform cursor-pointer shadow-md disabled:opacity-70"
             >
               <span className="material-symbols-outlined text-[20px]">ios_share</span>
-              <span>Simpan ke Galeri Foto (Photos)</span>
+              <span>{isSharingIos ? 'Membuka Share Sheet...' : 'Simpan ke Galeri Foto (Photos)'}</span>
             </button>
             <div className="flex items-center gap-2">
               {pendingIosShare.fallbackUrl && (
@@ -1395,8 +1527,9 @@ export const GalleryReadyView: React.FC<GalleryReadyViewProps> = ({
                   type="button"
                   onClick={() => {
                     const url = pendingIosShare.fallbackUrl!;
+                    const fname = pendingIosShare.filename;
                     setPendingIosShare(null);
-                    window.location.assign(url);
+                    triggerSafeAttachmentDownload(url, fname, true);
                   }}
                   className="flex-1 h-10 rounded-xl bg-zinc-100 text-[#1a1b22] font-semibold text-[12px] hover:bg-zinc-200 cursor-pointer"
                 >
