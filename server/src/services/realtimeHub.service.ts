@@ -912,15 +912,19 @@ export class RealtimeHubService {
 
         const limit =
           typeof msg.limit === 'number' && Number.isFinite(msg.limit)
-            ? Math.max(1, Math.min(200, Math.round(msg.limit)))
+            ? Math.max(1, Math.min(100, Math.round(msg.limit)))
             : undefined;
         const level = trimStr(msg.level, 16) ?? undefined;
+        const category = trimStr(msg.category, 40) ?? undefined;
+        const search = trimStr(msg.search, 120) ?? undefined;
 
         this.safeSend(booth.socket, {
           type: 'FETCH_LOGS',
           requestId: internalRequestId,
           ...(limit !== undefined ? { limit } : {}),
           ...(level ? { level } : {}),
+          ...(category ? { category } : {}),
+          ...(search ? { search } : {}),
         });
         return;
       }

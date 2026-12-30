@@ -176,6 +176,7 @@ export async function buildCloudApp() {
         connectSrc: [
           "'self'",
           'https://*.minja.my.id',
+          'wss://*.minja.my.id',
           'https://*.r2.cloudflarestorage.com',
           'https://*.r2.dev',
           ...extraMediaOrigins,
