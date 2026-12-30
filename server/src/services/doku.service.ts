@@ -13,6 +13,7 @@ import type { PrismaClient } from '@prisma/client';
 import { getEnv } from '../config/env.js';
 import { AppError, ErrorCode } from '../types/common.types.js';
 import { TransactionEngineService } from './transactionEngine.service.js';
+import { realtimeHub } from './realtimeHub.service.js';
 
 const SERVICE_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const WEBHOOK_TIMESTAMP_WINDOW_MS = 5 * 60 * 1000; // ±5 menit (anti-replay SNAP BI)
@@ -1272,8 +1273,9 @@ export class DokuService {
       }
 
       // Jangan pernah menurunkan status order yang sudah settled kembali ke status non-settled
+      const wasAlreadySettled = cached?.status === 'settlement';
       const effectiveStatus: NormalizedPaymentStatus =
-        cached?.status === 'settlement' ? 'settlement' : mappedStatus;
+        wasAlreadySettled ? 'settlement' : mappedStatus;
       const safeSettlementDate = this.parseSafeDate(paidTime);
 
       if (cached) {
@@ -1288,6 +1290,14 @@ export class DokuService {
         await this.markPaymentSettledInDb(orderId, {
           referenceNo: resolvedRef ? String(resolvedRef) : undefined,
           settlementTime: safeSettlementDate,
+        });
+      }
+      if (!wasAlreadySettled && effectiveStatus === 'settlement' && cached?.kioskId) {
+        realtimeHub.broadcastSessionEvent({
+          event: 'PAYMENT_SETTLED',
+          kioskId: cached.kioskId,
+          sessionId: cached.sessionId,
+          amount: cached.grossAmount,
         });
       }
 
@@ -1398,8 +1408,9 @@ export class DokuService {
         }
       }
 
+      const wasAlreadySettled = cached?.status === 'settlement';
       const effectiveStatus: NormalizedPaymentStatus =
-        cached?.status === 'settlement' ? 'settlement' : mappedStatus;
+        wasAlreadySettled ? 'settlement' : mappedStatus;
       const safeSettlementDate = this.parseSafeDate(paidTime);
 
       if (cached) {
@@ -1414,6 +1425,14 @@ export class DokuService {
         await this.markPaymentSettledInDb(orderId, {
           referenceNo: resolvedRef ? String(resolvedRef) : undefined,
           settlementTime: safeSettlementDate,
+        });
+      }
+      if (!wasAlreadySettled && effectiveStatus === 'settlement' && cached?.kioskId) {
+        realtimeHub.broadcastSessionEvent({
+          event: 'PAYMENT_SETTLED',
+          kioskId: cached.kioskId,
+          sessionId: cached.sessionId,
+          amount: cached.grossAmount,
         });
       }
 
@@ -1667,6 +1686,15 @@ export class DokuService {
           orderId,
         };
       }
+    }
+
+    if (txStatus === 'settlement' && resolvedKioskId) {
+      realtimeHub.broadcastSessionEvent({
+        event: 'PAYMENT_SETTLED',
+        kioskId: resolvedKioskId,
+        sessionId: cached?.sessionId,
+        amount: paidAmount ?? cached?.grossAmount,
+      });
     }
 
     return {
@@ -1923,6 +1951,15 @@ export class DokuService {
           orderId,
         };
       }
+    }
+
+    if (txStatus === 'settlement' && resolvedKioskId) {
+      realtimeHub.broadcastSessionEvent({
+        event: 'PAYMENT_SETTLED',
+        kioskId: resolvedKioskId,
+        sessionId: cached?.sessionId,
+        amount: paidAmount ?? cached?.grossAmount,
+      });
     }
 
     return {

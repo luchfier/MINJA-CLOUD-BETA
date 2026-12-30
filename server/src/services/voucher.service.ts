@@ -5,6 +5,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { AppError, ErrorCode } from '../types/common.types.js';
 import { humanLogger } from '../utils/humanLogger.js';
+import { mapPrismaVoucherToSyncItem, realtimeHub } from './realtimeHub.service.js';
 import type {
   ValidateVoucherInput,
   CreateVoucherInput,
@@ -373,6 +374,8 @@ export class VoucherService {
       },
     });
 
+    realtimeHub.broadcastVoucherSync('UPSERT', mapPrismaVoucherToSyncItem(created));
+
     return {
       id: created.id,
       code: created.code,
@@ -414,6 +417,14 @@ export class VoucherService {
       where: { id },
       data: { isActive: !voucher.isActive },
     });
+
+    realtimeHub.broadcastVoucherSync(
+      'UPSERT',
+      mapPrismaVoucherToSyncItem({
+        ...voucher,
+        isActive: updated.isActive,
+      })
+    );
 
     return {
       id: updated.id,
@@ -498,6 +509,8 @@ export class VoucherService {
       },
     });
 
+    realtimeHub.broadcastVoucherSync('UPSERT', mapPrismaVoucherToSyncItem(updated));
+
     return {
       id: updated.id,
       code: updated.code,
@@ -538,6 +551,8 @@ export class VoucherService {
     await this.prisma.voucher.delete({
       where: { id },
     });
+
+    realtimeHub.broadcastVoucherSync('DELETE', mapPrismaVoucherToSyncItem(voucher));
 
     return { success: true, message: 'Voucher berhasil dihapus.' };
   }

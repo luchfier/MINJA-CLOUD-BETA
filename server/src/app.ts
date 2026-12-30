@@ -8,6 +8,7 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import fastifyStatic from '@fastify/static';
+import websocket from '@fastify/websocket';
 import { PrismaClient } from '@prisma/client';
 import { loadEnv } from './config/env.js';
 import { globalErrorHandler } from './middleware/error.middleware.js';
@@ -26,7 +27,9 @@ import { ownerRoutes } from './routes/owner.routes.js';
 import { kioskRoutes } from './routes/kiosk.routes.js';
 import { partnerRoutes } from './routes/partner.routes.js';
 import { operatorRoutes } from './routes/operator.routes.js';
+import { realtimeRoutes } from './routes/realtime.routes.js';
 import { DeliveryService } from './services/delivery.service.js';
+import { realtimeHub, realtimeWebsocketErrorHandler } from './services/realtimeHub.service.js';
 
 // Extend Fastify types
 declare module 'fastify' {
@@ -83,6 +86,7 @@ export async function buildCloudApp() {
   let galleryCleanupTimer: NodeJS.Timeout | null = null;
   let galleryStartupCleanupTimer: NodeJS.Timeout | null = null;
   if (env.NODE_ENV !== 'test') {
+    realtimeHub.start();
     const cleanupDeliveryService = new DeliveryService(prisma);
     const runCleanup = () => {
       cleanupDeliveryService
@@ -115,6 +119,7 @@ export async function buildCloudApp() {
       clearInterval(galleryCleanupTimer);
       galleryCleanupTimer = null;
     }
+    realtimeHub.stop();
     clearAllRateLimitTimers();
     try {
       await prisma.$disconnect();
@@ -218,6 +223,16 @@ export async function buildCloudApp() {
   // Global Error Handler
   app.setErrorHandler(globalErrorHandler);
 
+  // WebSocket Hub (7 Hard RAM Guardrails: maxPayload 64KB, perMessageDeflate disabled)
+  // Cast plugin karena monorepo menghoist fastify 5.12.8 untuk @fastify/websocket sementara server memakai 5.12.7
+  await app.register(websocket as any, {
+    errorHandler: realtimeWebsocketErrorHandler,
+    options: {
+      maxPayload: 64 * 1024,
+      perMessageDeflate: false,
+    },
+  });
+
   // Health check endpoint
   app.get('/health', async () => ({
     status: 'ok',
@@ -264,6 +279,7 @@ export async function buildCloudApp() {
   await app.register(kioskRoutes);
   await app.register(partnerRoutes);
   await app.register(operatorRoutes);
+  await app.register(realtimeRoutes);
 
   // Serve Frontend Portals SPA from dist if built
   const frontendDist = path.resolve(__dirname, '../../frontend/dist');

@@ -7,6 +7,7 @@ import { PrismaClient, AccessCodeStatus } from '@prisma/client';
 import { humanLogger } from '../utils/humanLogger.js';
 import { AppError, ErrorCode } from '../types/common.types.js';
 import { TransactionEngineService } from './transactionEngine.service.js';
+import { realtimeHub } from './realtimeHub.service.js';
 
 export interface CreateAccessCodeDTO {
   packageId?: string | null;
@@ -302,6 +303,17 @@ export class AccessCodeService {
 
       TransactionEngineService.invalidateCache();
 
+      const eventKioskId = callerKiosk?.id || accessCode.kioskId || updatedSession.kioskId;
+      if (eventKioskId) {
+        realtimeHub.broadcastSessionEvent({
+          event: 'PAYMENT_SETTLED',
+          kioskId: eventKioskId,
+          partnerId: callerKiosk?.partnerId ?? accessCode.partnerId ?? null,
+          sessionId,
+          amount: accessCode.amount,
+        });
+      }
+
       return {
         success: true,
         session: updatedSession,
@@ -511,6 +523,17 @@ export class AccessCodeService {
       );
 
       TransactionEngineService.invalidateCache();
+
+      const eventKioskId = callerKiosk?.id || accessCode.kioskId || updatedSession.kioskId;
+      if (eventKioskId) {
+        realtimeHub.broadcastSessionEvent({
+          event: 'PAYMENT_SETTLED',
+          kioskId: eventKioskId,
+          partnerId: callerKiosk?.partnerId ?? accessCode.partnerId ?? null,
+          sessionId,
+          amount: accessCode.amount,
+        });
+      }
 
       return {
         success: true,

@@ -391,9 +391,10 @@ export async function partnerRoutes(app: FastifyInstance): Promise<void> {
     const body = z.object({
       isLocked: z.boolean(),
       reason: z.string().optional(),
+      forceNow: z.boolean().optional(),
     }).parse(request.body);
 
-    const result = await partnerService.remoteLockKiosk(partnerId, params.id, body.isLocked, body.reason);
+    const result = await partnerService.remoteLockKiosk(partnerId, params.id, body.isLocked, body.reason, body.forceNow);
     sendSuccess(reply, result);
   });
 

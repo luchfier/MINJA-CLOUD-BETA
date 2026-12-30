@@ -119,6 +119,140 @@ export function invalidateOperatorAuthCache(operatorId?: string | null): void {
 }
 
 /**
+ * Helper internal: verifikasi status aktif Partner (reuses partnerAuthCache)
+ */
+async function assertPartnerActive(prisma: any, partnerId: string): Promise<void> {
+  if (typeof prisma?.partner?.findUnique !== 'function') return;
+  const now = Date.now();
+  const cached = partnerAuthCache.get(partnerId);
+  let isActive: boolean | null = null;
+
+  if (cached && cached.expiresAt > now) {
+    isActive = cached.isActive;
+  } else {
+    const partner = await prisma.partner.findUnique({
+      where: { id: partnerId },
+      select: { id: true, isActive: true },
+    });
+    isActive = Boolean(partner && partner.isActive);
+    if (partnerAuthCache.size >= MAX_USER_AUTH_CACHE_SIZE) {
+      const oldest = partnerAuthCache.keys().next().value;
+      if (oldest !== undefined) partnerAuthCache.delete(oldest);
+    }
+    partnerAuthCache.set(partnerId, { isActive, expiresAt: now + USER_AUTH_CACHE_TTL_MS });
+  }
+
+  if (!isActive) {
+    throw new AppError(
+      401,
+      ErrorCode.UNAUTHORIZED,
+      'Akses ditolak: Akun mitra tidak ditemukan atau telah dinonaktifkan.'
+    );
+  }
+}
+
+/**
+ * Helper internal: resolusi status aktif Operator (reuses operatorAuthCache)
+ */
+async function resolveOperatorState(
+  prisma: any,
+  operatorId: string
+): Promise<{ isActive: boolean; partnerActive: boolean; partnerId: string; kioskId: string | null } | null> {
+  const now = Date.now();
+  const cached = operatorAuthCache.get(operatorId);
+  if (cached && cached.expiresAt > now) {
+    return cached;
+  }
+
+  const operator = await prisma.operator.findUnique({
+    where: { id: operatorId },
+    select: {
+      id: true,
+      isActive: true,
+      partnerId: true,
+      kioskId: true,
+      partner: { select: { isActive: true } },
+    },
+  });
+  if (!operator) return null;
+
+  const entry = {
+    isActive: operator.isActive,
+    partnerActive: operator.partner ? operator.partner.isActive : true,
+    partnerId: operator.partnerId,
+    kioskId: operator.kioskId || null,
+    expiresAt: now + USER_AUTH_CACHE_TTL_MS,
+  };
+  if (operatorAuthCache.size >= MAX_USER_AUTH_CACHE_SIZE) {
+    const oldest = operatorAuthCache.keys().next().value;
+    if (oldest !== undefined) operatorAuthCache.delete(oldest);
+  }
+  operatorAuthCache.set(operatorId, entry);
+  return entry;
+}
+
+/**
+ * Resolusi principal Portal (owner / partner / operator) dari JWT Bearer untuk tiket WebSocket Realtime.
+ * Menggunakan kembali partnerAuthCache & operatorAuthCache agar 0 query berulang ke Supabase.
+ */
+export async function resolvePortalPrincipal(request: FastifyRequest): Promise<{
+  userId: string;
+  role: 'owner' | 'partner' | 'operator';
+  partnerId: string | null;
+  kioskId: string | null;
+}> {
+  const payload = extractBearerPayload(request);
+  const prisma = (request.server as any).prisma;
+
+  if (payload.role === 'owner' || payload.role === 'admin') {
+    return {
+      userId: payload.sub,
+      role: 'owner',
+      partnerId: null,
+      kioskId: null,
+    };
+  }
+
+  if (payload.role === 'partner') {
+    const partnerId = payload.partnerId || payload.sub;
+    await assertPartnerActive(prisma, partnerId);
+    return {
+      userId: payload.sub,
+      role: 'partner',
+      partnerId,
+      kioskId: null,
+    };
+  }
+
+  if (payload.role === 'operator') {
+    if (typeof prisma?.operator?.findUnique === 'function') {
+      const opState = await resolveOperatorState(prisma, payload.sub);
+      if (!opState || !opState.isActive || !opState.partnerActive) {
+        throw new AppError(
+          401,
+          ErrorCode.UNAUTHORIZED,
+          'Akses ditolak: Akun kasir tidak ditemukan atau telah dinonaktifkan.'
+        );
+      }
+      return {
+        userId: payload.sub,
+        role: 'operator',
+        partnerId: opState.partnerId || payload.partnerId || null,
+        kioskId: opState.kioskId || null,
+      };
+    }
+    return {
+      userId: payload.sub,
+      role: 'operator',
+      partnerId: payload.partnerId || null,
+      kioskId: payload.kioskId || null,
+    };
+  }
+
+  throw new AppError(403, ErrorCode.FORBIDDEN, 'Akses ditolak: Peran akun tidak dikenali.');
+}
+
+/**
  * Middleware untuk Partner (Mitra Franchise / Pemilik Lokasi)
  */
 export async function requirePartnerAuth(
@@ -136,34 +270,7 @@ export async function requirePartnerAuth(
   const partnerId = payload.partnerId || payload.sub;
   if (payload.role === 'partner') {
     const prisma = (request.server as any).prisma;
-    if (typeof prisma?.partner?.findUnique === 'function') {
-      const now = Date.now();
-      const cached = partnerAuthCache.get(partnerId);
-      let isActive: boolean | null = null;
-
-      if (cached && cached.expiresAt > now) {
-        isActive = cached.isActive;
-      } else {
-        const partner = await prisma.partner.findUnique({
-          where: { id: partnerId },
-          select: { id: true, isActive: true },
-        });
-        isActive = Boolean(partner && partner.isActive);
-        if (partnerAuthCache.size >= MAX_USER_AUTH_CACHE_SIZE) {
-          const oldest = partnerAuthCache.keys().next().value;
-          if (oldest !== undefined) partnerAuthCache.delete(oldest);
-        }
-        partnerAuthCache.set(partnerId, { isActive, expiresAt: now + USER_AUTH_CACHE_TTL_MS });
-      }
-
-      if (!isActive) {
-        throw new AppError(
-          401,
-          ErrorCode.UNAUTHORIZED,
-          'Akses ditolak: Akun mitra tidak ditemukan atau telah dinonaktifkan.'
-        );
-      }
-    }
+    await assertPartnerActive(prisma, partnerId);
   }
   request.admin = payload;
   request.partnerId = partnerId;
@@ -187,40 +294,7 @@ export async function requireOperatorAuth(
   if (payload.role === 'operator') {
     const prisma = (request.server as any).prisma;
     if (typeof prisma?.operator?.findUnique === 'function') {
-      const now = Date.now();
-      const cached = operatorAuthCache.get(payload.sub);
-      let opState: { isActive: boolean; partnerActive: boolean; kioskId: string | null } | null = null;
-
-      if (cached && cached.expiresAt > now) {
-        opState = cached;
-      } else {
-        const operator = await prisma.operator.findUnique({
-          where: { id: payload.sub },
-          select: {
-            id: true,
-            isActive: true,
-            partnerId: true,
-            kioskId: true,
-            partner: { select: { isActive: true } },
-          },
-        });
-        if (operator) {
-          const entry = {
-            isActive: operator.isActive,
-            partnerActive: operator.partner ? operator.partner.isActive : true,
-            partnerId: operator.partnerId,
-            kioskId: operator.kioskId || null,
-            expiresAt: now + USER_AUTH_CACHE_TTL_MS,
-          };
-          if (operatorAuthCache.size >= MAX_USER_AUTH_CACHE_SIZE) {
-            const oldest = operatorAuthCache.keys().next().value;
-            if (oldest !== undefined) operatorAuthCache.delete(oldest);
-          }
-          operatorAuthCache.set(payload.sub, entry);
-          opState = entry;
-        }
-      }
-
+      const opState = await resolveOperatorState(prisma, payload.sub);
       if (!opState || !opState.isActive || !opState.partnerActive) {
         throw new AppError(
           401,

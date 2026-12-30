@@ -9,6 +9,7 @@ import { humanLogger } from '../utils/humanLogger.js';
 import { TransactionEngineService } from './transactionEngine.service.js';
 import { SettingsService } from './settings.service.js';
 import { extractPaperEpoch } from '../utils/kioskConfig.util.js';
+import { realtimeHub } from './realtimeHub.service.js';
 import type {
   CreateSessionInput,
   CompleteSessionInput,
@@ -556,6 +557,15 @@ export class SessionService {
           }
         }
       } catch {}
+    }
+
+    if (updated?.kioskId) {
+      realtimeHub.broadcastSessionEvent({
+        event: 'SESSION_COMPLETED',
+        kioskId: updated.kioskId,
+        sessionId: updated.id,
+        amount: updated.totalPrice,
+      });
     }
 
     return this.mapToDto(updated);

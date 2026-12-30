@@ -17,6 +17,7 @@ import {
   registerBoothCacheInvalidator,
 } from '../middleware/auth.middleware.js';
 import { TransactionEngineService } from './transactionEngine.service.js';
+import { realtimeHub } from './realtimeHub.service.js';
 
 interface CachedHeartbeatKiosk {
   id: string;
@@ -67,6 +68,155 @@ export function invalidateKioskHeartbeatCache(filter?: {
       }
     }
   }
+}
+
+export type ResolveBoothRealtimeResult =
+  | { ok: true; kiosk: CachedHeartbeatKiosk }
+  | {
+      ok: false;
+      closeCode: 4001 | 4003;
+      code: 'UNAUTHORIZED' | 'HARDWARE_MISMATCH';
+      message: string;
+    };
+
+/**
+ * Resolusi booth untuk WebSocket handshake (/api/kiosk/ws) menggunakan RAM cache terlebih dahulu
+ * dan menegakkan hardwareId binding identik dengan processHeartbeat.
+ */
+export async function resolveBoothForRealtime(
+  prisma: PrismaClient,
+  apiKey: string,
+  incomingHardwareId?: string
+): Promise<ResolveBoothRealtimeResult> {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) {
+    return {
+      ok: false,
+      closeCode: 4001,
+      code: 'UNAUTHORIZED',
+      message: 'Header X-Booth-Key wajib disertakan.',
+    };
+  }
+
+  const nowMs = Date.now();
+  const invalidExp = invalidHeartbeatKeyCache.get(cleanKey);
+  if (invalidExp && invalidExp > nowMs) {
+    return {
+      ok: false,
+      closeCode: 4001,
+      code: 'UNAUTHORIZED',
+      message: 'Kunci otentikasi booth tidak valid atau mesin belum terdaftar.',
+    };
+  }
+  if (invalidExp) {
+    invalidHeartbeatKeyCache.delete(cleanKey);
+  }
+
+  let kiosk: CachedHeartbeatKiosk | null = null;
+  const cachedEntry = heartbeatKioskCache.get(cleanKey);
+  if (cachedEntry && cachedEntry.expiresAt > nowMs) {
+    kiosk = cachedEntry.kiosk;
+  } else {
+    if (cachedEntry) heartbeatKioskCache.delete(cleanKey);
+    if (typeof (prisma as any)?.kiosk?.findUnique === 'function') {
+      const found = await prisma.kiosk.findUnique({
+        where: { apiKey: cleanKey },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          location: true,
+          status: true,
+          hardwareId: true,
+          isLocked: true,
+          lockReason: true,
+          paperRemaining: true,
+          paperRollCapacity: true,
+          disabledPackageIds: true,
+          printerStatus: true,
+          cameraStatus: true,
+          appVersion: true,
+          ipAddress: true,
+          lastHeartbeat: true,
+          partnerId: true,
+        },
+      });
+      if (found) {
+        kiosk = found;
+        if (heartbeatKioskCache.size >= 500) {
+          const oldestKey = heartbeatKioskCache.keys().next().value;
+          if (oldestKey !== undefined) heartbeatKioskCache.delete(oldestKey);
+        }
+        heartbeatKioskCache.set(cleanKey, {
+          kiosk: found,
+          expiresAt: nowMs + HEARTBEAT_READ_CACHE_TTL_MS,
+        });
+      }
+    }
+  }
+
+  if (!kiosk) {
+    if (invalidHeartbeatKeyCache.size >= 1000) {
+      const oldestKey = invalidHeartbeatKeyCache.keys().next().value;
+      if (oldestKey !== undefined) invalidHeartbeatKeyCache.delete(oldestKey);
+    }
+    invalidHeartbeatKeyCache.set(cleanKey, nowMs + INVALID_KEY_CACHE_TTL_MS);
+    return {
+      ok: false,
+      closeCode: 4001,
+      code: 'UNAUTHORIZED',
+      message: 'Kunci otentikasi booth tidak valid atau mesin belum terdaftar.',
+    };
+  }
+
+  const incomingHw = (incomingHardwareId || '').trim();
+  if (kiosk.hardwareId) {
+    if (!incomingHw || kiosk.hardwareId !== incomingHw) {
+      return {
+        ok: false,
+        closeCode: 4003,
+        code: 'HARDWARE_MISMATCH',
+        message: `Kunci lisensi ini sudah terikat pada perangkat fisik lain (ID: ${kiosk.hardwareId}).`,
+      };
+    }
+  } else if (incomingHw && typeof (prisma as any)?.kiosk?.update === 'function') {
+    try {
+      const bound = await prisma.kiosk.update({
+        where: { id: kiosk.id },
+        data: { hardwareId: incomingHw },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          location: true,
+          status: true,
+          hardwareId: true,
+          isLocked: true,
+          lockReason: true,
+          paperRemaining: true,
+          paperRollCapacity: true,
+          disabledPackageIds: true,
+          printerStatus: true,
+          cameraStatus: true,
+          appVersion: true,
+          ipAddress: true,
+          lastHeartbeat: true,
+          partnerId: true,
+        },
+      });
+      if (bound) {
+        kiosk = bound;
+        heartbeatKioskCache.set(cleanKey, {
+          kiosk: bound,
+          expiresAt: Date.now() + HEARTBEAT_READ_CACHE_TTL_MS,
+        });
+      }
+    } catch {
+      kiosk = { ...kiosk, hardwareId: incomingHw };
+    }
+  }
+
+  return { ok: true, kiosk };
 }
 
 registerBoothCacheInvalidator(invalidateKioskHeartbeatCache);
@@ -150,8 +300,28 @@ export class KioskService {
     return nowMs - ts <= KioskService.PRINT_COMMAND_TTL_MS;
   }
 
-  public static queuePrintCommand(kioskId: string, cmd: PendingPrintCommand): void {
-    if (!kioskId) return;
+  public static queuePrintCommand(
+    kioskId: string,
+    cmd: PendingPrintCommand
+  ): { deliveredRealtime: boolean; queuedOffline: boolean } {
+    if (!kioskId) return { deliveredRealtime: false, queuedOffline: false };
+
+    // Realtime-first: kirim langsung via WebSocket jika booth sedang terhubung (tanpa duplikasi di antrean heartbeat)
+    const push = realtimeHub.sendCommandToBooth(kioskId, {
+      id: cmd.id,
+      command: 'REPRINT',
+      payload: cmd as unknown as Record<string, unknown>,
+      requestedBy: cmd.requestedBy,
+      createdAt: cmd.createdAt,
+    });
+    if (push.deliveredRealtime) {
+      humanLogger.info(
+        'REMOTE_PRINT_WS',
+        `Perintah cetak terkirim realtime ke booth ${kioskId}: Sesi ${cmd.sessionId} (${cmd.copies} lembar)`
+      );
+      return { deliveredRealtime: true, queuedOffline: false };
+    }
+
     const nowMs = Date.now();
     if (KioskService.pendingPrintCommands.size >= KioskService.MAX_PRINT_QUEUE_KIOSKS) {
       for (const [key, list] of KioskService.pendingPrintCommands.entries()) {
@@ -177,6 +347,7 @@ export class KioskService {
     }
     KioskService.pendingPrintCommands.set(kioskId, existing);
     humanLogger.info('REMOTE_PRINT_QUEUE', `Perintah cetak didaftarkan untuk booth ${kioskId}: Sesi ${cmd.sessionId} (${cmd.copies} lembar)`);
+    return { deliveredRealtime: false, queuedOffline: true };
   }
 
   public static popPrintCommands(kioskId: string): PendingPrintCommand[] {
@@ -502,6 +673,17 @@ export class KioskService {
       invalidateOperatorAuthCache();
       TransactionEngineService.invalidateCache();
     }
+    realtimeHub.sendCommandToBooth(id, {
+      id: `cfg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      command: 'CONFIG_UPDATED',
+      payload: {
+        code: updated.code,
+        name: updated.name,
+        location: updated.location,
+        paperRollCapacity: updated.paperRollCapacity,
+      },
+      requestedBy: 'Owner',
+    });
     humanLogger.info('KIOSK', `Informasi booth [${updated.code}] berhasil diperbarui.`);
     return updated;
   }
@@ -549,6 +731,14 @@ export class KioskService {
     invalidateBoothAuthCache({ kioskId: id, apiKey: existing.apiKey });
     invalidateOperatorAuthCache();
     TransactionEngineService.invalidateCache();
+    realtimeHub.sendCommandToBooth(id, {
+      id: `revoke_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      command: 'LICENSE_REVOKED',
+      payload: { code: existing.code },
+      forceNow: true,
+      requestedBy: 'Owner',
+    });
+    realtimeHub.disconnectBooth(id, 4001, 'LICENSE_REVOKED');
 
     await logAuditEvent(this.prisma, {
       action: 'KIOSK_DELETED',
@@ -582,6 +772,14 @@ export class KioskService {
     });
 
     invalidateBoothAuthCache({ kioskId: id, apiKey: existing.apiKey });
+    realtimeHub.sendCommandToBooth(id, {
+      id: `keyrot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      command: 'KEY_ROTATED',
+      payload: { code: updated.code },
+      forceNow: true,
+      requestedBy: 'Owner',
+    });
+    realtimeHub.disconnectBooth(id, 4001, 'KEY_ROTATED');
     humanLogger.info('KIOSK', `API Key untuk booth [${updated.code}] berhasil dirotasi.`);
     return {
       id: updated.id,
@@ -593,7 +791,7 @@ export class KioskService {
   /**
    * Mengunci atau membuka mesin booth tertentu dari jarak jauh (Remote Lock)
    */
-  async toggleLock(id: string, isLocked: boolean, lockReason?: string) {
+  async toggleLock(id: string, isLocked: boolean, lockReason?: string, forceNow = false) {
     const existing = await this.prisma.kiosk.findUnique({ where: { id } });
     if (!existing) {
       throw new Error('Mesin booth tidak ditemukan.');
@@ -609,6 +807,15 @@ export class KioskService {
     });
 
     invalidateBoothAuthCache({ kioskId: id, apiKey: existing.apiKey });
+    const pushRes = realtimeHub.sendCommandToBooth(id, {
+      id: `lock_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      command: isLocked ? 'LOCK' : 'UNLOCK',
+      payload: isLocked
+        ? { isLocked: true, lockReason: updated.lockReason, forceNow: Boolean(forceNow) }
+        : { isLocked: false },
+      forceNow: Boolean(forceNow),
+      requestedBy: 'Owner',
+    });
     humanLogger.info(
       'KIOSK',
       `Booth [${updated.code}] ${isLocked ? 'DIKUNCI' : 'DIBUKA'}: ${updated.lockReason || 'Normal'}`
@@ -620,6 +827,7 @@ export class KioskService {
       isLocked: updated.isLocked,
       lockReason: updated.lockReason,
       status: updated.status,
+      deliveredRealtime: pushRes.deliveredRealtime,
     };
   }
 

@@ -9,7 +9,7 @@ import { humanLogger } from '../utils/humanLogger.js';
 import { getEnv } from '../config/env.js';
 import { hashPin } from '../utils/auth.util.js';
 import { AppError, ErrorCode } from '../types/common.types.js';
-import { queueRemoteCommand } from '../utils/remoteCommandQueue.util.js';
+import { dispatchRemoteCommand } from '../utils/remoteCommandQueue.util.js';
 import { registerFinancialCacheInvalidator } from './transactionEngine.service.js';
 
 const NETWORK_ANALYTICS_CACHE_TTL_MS = 45_000;
@@ -939,7 +939,7 @@ export class OwnerService {
       data: { status: 'ONLINE' },
     });
 
-    queueRemoteCommand(kioskId, {
+    const dispatch = dispatchRemoteCommand(kioskId, {
       id: `cmd_reset_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       type: 'RESET_SESSION',
       reason: 'Direset dari Admin Control Center',
@@ -955,6 +955,7 @@ export class OwnerService {
           kioskCode: kiosk.code,
           kioskName: kiosk.name,
           cancelledCount: activeSessions.length,
+          deliveredRealtime: dispatch.deliveredRealtime,
           timestamp: new Date().toISOString(),
         },
       },
@@ -965,6 +966,7 @@ export class OwnerService {
     return {
       success: true,
       cancelledSessionsCount: activeSessions.length,
+      deliveredRealtime: dispatch.deliveredRealtime,
       message: `Booth ${kiosk.name} berhasil direset.`,
     };
   }

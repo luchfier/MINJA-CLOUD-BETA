@@ -14,8 +14,9 @@ import { getEnv } from '../config/env.js';
 import { persistBrandingFile, cleanupOldBrandingFile, sanitizeJsonPayload } from './settings.service.js';
 import { TransactionEngineService } from './transactionEngine.service.js';
 import { invalidateKioskHeartbeatCache } from './kiosk.service.js';
-import { withNewPaperEpoch } from '../utils/kioskConfig.util.js';
-import { queueRemoteCommand } from '../utils/remoteCommandQueue.util.js';
+import { extractPaperEpoch, withNewPaperEpoch } from '../utils/kioskConfig.util.js';
+import { dispatchRemoteCommand } from '../utils/remoteCommandQueue.util.js';
+import { realtimeHub } from './realtimeHub.service.js';
 import { logAuditEvent } from './audit.service.js';
 import {
   invalidateBoothAuthCache,
@@ -1363,6 +1364,18 @@ export class PartnerService {
     if (Object.keys(updateData).length > 0) {
       invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
       invalidateKioskHeartbeatCache({ kioskId, apiKey: kiosk.apiKey });
+      if (input.paperRemaining !== undefined) {
+        realtimeHub.sendCommandToBooth(kioskId, {
+          id: `refill_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          command: 'REFILL_PAPER',
+          payload: {
+            paperRemaining: updated.paperRemaining,
+            paperEpoch: extractPaperEpoch(updated.disabledPackageIds) || undefined,
+            paperRollCapacity: updated.paperRollCapacity,
+          },
+          requestedBy: 'Mitra',
+        });
+      }
     }
 
     const isTrackingEnabled = Array.isArray(updated.disabledPackageIds) &&
@@ -1437,6 +1450,17 @@ export class PartnerService {
     if (kiosk.apiKey) {
       invalidateBoothAuthCache({ apiKey: kiosk.apiKey, kioskId: kiosk.id });
     }
+    realtimeHub.sendCommandToBooth(kioskId, {
+      id: `cfg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      command: 'CONFIG_UPDATED',
+      payload: {
+        code: updated.code,
+        name: updated.name,
+        location: updated.location,
+        paperRollCapacity: updated.paperRollCapacity,
+      },
+      requestedBy: partnerId ? 'Mitra' : 'Owner',
+    });
 
     return updated;
   }
@@ -2383,7 +2407,7 @@ export class PartnerService {
       },
     });
 
-    queueRemoteCommand(kioskId, {
+    const dispatch = dispatchRemoteCommand(kioskId, {
       id: `cmd_reset_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       type: 'RESET_SESSION',
       reason: 'Direset dari jarak jauh oleh Mitra',
@@ -2397,6 +2421,7 @@ export class PartnerService {
       success: true,
       kioskId: updated.id,
       code: updated.code,
+      deliveredRealtime: dispatch.deliveredRealtime,
       message: `Booth [${updated.code}] berhasil direset ke mode standby.`,
     };
   }
@@ -2500,7 +2525,7 @@ export class PartnerService {
         },
       });
 
-      queueRemoteCommand(kiosk.id, {
+      const dispatch = dispatchRemoteCommand(kiosk.id, {
         id: `cmd_bypass_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         type: 'BYPASS_PAYMENT',
         reason: 'Bypass pembayaran jarak jauh oleh Mitra (Mode Test)',
@@ -2517,6 +2542,7 @@ export class PartnerService {
           kioskCode: kiosk.code,
           mode: 'SESSION_BYPASS',
           sessionId: activeSession.id,
+          deliveredRealtime: dispatch.deliveredRealtime,
         },
       });
       TransactionEngineService.invalidateCache();
@@ -2527,6 +2553,7 @@ export class PartnerService {
         success: true,
         mode: 'SESSION_BYPASS',
         sessionCode: activeSession.id.slice(-6).toUpperCase(),
+        deliveredRealtime: dispatch.deliveredRealtime,
         message: `Sesi aktif di booth [${kiosk.code}] berhasil diloloskan langsung ke kamera! (Mode Test: Rp 0, tidak masuk catatan pemasukan).`,
       };
     }
@@ -2571,7 +2598,7 @@ export class PartnerService {
   /**
    * Partner: Mengunci / Membuka booth (Maintenance Mode)
    */
-  async remoteLockKiosk(partnerId: string, kioskId: string, isLocked: boolean, reason?: string) {
+  async remoteLockKiosk(partnerId: string, kioskId: string, isLocked: boolean, reason?: string, forceNow = false) {
     const kiosk = await this.prisma.kiosk.findFirst({
       where: { id: kioskId, partnerId },
     });
@@ -2588,6 +2615,15 @@ export class PartnerService {
     });
 
     invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
+    const pushRes = realtimeHub.sendCommandToBooth(kioskId, {
+      id: `lock_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      command: isLocked ? 'LOCK' : 'UNLOCK',
+      payload: isLocked
+        ? { isLocked: true, lockReason: updated.lockReason, forceNow: Boolean(forceNow) }
+        : { isLocked: false },
+      forceNow: Boolean(forceNow),
+      requestedBy: 'Mitra',
+    });
     humanLogger.info('KIOSK', `Mitra ${isLocked ? 'MENGUNCI' : 'MEMBUKA'} booth [${updated.code}]`);
 
     return {
@@ -2597,6 +2633,7 @@ export class PartnerService {
       isLocked: updated.isLocked,
       lockReason: updated.lockReason,
       status: updated.status,
+      deliveredRealtime: pushRes.deliveredRealtime,
     };
   }
 }

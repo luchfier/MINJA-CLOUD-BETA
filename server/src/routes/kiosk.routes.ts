@@ -31,6 +31,7 @@ const updateKioskSchema = z.object({
 const lockKioskSchema = z.object({
   enabled: z.boolean(),
   reason: z.string().optional(),
+  forceNow: z.boolean().optional(),
 });
 
 const heartbeatSchema = z.object({
@@ -116,7 +117,7 @@ export async function kioskRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply) => {
       const params = request.params as { id: string };
       const body = lockKioskSchema.parse(request.body);
-      const result = await kioskService.toggleLock(params.id, body.enabled, body.reason);
+      const result = await kioskService.toggleLock(params.id, body.enabled, body.reason, body.forceNow);
       sendSuccess(reply, result);
     }
   );

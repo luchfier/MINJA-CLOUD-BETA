@@ -1,6 +1,9 @@
 // src/utils/remoteCommandQueue.util.ts
 // Antrean perintah kontrol jarak jauh per booth (Remote Reset & Remote Bypass) via Heartbeat
 // Dilengkapi TTL 15 menit & batas maksimum agar perintah basi tidak dieksekusi saat booth lama offline dan tidak membocorkan RAM.
+// Mendukung pengiriman instan realtime-first via WebSocket Hub dengan fallback otomatis ke antrean RAM heartbeat.
+
+import { realtimeHub } from '../services/realtimeHub.service.js';
 
 export type RemoteCommandType = 'RESET_SESSION' | 'BYPASS_PAYMENT';
 
@@ -65,4 +68,34 @@ export function popRemoteCommands(kioskId: string): PendingRemoteCommand[] {
 export function clearRemoteCommands(kioskId: string): void {
   if (!kioskId) return;
   pendingRemoteCommands.delete(kioskId);
+}
+
+/**
+ * Mengirim perintah jarak jauh secara realtime-first via WebSocket Hub.
+ * Jika booth sedang terhubung WS -> kirim instan (0 polling delay, tidak masuk antrean heartbeat).
+ * Jika booth sedang offline / belum terhubung WS -> fallback ke antrean RAM heartbeat (TTL 15 menit).
+ */
+export function dispatchRemoteCommand(
+  kioskId: string,
+  cmd: PendingRemoteCommand
+): { deliveredRealtime: boolean; queuedOffline: boolean } {
+  if (!kioskId) return { deliveredRealtime: false, queuedOffline: false };
+  const push = realtimeHub.sendCommandToBooth(kioskId, {
+    id: cmd.id,
+    command: cmd.type,
+    payload: {
+      id: cmd.id,
+      type: cmd.type,
+      reason: cmd.reason,
+      requestedBy: cmd.requestedBy,
+      createdAt: cmd.createdAt,
+    },
+    requestedBy: cmd.requestedBy,
+    createdAt: cmd.createdAt,
+  });
+  if (push.deliveredRealtime) {
+    return { deliveredRealtime: true, queuedOffline: false };
+  }
+  queueRemoteCommand(kioskId, cmd);
+  return { deliveredRealtime: false, queuedOffline: true };
 }

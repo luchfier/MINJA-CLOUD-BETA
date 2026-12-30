@@ -14,7 +14,8 @@ import { logAuditEvent } from './audit.service.js';
 import { invalidateBoothAuthCache } from '../middleware/auth.middleware.js';
 import { calculateWibDateRange } from '../utils/date.util.js';
 import { humanLogger } from '../utils/humanLogger.js';
-import { withNewPaperEpoch } from '../utils/kioskConfig.util.js';
+import { extractPaperEpoch, withNewPaperEpoch } from '../utils/kioskConfig.util.js';
+import { realtimeHub } from './realtimeHub.service.js';
 import { formatSessionCode } from '../utils/session.util.js';
 import { getEnv } from '../config/env.js';
 
@@ -694,6 +695,16 @@ export class OperatorService {
 
     // Bersihkan cache heartbeat & auth booth secara instan agar paperEpoch & sisa kertas baru langsung tersinkron ke PC booth
     invalidateBoothAuthCache({ kioskId: targetKioskId });
+    realtimeHub.sendCommandToBooth(targetKioskId, {
+      id: `refill_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      command: 'REFILL_PAPER',
+      payload: {
+        paperRemaining: updated.paperRemaining,
+        paperEpoch: extractPaperEpoch(updated.disabledPackageIds) || undefined,
+        paperRollCapacity: updated.paperRollCapacity,
+      },
+      requestedBy: operator.name,
+    });
 
     humanLogger.info('PRINTER', `Kasir ${operator.name} memperbarui sisa kertas [${updated.code}] menjadi ${updated.paperRemaining} lembar.`);
 
@@ -990,9 +1001,10 @@ export class OperatorService {
     const rawPhotoToPrint = (session as any).photos?.[0]?.storageUrl || undefined;
     const photoToPrint = (await this.resolveSignedMediaUrl(rawPhotoToPrint)) || undefined;
 
-    // Daftarkan ke Remote Print Queue agar komputer booth fisik mengeksekusi via Heartbeat
+    // Realtime-first: kirim langsung via WS jika booth online, atau fallback ke antrean Heartbeat RAM
+    let deliveredRealtime = false;
     if (kioskToDecrement) {
-      KioskService.queuePrintCommand(kioskToDecrement, {
+      const dispatch = KioskService.queuePrintCommand(kioskToDecrement, {
         id: `reprint_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         sessionId,
         copies: finalCopies,
@@ -1001,7 +1013,11 @@ export class OperatorService {
         layoutImageUrl: photoToPrint,
         createdAt: new Date().toISOString(),
       });
-      humanLogger.success('REPRINT', `Perintah cetak ulang sesi ${sessionId} (${finalCopies} lembar) berhasil didaftarkan ke antrean booth [${kioskToDecrement}].`);
+      deliveredRealtime = Boolean(dispatch?.deliveredRealtime);
+      humanLogger.success(
+        'REPRINT',
+        `Perintah cetak ulang sesi ${sessionId} (${finalCopies} lembar) ${deliveredRealtime ? 'terkirim instan via WS ke' : 'berhasil didaftarkan ke antrean'} booth [${kioskToDecrement}].`
+      );
     }
 
     await logAuditEvent(this.prisma, {
@@ -1015,13 +1031,17 @@ export class OperatorService {
         kioskId: kioskToDecrement || null,
         copies: finalCopies,
         reason: finalReason,
+        deliveredRealtime,
       },
     });
 
     const result = {
       jobId: `remote_reprint_${sessionId}_${Date.now()}`,
-      status: 'queued',
-      message: `Perintah cetak ulang sesi ${sessionId} (${finalCopies} lembar) berhasil didaftarkan ke antrean booth.`,
+      status: deliveredRealtime ? 'sent' : 'queued',
+      deliveredRealtime,
+      message: deliveredRealtime
+        ? `Perintah cetak ulang sesi ${sessionId} (${finalCopies} lembar) langsung dikirim ke booth.`
+        : `Perintah cetak ulang sesi ${sessionId} (${finalCopies} lembar) berhasil didaftarkan ke antrean booth.`,
     };
 
     // Kurangi estimasi sisa kertas booth jika berhasil dan jika pelacakan kertas diaktifkan (cegah nilai negatif)
