@@ -630,6 +630,9 @@ export class RealtimeHubService {
           kioskId,
           requestId: pending.clientRequestId,
           entries: Array.isArray(msg.entries) ? msg.entries : [],
+          totalMatched: typeof msg.totalMatched === 'number' ? msg.totalMatched : undefined,
+          truncated: typeof msg.truncated === 'boolean' ? msg.truncated : undefined,
+          totalBytes: typeof msg.totalBytes === 'number' ? msg.totalBytes : undefined,
           error: trimStr(msg.error, 200) ?? undefined,
         });
         return;
