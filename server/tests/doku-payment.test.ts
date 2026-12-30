@@ -8,8 +8,11 @@ import { reloadEnv } from '../src/config/env.js';
 import { globalErrorHandler } from '../src/middleware/error.middleware.js';
 import {
   DokuService,
+  computeCheckoutDigest,
+  formatCheckoutUtcTimestamp,
   formatSnapAmount,
   formatSnapWibTimestamp,
+  signCheckoutRequest,
   signSnapAsymmetric,
   signSnapSymmetric,
 } from '../src/services/doku.service.js';
@@ -31,6 +34,8 @@ const ENV_KEYS = [
   'JWT_SECRET',
   'BOOTH_API_KEY',
   'NODE_ENV',
+  'DOKU_MODE',
+  'DOKU_CHECKOUT_METHODS',
   'DOKU_CLIENT_ID',
   'DOKU_SECRET_KEY',
   'DOKU_PRIVATE_KEY',
@@ -378,6 +383,324 @@ describe('DOKU SNAP BI Direct QRIS Service & Routes (Isolated)', () => {
       responseCode: '2005600',
       responseMessage: 'Successful',
     });
+
+    await app.close();
+  });
+});
+
+describe('DOKU Checkout API Mode — Tanpa Merchant ID / Tanpa ASPI SNAP BI (Isolated)', () => {
+  const savedCheckoutEnv: Record<string, string | undefined> = {};
+
+  beforeAll(() => {
+    for (const k of ENV_KEYS) {
+      savedCheckoutEnv[k] = process.env[k];
+    }
+    process.env['DATABASE_URL'] = 'postgresql://postgres:postgres@localhost:5432/minja_test_mock';
+    process.env['JWT_SECRET'] = 'test-secret-key-that-is-at-least-32-chars-long';
+    process.env['BOOTH_API_KEY'] = 'test-booth-key';
+    process.env['NODE_ENV'] = 'test';
+    process.env['DOKU_MODE'] = 'auto';
+    process.env['DOKU_CHECKOUT_METHODS'] = 'QRIS';
+    process.env['DOKU_CLIENT_ID'] = TEST_CLIENT_ID;
+    process.env['DOKU_SECRET_KEY'] = TEST_SECRET_KEY;
+    // Sengaja KOSONGKAN Merchant ID & RSA Private Key untuk membuktikan Checkout jalan tanpa SNAP BI
+    process.env['DOKU_MERCHANT_ID'] = '';
+    process.env['DOKU_PRIVATE_KEY'] = '';
+    process.env['DOKU_PRIVATE_KEY_PATH'] = '';
+    process.env['DOKU_IS_PRODUCTION'] = 'false';
+    reloadEnv();
+  });
+
+  beforeEach(() => {
+    DokuService.clearCachesForTesting();
+  });
+
+  afterAll(() => {
+    DokuService.clearCachesForTesting();
+    for (const k of ENV_KEYS) {
+      if (savedCheckoutEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedCheckoutEnv[k];
+    }
+    reloadEnv();
+  });
+
+  it('auto-selects checkout mode when Merchant ID & RSA Key are empty and computes spec-exact HMACSHA256 signatures', () => {
+    const svc = new DokuService();
+    const cfg = svc.getConfigStatus();
+    expect(cfg.mode).toBe('checkout');
+    expect(cfg.configured).toBe(true);
+    expect(cfg.missingFields).toEqual([]);
+    expect(cfg.checkoutMethods).toEqual(['QRIS']);
+    expect(cfg.webhookUrl).toContain('/api/payments/doku/checkout-webhook');
+
+    const body = JSON.stringify({ order: { amount: 35000 } });
+    const digest = computeCheckoutDigest(body);
+    const ts = '2026-12-30T16:40:00Z';
+    const postSig = signCheckoutRequest({
+      clientId: TEST_CLIENT_ID,
+      requestId: 'req-123',
+      requestTimestamp: ts,
+      requestTarget: '/checkout/v1/payment',
+      body,
+      secretKey: TEST_SECRET_KEY,
+    });
+    const expectedPost =
+      'HMACSHA256=' +
+      crypto
+        .createHmac('sha256', TEST_SECRET_KEY)
+        .update(
+          `Client-Id:${TEST_CLIENT_ID}\nRequest-Id:req-123\nRequest-Timestamp:${ts}\nRequest-Target:/checkout/v1/payment\nDigest:${digest}`,
+          'utf8'
+        )
+        .digest('base64');
+    expect(postSig).toBe(expectedPost);
+
+    const getSig = signCheckoutRequest({
+      clientId: TEST_CLIENT_ID,
+      requestId: 'req-456',
+      requestTimestamp: ts,
+      requestTarget: '/orders/v1/status/INV-001',
+      secretKey: TEST_SECRET_KEY,
+    });
+    const expectedGet =
+      'HMACSHA256=' +
+      crypto
+        .createHmac('sha256', TEST_SECRET_KEY)
+        .update(
+          `Client-Id:${TEST_CLIENT_ID}\nRequest-Id:req-456\nRequest-Timestamp:${ts}\nRequest-Target:/orders/v1/status/INV-001`,
+          'utf8'
+        )
+        .digest('base64');
+    expect(getSig).toBe(expectedGet);
+  });
+
+  it('creates dynamic QRIS Checkout URL, verifies live testConnection (404=OK, 401=FAIL), & polls /orders/v1/status', async () => {
+    let checkoutCalls = 0;
+    let statusCalls = 0;
+
+    const mockFetch: typeof fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.includes('/checkout/v1/payment')) {
+        checkoutCalls++;
+        expect(init?.headers?.['Client-Id']).toBe(TEST_CLIENT_ID);
+        expect(String(init?.headers?.Signature || '')).toMatch(/^HMACSHA256=/);
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        expect(parsed.order.amount).toBe(35000);
+        expect(parsed.payment.payment_method_types).toEqual(['QRIS']);
+        return new Response(
+          JSON.stringify({
+            response: {
+              order: { amount: 35000, invoice_number: parsed.order.invoice_number },
+              payment: {
+                url: 'https://sandbox.doku.com/checkout/link/MOCK-QRIS-TOKEN-001',
+                token_id: 'MOCK-QRIS-TOKEN-001',
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/orders/v1/status/MINJA-PING-')) {
+        return new Response(JSON.stringify({ error: { message: 'Order not found' } }), { status: 404 });
+      }
+
+      if (url.includes('/orders/v1/status/MJA-CHK-001')) {
+        statusCalls++;
+        return new Response(
+          JSON.stringify({
+            order: { invoice_number: 'MJA-CHK-001', amount: 35000, currency: 'IDR' },
+            transaction: { status: 'SUCCESS', date: formatCheckoutUtcTimestamp(), original_request_id: 'REQ-OK-1' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      throw new Error(`Unexpected Checkout URL: ${url}`);
+    }) as any;
+
+    const svc = new DokuService(undefined, mockFetch);
+
+    // 1. testConnection -> 404 berarti Client-Id + Secret-Key HMAC terverifikasi sah
+    const pingRes = await svc.testConnection();
+    expect(pingRes.success).toBe(true);
+    expect(pingRes.mode).toBe('checkout');
+
+    // 1b. testConnection -> 401 berarti kredensial ditolak
+    const badSvc = new DokuService(undefined, (async () => new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 })) as any);
+    const badPing = await badSvc.testConnection();
+    expect(badPing.success).toBe(false);
+
+    // 2. createQrisCharge otomatis memanggil /checkout/v1/payment
+    const charge = await svc.createQrisCharge({
+      orderId: 'MJA-CHK-001',
+      grossAmount: 35000,
+      itemName: 'Paket Studio 2 Lembar',
+      validitySeconds: 180,
+    });
+    expect(charge.success).toBe(true);
+    expect(charge.mode).toBe('checkout');
+    expect(charge.paymentUrl).toBe('https://sandbox.doku.com/checkout/link/MOCK-QRIS-TOKEN-001');
+    expect(checkoutCalls).toBe(1);
+
+    // 3. Polling cepat (<6s) -> langsung dari RAM
+    const fastPoll = await svc.getOrderStatus('MJA-CHK-001');
+    expect(fastPoll.status).toBe('pending');
+    expect(fastPoll.source).toBe('ram_cache');
+    expect(statusCalls).toBe(0);
+
+    // 4. Setelah >6 detik -> fallback GET /orders/v1/status/MJA-CHK-001 -> settlement
+    const cached = DokuService.getCachedOrder('MJA-CHK-001')!;
+    cached.createdAtMs = Date.now() - 8000;
+    const fbPoll = await svc.getOrderStatus('MJA-CHK-001');
+    expect(statusCalls).toBe(1);
+    expect(fbPoll.status).toBe('settlement');
+    expect(fbPoll.source).toBe('doku_query');
+  });
+
+  it('validates /api/payments/doku/checkout-webhook signatures, guards amount spoofing, and settles idempotently', async () => {
+    const mockFetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          response: {
+            payment: {
+              url: 'https://sandbox.doku.com/checkout/link/MOCK-WH-1',
+              token_id: 'TOK-WH-1',
+            },
+          },
+        }),
+        { status: 200 }
+      )) as any;
+
+    const svc = new DokuService(undefined, mockFetch);
+    await svc.createQrisCharge({ orderId: 'MJA-CHK-WH-01', grossAmount: 45000 });
+
+    const app = Fastify();
+    app.setErrorHandler(globalErrorHandler);
+    app.decorate('prisma', {
+      kiosk: {
+        findUnique: async ({ where }: any) =>
+          where.apiKey === 'booth-key-valid'
+            ? { id: 'k1', code: 'MJA-01', name: 'Booth 1', isLocked: false }
+            : null,
+        findFirst: async () => null,
+      },
+      payment: {
+        findUnique: async () => null,
+        update: async () => ({}),
+      },
+    } as any);
+    await app.register(paymentRoutes);
+
+    const endpointPath = '/api/payments/doku/checkout-webhook';
+    const ts = formatCheckoutUtcTimestamp();
+    const validBody = {
+      order: { invoice_number: 'MJA-CHK-WH-01', amount: 45000, currency: 'IDR' },
+      transaction: { status: 'SUCCESS', date: ts, original_request_id: 'REQ-WH-99' },
+      service: { id: 'QRIS' },
+    };
+    const rawValid = JSON.stringify(validBody);
+
+    // 1. Tolak signature palsu (401)
+    const badSigRes = await app.inject({
+      method: 'POST',
+      url: endpointPath,
+      headers: {
+        'content-type': 'application/json',
+        'client-id': TEST_CLIENT_ID,
+        'request-id': 'wh-bad-1',
+        'request-timestamp': ts,
+        signature: 'HMACSHA256=forged_invalid_sig',
+      },
+      payload: rawValid,
+    });
+    expect(badSigRes.statusCode).toBe(401);
+
+    // 2. Tolak amount spoofing (400)
+    const spoofBody = { ...validBody, order: { ...validBody.order, amount: 1000 } };
+    const rawSpoof = JSON.stringify(spoofBody);
+    const spoofSig = signCheckoutRequest({
+      clientId: TEST_CLIENT_ID,
+      requestId: 'wh-spoof-1',
+      requestTimestamp: ts,
+      requestTarget: endpointPath,
+      body: rawSpoof,
+      secretKey: TEST_SECRET_KEY,
+    });
+    const spoofRes = await app.inject({
+      method: 'POST',
+      url: endpointPath,
+      headers: {
+        'content-type': 'application/json',
+        'client-id': TEST_CLIENT_ID,
+        'request-id': 'wh-spoof-1',
+        'request-timestamp': ts,
+        signature: spoofSig,
+      },
+      payload: rawSpoof,
+    });
+    expect(spoofRes.statusCode).toBe(400);
+
+    // 3. Terima webhook sah -> HTTP 200 OK & status berubah jadi settlement
+    const okSig = signCheckoutRequest({
+      clientId: TEST_CLIENT_ID,
+      requestId: 'wh-ok-1',
+      requestTimestamp: ts,
+      requestTarget: endpointPath,
+      body: rawValid,
+      secretKey: TEST_SECRET_KEY,
+    });
+    const okRes = await app.inject({
+      method: 'POST',
+      url: endpointPath,
+      headers: {
+        'content-type': 'application/json',
+        'client-id': TEST_CLIENT_ID,
+        'request-id': 'wh-ok-1',
+        'request-timestamp': ts,
+        signature: okSig,
+      },
+      payload: rawValid,
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(DokuService.getCachedOrder('MJA-CHK-WH-01')?.status).toBe('settlement');
+
+    // 4. Anti-downgrade: webhook EXPIRED susulan tidak boleh menurunkan settlement
+    const lateExpire = { ...validBody, transaction: { status: 'EXPIRED', date: ts } };
+    const rawLate = JSON.stringify(lateExpire);
+    const lateSig = signCheckoutRequest({
+      clientId: TEST_CLIENT_ID,
+      requestId: 'wh-late-1',
+      requestTimestamp: ts,
+      requestTarget: endpointPath,
+      body: rawLate,
+      secretKey: TEST_SECRET_KEY,
+    });
+    const lateRes = await app.inject({
+      method: 'POST',
+      url: endpointPath,
+      headers: {
+        'content-type': 'application/json',
+        'client-id': TEST_CLIENT_ID,
+        'request-id': 'wh-late-1',
+        'request-timestamp': ts,
+        signature: lateSig,
+      },
+      payload: rawLate,
+    });
+    expect(lateRes.statusCode).toBe(200);
+    expect(DokuService.getCachedOrder('MJA-CHK-WH-01')?.status).toBe('settlement');
+
+    // 5. Health endpoint melaporkan mode 'checkout'
+    const healthRes = await app.inject({
+      method: 'GET',
+      url: '/api/payments/doku/health',
+      headers: { 'x-booth-key': 'booth-key-valid' },
+    });
+    expect(healthRes.statusCode).toBe(200);
+    const hJson = JSON.parse(healthRes.body);
+    expect(hJson.data.mode).toBe('checkout');
+    expect(hJson.data.configured).toBe(true);
 
     await app.close();
   });

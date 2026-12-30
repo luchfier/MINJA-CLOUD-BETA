@@ -1645,6 +1645,9 @@ export class CloudApi {
   ): Promise<
     ApiResponse<{
       configured: boolean;
+      mode?: 'checkout' | 'snap';
+      configuredModeSetting?: 'auto' | 'checkout' | 'snap';
+      checkoutMethods?: string[];
       isProduction: boolean;
       environment: 'production' | 'sandbox';
       baseUrl: string;
@@ -1654,6 +1657,8 @@ export class CloudApi {
       hasMerchantId: boolean;
       terminalId: string;
       webhookUrl: string;
+      checkoutWebhookUrl?: string;
+      snapWebhookUrl?: string;
       missingFields: string[];
     }>
   > {

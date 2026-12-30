@@ -1,9 +1,9 @@
 // minja-cloud/server/src/services/doku.service.ts
-// Engine Pembayaran QRIS Terpusat — DOKU SNAP BI Direct API
-// - B2B OAuth Token dengan Asymmetric Signature (SHA256withRSA) + RAM Token Cache
-// - Generate QRIS MPM (/snap-adapter/b2b/v1.0/qr/qr-mpm-generate) -> raw EMVCo qrContent
+// Engine Pembayaran QRIS Terpusat — DOKU Dual Mode (Checkout API & SNAP BI Direct API)
+// - Mode "checkout": POST /checkout/v1/payment (HMAC-SHA256, hanya Client-Id + Secret-Key, tanpa Merchant ID/SNAP BI)
+//   + Webhook HTTP Notification + Auto-Fallback GET /orders/v1/status/:invoiceNumber
+// - Mode "snap": B2B OAuth Token (RSA-SHA256) + /snap-adapter/b2b/v1.0/qr/qr-mpm-generate -> raw EMVCo qrContent
 // - Hybrid Status Tracking: Webhook Instan + In-Memory RAM Cache (0 egress Supabase saat polling)
-//   + Throttled Auto-Fallback Query (/snap-adapter/b2b/v1.0/qr/qr-mpm-query)
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -21,9 +21,13 @@ const MAX_NEGATIVE_CACHE_SIZE = 2000;
 let hasWarnedSandboxInProd = false;
 
 export type NormalizedPaymentStatus = 'pending' | 'settlement' | 'expire' | 'cancel';
+export type DokuIntegrationMode = 'checkout' | 'snap';
 
 export interface DokuConfigStatus {
   configured: boolean;
+  mode: DokuIntegrationMode;
+  configuredModeSetting: 'auto' | 'checkout' | 'snap';
+  checkoutMethods: string[];
   isProduction: boolean;
   environment: 'production' | 'sandbox';
   baseUrl: string;
@@ -33,6 +37,8 @@ export interface DokuConfigStatus {
   hasMerchantId: boolean;
   terminalId: string;
   webhookUrl: string;
+  checkoutWebhookUrl: string;
+  snapWebhookUrl: string;
   missingFields: string[];
 }
 
@@ -49,8 +55,10 @@ export interface CreateDokuQrisParams {
 export interface CreateDokuQrisResult {
   success: boolean;
   orderId: string;
+  mode?: DokuIntegrationMode;
   referenceNo?: string;
   qrString?: string;
+  paymentUrl?: string;
   expiryTime?: string;
   isProduction: boolean;
   error?: string;
@@ -78,11 +86,13 @@ export interface DokuWebhookResult {
 
 interface CachedDokuOrder {
   orderId: string;
+  mode?: DokuIntegrationMode;
   referenceNo?: string;
   sessionId?: string;
   kioskId?: string;
   grossAmount: number;
   qrString: string;
+  paymentUrl?: string;
   status: NormalizedPaymentStatus;
   expiryTimeMs: number;
   settlementTime?: string;
@@ -172,6 +182,58 @@ export function mapSnapTransactionStatus(code?: string | null): NormalizedPaymen
   return 'pending';
 }
 
+/**
+ * Format timestamp ISO-8601 UTC standar DOKU Checkout API: YYYY-MM-DDTHH:mm:ssZ
+ */
+export function formatCheckoutUtcTimestamp(date: Date = new Date()): string {
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/**
+ * Menghitung Digest Base64(SHA-256(body)) sesuai spesifikasi DOKU Checkout Non-SNAP
+ */
+export function computeCheckoutDigest(body: string): string {
+  return crypto.createHash('sha256').update(body, 'utf8').digest('base64');
+}
+
+/**
+ * Menghasilkan header Signature DOKU Checkout API (`HMACSHA256=...`):
+ * - Untuk POST (dengan body): menyertakan baris `Digest:<Base64(SHA256(body))>`
+ * - Untuk GET (tanpa body): TANPA baris `Digest:`
+ */
+export function signCheckoutRequest(params: {
+  clientId: string;
+  requestId: string;
+  requestTimestamp: string;
+  requestTarget: string;
+  body?: string;
+  secretKey: string;
+}): string {
+  const lines = [
+    `Client-Id:${params.clientId}`,
+    `Request-Id:${params.requestId}`,
+    `Request-Timestamp:${params.requestTimestamp}`,
+    `Request-Target:${params.requestTarget}`,
+  ];
+  if (params.body !== undefined) {
+    lines.push(`Digest:${computeCheckoutDigest(params.body)}`);
+  }
+  const componentSignature = lines.join('\n');
+  const hmac = crypto
+    .createHmac('sha256', params.secretKey)
+    .update(componentSignature, 'utf8')
+    .digest('base64');
+  return `HMACSHA256=${hmac}`;
+}
+
+export function mapCheckoutTransactionStatus(status?: string | null): NormalizedPaymentStatus {
+  const clean = String(status || '').trim().toUpperCase();
+  if (clean === 'SUCCESS' || clean === 'SETTLEMENT' || clean === 'PAID') return 'settlement';
+  if (clean === 'EXPIRED' || clean === 'EXPIRE') return 'expire';
+  if (clean === 'FAILED' || clean === 'CANCELLED' || clean === 'CANCELED' || clean === 'VOID') return 'cancel';
+  return 'pending';
+}
+
 // Cache bersama tingkat proses agar seluruh instance Fastify/route berbagi RAM cache yang sama
 const orderStatusCache = new Map<string, CachedDokuOrder>();
 const unknownOrderNegativeCache = new Map<string, number>();
@@ -242,23 +304,53 @@ export class DokuService {
     return null;
   }
 
+  private parseCheckoutMethods(raw?: string): string[] {
+    const cleaned = String(raw || 'QRIS')
+      .split(',')
+      .map((item) => item.trim().toUpperCase())
+      .filter((item) => /^[A-Z0-9_]{2,40}$/.test(item));
+    return cleaned.length > 0 ? Array.from(new Set(cleaned)) : ['QRIS'];
+  }
+
   public getConfigStatus(): DokuConfigStatus {
     const env = getEnv();
+    const configuredModeSetting = env.DOKU_MODE || 'auto';
     const hasClientId = Boolean((env.DOKU_CLIENT_ID || '').trim());
     const hasSecretKey = Boolean((env.DOKU_SECRET_KEY || '').trim());
     const hasPrivateKey = Boolean(this.resolvePrivateKeyPem());
     const hasMerchantId = Boolean((env.DOKU_MERCHANT_ID || '').trim());
     const terminalId = (env.DOKU_TERMINAL_ID || 'MJA01').trim() || 'MJA01';
     const webhookBase = (env.DOKU_WEBHOOK_BASE_URL || 'https://rich.minja.my.id').trim().replace(/\/+$/, '');
+    const checkoutMethods = this.parseCheckoutMethods(env.DOKU_CHECKOUT_METHODS);
+
+    // Resolusi mode aktif:
+    // - 'checkout' / 'snap' mengikuti pengaturan eksplisit di .env
+    // - 'auto' memilih 'snap' hanya bila Merchant ID & RSA Private Key lengkap, selain itu otomatis 'checkout'
+    const mode: DokuIntegrationMode =
+      configuredModeSetting === 'checkout'
+        ? 'checkout'
+        : configuredModeSetting === 'snap'
+          ? 'snap'
+          : hasMerchantId && hasPrivateKey
+            ? 'snap'
+            : 'checkout';
 
     const missingFields: string[] = [];
     if (!hasClientId) missingFields.push('DOKU_CLIENT_ID');
     if (!hasSecretKey) missingFields.push('DOKU_SECRET_KEY');
-    if (!hasPrivateKey) missingFields.push('DOKU_PRIVATE_KEY / DOKU_PRIVATE_KEY_PATH');
-    if (!hasMerchantId) missingFields.push('DOKU_MERCHANT_ID');
+    if (mode === 'snap') {
+      if (!hasPrivateKey) missingFields.push('DOKU_PRIVATE_KEY / DOKU_PRIVATE_KEY_PATH');
+      if (!hasMerchantId) missingFields.push('DOKU_MERCHANT_ID');
+    }
+
+    const checkoutWebhookUrl = `${webhookBase}/api/payments/doku/checkout-webhook`;
+    const snapWebhookUrl = `${webhookBase}/api/payments/doku/webhook`;
 
     return {
       configured: missingFields.length === 0,
+      mode,
+      configuredModeSetting,
+      checkoutMethods,
       isProduction: Boolean(env.DOKU_IS_PRODUCTION),
       environment: env.DOKU_IS_PRODUCTION ? 'production' : 'sandbox',
       baseUrl: this.getBaseUrl(),
@@ -267,7 +359,9 @@ export class DokuService {
       hasPrivateKey,
       hasMerchantId,
       terminalId,
-      webhookUrl: `${webhookBase}/api/payments/doku/webhook`,
+      webhookUrl: mode === 'checkout' ? checkoutWebhookUrl : snapWebhookUrl,
+      checkoutWebhookUrl,
+      snapWebhookUrl,
       missingFields,
     };
   }
@@ -414,11 +508,14 @@ export class DokuService {
   }
 
   /**
-   * Uji koneksi live ke DOKU SNAP BI (memaksa handshake RSA B2B Access Token baru)
+   * Uji koneksi live ke DOKU:
+   * - Mode "checkout": verifikasi HMAC-SHA256 via GET /orders/v1/status/MINJA-PING (HTTP 200/404 = kredensial sah, 401/403 = ditolak)
+   * - Mode "snap": memaksa handshake RSA B2B Access Token baru
    */
   public async testConnection(): Promise<{
     success: boolean;
     message: string;
+    mode?: DokuIntegrationMode;
     isProduction: boolean;
     environment: 'production' | 'sandbox';
     tokenExpiresInSec?: number;
@@ -428,11 +525,83 @@ export class DokuService {
     if (!status.configured) {
       return {
         success: false,
-        message: `Konfigurasi DOKU di server VPS belum lengkap: ${status.missingFields.join(', ')}.`,
+        message: `Konfigurasi DOKU (${status.mode.toUpperCase()}) di server VPS belum lengkap: ${status.missingFields.join(', ')}.`,
+        mode: status.mode,
         isProduction: status.isProduction,
         environment: status.environment,
         missingFields: status.missingFields,
       };
+    }
+
+    if (status.mode === 'checkout') {
+      try {
+        const env = getEnv();
+        const clientId = env.DOKU_CLIENT_ID.trim();
+        const secretKey = env.DOKU_SECRET_KEY.trim();
+        const statusPrefix = (env.DOKU_ORDER_STATUS_PREFIX || '/orders/v1/status').replace(/\/+$/, '');
+        const pingInvoice = `MINJA-PING-${Date.now()}`;
+        const requestTarget = `${statusPrefix}/${pingInvoice}`;
+        const requestId = crypto.randomUUID();
+        const requestTimestamp = formatCheckoutUtcTimestamp();
+        const signature = signCheckoutRequest({
+          clientId,
+          requestId,
+          requestTimestamp,
+          requestTarget,
+          secretKey,
+        });
+
+        const resp = await this.fetchImpl(`${this.getBaseUrl()}${requestTarget}`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'Client-Id': clientId,
+            'Request-Id': requestId,
+            'Request-Timestamp': requestTimestamp,
+            Signature: signature,
+          },
+          signal: AbortSignal.timeout(10_000),
+        });
+
+        if (resp.status === 401 || resp.status === 403) {
+          const errBody: any = await resp.json().catch(() => ({}));
+          const detail = errBody?.error?.message || errBody?.message || `HTTP ${resp.status}`;
+          return {
+            success: false,
+            message: `Kredensial DOKU Checkout (${status.isProduction ? 'Production' : 'Sandbox'}) ditolak: ${detail}`,
+            mode: 'checkout',
+            isProduction: status.isProduction,
+            environment: status.environment,
+          };
+        }
+
+        if (resp.status === 200 || resp.status === 404) {
+          return {
+            success: true,
+            message: `Koneksi DOKU Checkout (${status.isProduction ? 'Production' : 'Sandbox'}) terverifikasi! Channel aktif: ${status.checkoutMethods.join(', ')}.`,
+            mode: 'checkout',
+            isProduction: status.isProduction,
+            environment: status.environment,
+          };
+        }
+
+        const errBody: any = await resp.json().catch(() => ({}));
+        return {
+          success: false,
+          message: `Server DOKU Checkout membalas status tak terduga (HTTP ${resp.status}): ${errBody?.error?.message || errBody?.message || 'Unknown error'}`,
+          mode: 'checkout',
+          isProduction: status.isProduction,
+          environment: status.environment,
+        };
+      } catch (err: any) {
+        return {
+          success: false,
+          message: err?.message || 'Gagal menghubungi server DOKU Checkout API.',
+          mode: 'checkout',
+          isProduction: status.isProduction,
+          environment: status.environment,
+        };
+      }
     }
 
     try {
@@ -441,6 +610,7 @@ export class DokuService {
       return {
         success: true,
         message: `Koneksi DOKU SNAP BI (${status.isProduction ? 'Production' : 'Sandbox'}) terverifikasi! Token B2B aktif (${remainingSec} detik).`,
+        mode: 'snap',
         isProduction: status.isProduction,
         environment: status.environment,
         tokenExpiresInSec: remainingSec,
@@ -449,6 +619,7 @@ export class DokuService {
       return {
         success: false,
         message: err?.message || 'Gagal menghubungi server DOKU SNAP BI.',
+        mode: 'snap',
         isProduction: status.isProduction,
         environment: status.environment,
       };
@@ -535,6 +706,11 @@ export class DokuService {
       }
     }
 
+    // Routing otomatis sesuai mode aktif ('checkout' tanpa Merchant ID/SNAP BI, atau 'snap' Direct QRIS)
+    if (status.mode === 'checkout') {
+      return this.createCheckoutCharge(params, status);
+    }
+
     const env = getEnv();
     const merchantId = env.DOKU_MERCHANT_ID.trim();
     const terminalId = (params.kioskCode || env.DOKU_TERMINAL_ID || 'MJA01')
@@ -574,6 +750,7 @@ export class DokuService {
         return {
           success: false,
           orderId: params.orderId,
+          mode: 'snap',
           isProduction: status.isProduction,
           error: data?.responseMessage || `DOKU QRIS Generate gagal (HTTP ${resp.status})`,
         };
@@ -587,6 +764,7 @@ export class DokuService {
       if (!existingCached || existingCached.status !== 'settlement') {
         orderStatusCache.set(params.orderId, {
           orderId: params.orderId,
+          mode: 'snap',
           referenceNo,
           sessionId: params.sessionId,
           kioskId: params.kioskId,
@@ -616,6 +794,7 @@ export class DokuService {
       return {
         success: true,
         orderId: params.orderId,
+        mode: 'snap',
         referenceNo,
         qrString: qrContent,
         expiryTime: expiryDate.toISOString(),
@@ -625,8 +804,156 @@ export class DokuService {
       return {
         success: false,
         orderId: params.orderId,
+        mode: 'snap',
         isProduction: status.isProduction,
         error: err?.message || 'Gagal menghubungi DOKU QRIS API.',
+      };
+    }
+  }
+
+  /**
+   * Membuat transaksi QRIS Dinamis via DOKU Checkout API (`POST /checkout/v1/payment`):
+   * - Hanya membutuhkan Client-Id + Secret-Key (HMAC-SHA256), TANPA Merchant ID / RSA / ASPI SNAP BI
+   * - Mengirim payment_method_types: ["QRIS"] agar halaman Checkout langsung menampilkan QRIS dinamis
+   */
+  private async createCheckoutCharge(
+    params: CreateDokuQrisParams,
+    status: DokuConfigStatus
+  ): Promise<CreateDokuQrisResult> {
+    const env = getEnv();
+    const clientId = env.DOKU_CLIENT_ID.trim();
+    const secretKey = env.DOKU_SECRET_KEY.trim();
+    const checkoutPath = env.DOKU_CHECKOUT_PATH || '/checkout/v1/payment';
+    const amountInt = Math.max(100, Math.round(Number(params.grossAmount) || 0));
+
+    // DOKU Checkout payment_due_date memakai satuan menit (min 3 menit agar sinkron dengan timer layar kiosk)
+    const validitySec = Math.max(60, Math.min(3600, Math.round(params.validitySeconds || 180) + 30));
+    const dueMinutes = Math.max(3, Math.min(60, Math.ceil(validitySec / 60)));
+    const expiryDate = new Date(Date.now() + dueMinutes * 60 * 1000);
+    const itemLabel = (params.itemName || 'Sesi Foto MinjaBooth').trim().slice(0, 80) || 'Sesi Foto MinjaBooth';
+
+    const requestBody = {
+      order: {
+        amount: amountInt,
+        invoice_number: params.orderId,
+        currency: 'IDR',
+        auto_redirect: false,
+        line_items: [
+          {
+            name: itemLabel,
+            price: amountInt,
+            quantity: 1,
+          },
+        ],
+      },
+      payment: {
+        payment_due_date: dueMinutes,
+        payment_method_types: status.checkoutMethods,
+      },
+      customer: {
+        id: (params.sessionId || params.orderId).slice(0, 64),
+        name: 'Pelanggan MinjaBooth',
+        email: 'booth@minja.my.id',
+      },
+    };
+
+    const minifiedBody = JSON.stringify(requestBody);
+    const requestId = crypto.randomUUID();
+    const requestTimestamp = formatCheckoutUtcTimestamp();
+    const signature = signCheckoutRequest({
+      clientId,
+      requestId,
+      requestTimestamp,
+      requestTarget: checkoutPath,
+      body: minifiedBody,
+      secretKey,
+    });
+
+    try {
+      const resp = await this.fetchImpl(`${this.getBaseUrl()}${checkoutPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'Client-Id': clientId,
+          'Request-Id': requestId,
+          'Request-Timestamp': requestTimestamp,
+          Signature: signature,
+        },
+        body: minifiedBody,
+        signal: AbortSignal.timeout(12_000),
+      });
+
+      const data: any = await resp.json().catch(() => ({}));
+      const paymentObj = data?.response?.payment || data?.payment || {};
+      const paymentUrl = String(paymentObj?.url || '').trim();
+      const referenceNo = String(paymentObj?.token_id || paymentObj?.token || requestId).trim() || undefined;
+
+      if (!resp.ok || !paymentUrl) {
+        const errMsg =
+          data?.error?.message ||
+          data?.message?.[0] ||
+          data?.message ||
+          `DOKU Checkout gagal membuat tagihan (HTTP ${resp.status})`;
+        return {
+          success: false,
+          orderId: params.orderId,
+          mode: 'checkout',
+          isProduction: status.isProduction,
+          error: String(errMsg),
+        };
+      }
+
+      this.pruneOrderCache();
+      unknownOrderNegativeCache.delete(params.orderId);
+      const nowMs = Date.now();
+      const existingCached = orderStatusCache.get(params.orderId);
+      if (!existingCached || existingCached.status !== 'settlement') {
+        orderStatusCache.set(params.orderId, {
+          orderId: params.orderId,
+          mode: 'checkout',
+          referenceNo,
+          sessionId: params.sessionId,
+          kioskId: params.kioskId,
+          grossAmount: amountInt,
+          qrString: paymentUrl,
+          paymentUrl,
+          status: 'pending',
+          expiryTimeMs: expiryDate.getTime(),
+          createdAtMs: nowMs,
+          lastQueryAtMs: 0,
+        });
+      }
+
+      if (this.prisma && params.sessionId) {
+        const latestStatus = orderStatusCache.get(params.orderId)?.status || 'pending';
+        await this.persistPaymentBestEffort({
+          orderId: params.orderId,
+          sessionId: params.sessionId,
+          grossAmount: amountInt,
+          qrString: paymentUrl,
+          referenceNo,
+          status: latestStatus,
+          expiryTime: expiryDate,
+        }).catch(() => {});
+      }
+
+      return {
+        success: true,
+        orderId: params.orderId,
+        mode: 'checkout',
+        referenceNo,
+        paymentUrl,
+        expiryTime: expiryDate.toISOString(),
+        isProduction: status.isProduction,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        orderId: params.orderId,
+        mode: 'checkout',
+        isProduction: status.isProduction,
+        error: err?.message || 'Gagal menghubungi DOKU Checkout API.',
       };
     }
   }
@@ -729,12 +1056,17 @@ export class DokuService {
               ? 'cancel'
               : 'pending';
 
+          const inferredMode: DokuIntegrationMode = (dbPay.qrString || '').startsWith('http')
+            ? 'checkout'
+            : 'snap';
           cached = {
             orderId: dbPay.orderId,
+            mode: inferredMode,
             sessionId: dbPay.sessionId,
             kioskId: ownerKioskId,
             grossAmount: dbPay.grossAmount,
             qrString: dbPay.qrString || '',
+            paymentUrl: inferredMode === 'checkout' ? dbPay.qrString || undefined : undefined,
             referenceNo: dbPay.gatewayReferenceNo || undefined,
             status: normalized,
             expiryTimeMs: dbPay.expiryTime.getTime(),
@@ -809,6 +1141,14 @@ export class DokuService {
     referenceNo?: string,
     cached?: CachedDokuOrder
   ): Promise<DokuOrderStatusResult> {
+    const resolvedMode: DokuIntegrationMode =
+      cached?.mode ||
+      (cached?.qrString?.startsWith('http') ? 'checkout' : this.getConfigStatus().mode);
+
+    if (resolvedMode === 'checkout') {
+      return this.queryCheckoutOrderStatus(orderId, referenceNo, cached);
+    }
+
     const env = getEnv();
     const merchantId = env.DOKU_MERCHANT_ID.trim();
     const queryPath = env.DOKU_QR_QUERY_PATH || '/snap-adapter/b2b/v1.0/qr/qr-mpm-query';
@@ -907,6 +1247,374 @@ export class DokuService {
         error: err?.message || 'DOKU Query Network Error',
       };
     }
+  }
+
+  /**
+   * Auto-fallback Check Status API untuk mode DOKU Checkout (`GET /orders/v1/status/{invoice_number}`)
+   */
+  private async queryCheckoutOrderStatus(
+    orderId: string,
+    referenceNo?: string,
+    cached?: CachedDokuOrder
+  ): Promise<DokuOrderStatusResult> {
+    const env = getEnv();
+    const clientId = env.DOKU_CLIENT_ID.trim();
+    const secretKey = env.DOKU_SECRET_KEY.trim();
+    const statusPrefix = (env.DOKU_ORDER_STATUS_PREFIX || '/orders/v1/status').replace(/\/+$/, '');
+    const requestTarget = `${statusPrefix}/${encodeURIComponent(orderId)}`;
+    const requestId = crypto.randomUUID();
+    const requestTimestamp = formatCheckoutUtcTimestamp();
+    const signature = signCheckoutRequest({
+      clientId,
+      requestId,
+      requestTimestamp,
+      requestTarget,
+      secretKey,
+    });
+
+    try {
+      const resp = await this.fetchImpl(`${this.getBaseUrl()}${requestTarget}`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'Client-Id': clientId,
+          'Request-Id': requestId,
+          'Request-Timestamp': requestTimestamp,
+          Signature: signature,
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+
+      const data: any = await resp.json().catch(() => ({}));
+      if (resp.status === 404) {
+        return {
+          success: true,
+          orderId,
+          status: cached?.status || 'pending',
+          grossAmount: cached?.grossAmount,
+          referenceNo: cached?.referenceNo || referenceNo,
+          source: 'doku_query',
+        };
+      }
+      if (!resp.ok) {
+        return {
+          success: false,
+          orderId,
+          status: cached?.status || 'pending',
+          source: 'doku_query',
+          error: data?.error?.message || data?.message || `HTTP ${resp.status}`,
+        };
+      }
+
+      const txObj = data?.transaction || {};
+      const orderObj = data?.order || {};
+      const mappedStatus = mapCheckoutTransactionStatus(txObj?.status || orderObj?.status);
+      const paidTime = txObj?.date || orderObj?.date;
+      const resolvedRef = txObj?.original_request_id || referenceNo;
+
+      if (mappedStatus === 'settlement') {
+        if (orderObj?.currency !== undefined && String(orderObj.currency).toUpperCase() !== 'IDR') {
+          return {
+            success: false,
+            orderId,
+            status: cached?.status || 'pending',
+            source: 'doku_query',
+            error: `Mata uang settlement DOKU tidak valid (${orderObj.currency}).`,
+          };
+        }
+        if (orderObj?.amount !== undefined && cached && cached.grossAmount > 0) {
+          const paidAmt = Number(orderObj.amount);
+          if (!Number.isFinite(paidAmt) || Math.round(paidAmt) !== Math.round(cached.grossAmount)) {
+            return {
+              success: false,
+              orderId,
+              status: cached.status || 'pending',
+              source: 'doku_query',
+              error: 'Nominal pembayaran DOKU Checkout tidak sesuai dengan tagihan order.',
+            };
+          }
+        }
+      }
+
+      const effectiveStatus: NormalizedPaymentStatus =
+        cached?.status === 'settlement' ? 'settlement' : mappedStatus;
+      const safeSettlementDate = this.parseSafeDate(paidTime);
+
+      if (cached) {
+        cached.status = effectiveStatus;
+        if (resolvedRef) cached.referenceNo = String(resolvedRef);
+        if (effectiveStatus === 'settlement' && !cached.settlementTime) {
+          cached.settlementTime = safeSettlementDate.toISOString();
+        }
+      }
+
+      if (effectiveStatus === 'settlement' && this.prisma) {
+        await this.markPaymentSettledInDb(orderId, {
+          referenceNo: resolvedRef ? String(resolvedRef) : undefined,
+          settlementTime: safeSettlementDate,
+        });
+      }
+
+      return {
+        success: true,
+        orderId,
+        status: effectiveStatus,
+        settlementTime:
+          cached?.settlementTime ||
+          (effectiveStatus === 'settlement' ? safeSettlementDate.toISOString() : undefined),
+        grossAmount: cached?.grossAmount,
+        referenceNo: resolvedRef ? String(resolvedRef) : undefined,
+        source: 'doku_query',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        orderId,
+        status: cached?.status || 'pending',
+        source: 'doku_query',
+        error: err?.message || 'DOKU Checkout Query Network Error',
+      };
+    }
+  }
+
+  /**
+   * Verifikasi timing-safe signature HTTP Notification Webhook DOKU Checkout (`HMACSHA256=...`)
+   */
+  public verifyCheckoutWebhookSignature(params: {
+    endpointPath: string;
+    rawBody: string;
+    parsedBody: Record<string, unknown>;
+    clientIdHeader?: string;
+    requestIdHeader?: string;
+    timestampHeader?: string;
+    signatureHeader?: string;
+  }): boolean {
+    const env = getEnv();
+    const expectedClientId = (env.DOKU_CLIENT_ID || '').trim();
+    const secretKey = (env.DOKU_SECRET_KEY || '').trim();
+    const providedClientId = (params.clientIdHeader || '').trim();
+    const requestId = (params.requestIdHeader || '').trim();
+    const timestamp = (params.timestampHeader || '').trim();
+    const providedSig = (params.signatureHeader || '').trim();
+
+    if (!expectedClientId || !secretKey || !providedClientId || !requestId || !timestamp || !providedSig) {
+      return false;
+    }
+
+    const clientA = Buffer.from(providedClientId, 'utf8');
+    const clientB = Buffer.from(expectedClientId, 'utf8');
+    if (clientA.length !== clientB.length || !crypto.timingSafeEqual(clientA, clientB)) {
+      return false;
+    }
+
+    const parsedTsMs = Date.parse(timestamp);
+    if (Number.isNaN(parsedTsMs) || Math.abs(Date.now() - parsedTsMs) > WEBHOOK_TIMESTAMP_WINDOW_MS) {
+      return false;
+    }
+
+    const candidateBodies = new Set<string>([params.rawBody, JSON.stringify(params.parsedBody)]);
+    const sigA = Buffer.from(providedSig, 'utf8');
+
+    for (const bodyStr of candidateBodies) {
+      const expectedSig = signCheckoutRequest({
+        clientId: expectedClientId,
+        requestId,
+        requestTimestamp: timestamp,
+        requestTarget: params.endpointPath,
+        body: bodyStr,
+        secretKey,
+      });
+      const sigB = Buffer.from(expectedSig, 'utf8');
+      if (sigA.length === sigB.length && crypto.timingSafeEqual(sigA, sigB)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Memproses HTTP Notification Webhook dari DOKU Checkout (`POST /api/payments/doku/checkout-webhook`):
+   * - Validasi Client-Id, anti-replay timestamp ±5 menit, Digest SHA-256 & HMACSHA256 timing-safe
+   * - Validasi mata uang IDR, nominal, anti-downgrade settlement, & idempoten
+   * - Balas HTTP 200 OK sesuai spesifikasi DOKU Checkout Notification
+   */
+  public async handleCheckoutWebhookNotification(params: {
+    endpointPath: string;
+    rawBody: string;
+    body: Record<string, any>;
+    headers: Record<string, string | string[] | undefined>;
+  }): Promise<DokuWebhookResult> {
+    const getHeader = (name: string): string => {
+      const v = params.headers[name.toLowerCase()];
+      return Array.isArray(v) ? String(v[0] || '') : String(v || '');
+    };
+
+    const isSignatureValid = this.verifyCheckoutWebhookSignature({
+      endpointPath: params.endpointPath,
+      rawBody: params.rawBody,
+      parsedBody: params.body || {},
+      clientIdHeader: getHeader('client-id'),
+      requestIdHeader: getHeader('request-id'),
+      timestampHeader: getHeader('request-timestamp'),
+      signatureHeader: getHeader('signature'),
+    });
+
+    if (!isSignatureValid) {
+      return {
+        httpStatus: 401,
+        responseCode: 'UNAUTHORIZED_SIGNATURE',
+        responseMessage: 'Invalid DOKU Checkout signature',
+        processed: false,
+      };
+    }
+
+    const body = params.body || {};
+    const orderId = String(body.order?.invoice_number || '').trim();
+    const referenceNo =
+      String(body.transaction?.original_request_id || body.service?.id || '').trim() || undefined;
+    const txStatus = mapCheckoutTransactionStatus(body.transaction?.status || body.order?.status);
+    const amountRaw = body.order?.amount;
+    const parsedAmountNum =
+      amountRaw !== undefined && amountRaw !== null && String(amountRaw).trim() !== ''
+        ? Number(amountRaw)
+        : NaN;
+    const paidAmount = Number.isFinite(parsedAmountNum) ? Math.round(parsedAmountNum) : null;
+    const currencyRaw = body.order?.currency;
+
+    if (!orderId) {
+      return {
+        httpStatus: 400,
+        responseCode: 'INVALID_INVOICE',
+        responseMessage: 'Missing order.invoice_number',
+        processed: false,
+      };
+    }
+
+    if (currencyRaw !== undefined && String(currencyRaw).trim().toUpperCase() !== 'IDR') {
+      return {
+        httpStatus: 400,
+        responseCode: 'INVALID_CURRENCY',
+        responseMessage: `Invalid currency: expected IDR, received ${String(currencyRaw)}`,
+        processed: false,
+        orderId,
+      };
+    }
+
+    if (txStatus === 'settlement' && (paidAmount === null || paidAmount <= 0)) {
+      return {
+        httpStatus: 400,
+        responseCode: 'INVALID_AMOUNT',
+        responseMessage: 'Invalid or missing settlement amount',
+        processed: false,
+        orderId,
+      };
+    }
+
+    const cached = orderStatusCache.get(orderId);
+    let alreadySettled = cached?.status === 'settlement';
+    let expectedAmount: number | null = cached ? cached.grossAmount : null;
+    let resolvedKioskId: string | undefined = cached?.kioskId;
+
+    if (this.prisma?.payment?.findUnique && (expectedAmount === null || !alreadySettled || !resolvedKioskId)) {
+      try {
+        const dbPay = await this.prisma.payment.findUnique({
+          where: { orderId },
+          select: {
+            grossAmount: true,
+            transactionStatus: true,
+            session: { select: { kioskId: true } },
+          },
+        });
+        if (dbPay) {
+          if (expectedAmount === null) expectedAmount = dbPay.grossAmount;
+          if (dbPay.transactionStatus === 'settlement') alreadySettled = true;
+          if (!resolvedKioskId && dbPay.session?.kioskId) resolvedKioskId = dbPay.session.kioskId;
+        }
+      } catch {
+        // Non-fatal untuk Lazy Cloud Sync
+      }
+    }
+
+    if (alreadySettled) {
+      if (cached) cached.status = 'settlement';
+      return {
+        httpStatus: 200,
+        responseCode: 'OK',
+        responseMessage: 'Already settled',
+        processed: true,
+        orderId,
+        status: 'settlement',
+      };
+    }
+
+    if (expectedAmount !== null && paidAmount !== null && paidAmount !== expectedAmount) {
+      return {
+        httpStatus: 400,
+        responseCode: 'AMOUNT_MISMATCH',
+        responseMessage: `Amount mismatch: expected ${expectedAmount}, received ${paidAmount}`,
+        processed: false,
+        orderId,
+      };
+    }
+
+    const paidTimeStr = body.transaction?.date || body.order?.date;
+    const settlementDate = this.parseSafeDate(paidTimeStr);
+    const settlementIso = settlementDate.toISOString();
+
+    unknownOrderNegativeCache.delete(orderId);
+    if (cached) {
+      cached.mode = 'checkout';
+      cached.status = txStatus;
+      if (referenceNo) cached.referenceNo = referenceNo;
+      if (!cached.kioskId && resolvedKioskId) cached.kioskId = resolvedKioskId;
+      if (txStatus === 'settlement') {
+        cached.settlementTime = settlementIso;
+      }
+    } else {
+      this.pruneOrderCache();
+      orderStatusCache.set(orderId, {
+        orderId,
+        mode: 'checkout',
+        referenceNo,
+        kioskId: resolvedKioskId,
+        grossAmount: paidAmount ?? 0,
+        qrString: '',
+        status: txStatus,
+        expiryTimeMs: Date.now() + 3600 * 1000,
+        settlementTime: txStatus === 'settlement' ? settlementIso : undefined,
+        createdAtMs: Date.now(),
+        lastQueryAtMs: Date.now(),
+      });
+    }
+
+    if (this.prisma && txStatus === 'settlement') {
+      try {
+        await this.markPaymentSettledInDb(orderId, {
+          referenceNo,
+          settlementTime: settlementDate,
+          rethrowOnDbError: true,
+        });
+      } catch (dbErr: any) {
+        console.error(`[DokuService] Gagal menulis checkout settlement webhook ke DB (${orderId}):`, dbErr?.message || dbErr);
+        return {
+          httpStatus: 503,
+          responseCode: 'TEMPORARY_DB_ERROR',
+          responseMessage: 'Temporary Database Error',
+          processed: false,
+          orderId,
+        };
+      }
+    }
+
+    return {
+      httpStatus: 200,
+      responseCode: 'OK',
+      responseMessage: 'Notification processed',
+      processed: true,
+      orderId,
+      status: txStatus,
+    };
   }
 
   /**

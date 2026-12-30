@@ -48,18 +48,22 @@ const envSchema = z.object({
     .default('true')
     .transform((v) => v === 'true'),
 
-  // Payment Gateway: DOKU SNAP BI Direct QRIS (100% terpusat di VPS, 0 secret di PC Booth/DB)
+  // Payment Gateway: DOKU Dual Mode (Checkout API tanpa Merchant ID/SNAP BI ATAU SNAP BI Direct QRIS)
+  DOKU_MODE: z.enum(['auto', 'checkout', 'snap']).default('auto'),
   DOKU_CLIENT_ID: z.string().default(''),
   DOKU_SECRET_KEY: z.string().default(''),
   DOKU_PRIVATE_KEY: z.string().default(''),
   DOKU_PRIVATE_KEY_PATH: z.string().default(''),
   DOKU_MERCHANT_ID: z.string().default(''),
   DOKU_TERMINAL_ID: z.string().default('MJA01'),
+  DOKU_CHECKOUT_METHODS: z.string().default('QRIS'),
   DOKU_IS_PRODUCTION: z
     .enum(['true', 'false'])
     .default('false')
     .transform((v) => v === 'true'),
   DOKU_WEBHOOK_BASE_URL: z.string().default('https://rich.minja.my.id'),
+  DOKU_CHECKOUT_PATH: z.string().default('/checkout/v1/payment'),
+  DOKU_ORDER_STATUS_PREFIX: z.string().default('/orders/v1/status'),
   DOKU_TOKEN_PATH: z.string().default('/authorization/v1/access-token/b2b'),
   DOKU_QR_GENERATE_PATH: z.string().default('/snap-adapter/b2b/v1.0/qr/qr-mpm-generate'),
   DOKU_QR_QUERY_PATH: z.string().default('/snap-adapter/b2b/v1.0/qr/qr-mpm-query'),

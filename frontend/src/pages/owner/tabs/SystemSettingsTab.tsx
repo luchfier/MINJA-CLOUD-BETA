@@ -63,6 +63,9 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
   const [isLoadingHealth, setIsLoadingHealth] = useState(false);
   const [dokuStatus, setDokuStatus] = useState<{
     configured: boolean;
+    mode?: 'checkout' | 'snap';
+    configuredModeSetting?: 'auto' | 'checkout' | 'snap';
+    checkoutMethods?: string[];
     isProduction: boolean;
     environment: 'production' | 'sandbox';
     baseUrl: string;
@@ -72,6 +75,8 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
     hasMerchantId: boolean;
     terminalId: string;
     webhookUrl: string;
+    checkoutWebhookUrl?: string;
+    snapWebhookUrl?: string;
     missingFields: string[];
   } | null>(null);
   const [isLoadingDoku, setIsLoadingDoku] = useState(false);
@@ -347,16 +352,27 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
           <div>
             <h2 className="text-sm font-black text-white flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-emerald-400" />
-              <span>Payment Gateway — DOKU SNAP BI QRIS (Terpusat di VPS)</span>
+              <span>
+                Payment Gateway —{' '}
+                {dokuStatus?.mode === 'snap'
+                  ? 'DOKU SNAP BI Direct QRIS'
+                  : 'DOKU Checkout QRIS (Tanpa Merchant ID)'}{' '}
+                (Terpusat di VPS)
+              </span>
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Secret Key &amp; RSA Private Key disimpan aman di file <code>.env</code> / <code>certs/</code> VPS (tidak tersimpan di DB maupun PC Booth)
+              {dokuStatus?.mode === 'snap'
+                ? 'Mode SNAP BI aktif — Secret Key & RSA Private Key disimpan aman di VPS.'
+                : 'Mode DOKU Checkout aktif — cukup Client-Id & Secret-Key di .env VPS (tanpa verifikasi ASPI/Merchant ID).'}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {dokuStatus && (
               <>
+                <span className="px-2.5 py-1 rounded-full text-[10px] font-black uppercase border bg-indigo-500/15 text-indigo-300 border-indigo-500/30">
+                  {dokuStatus.mode === 'snap' ? 'SNAP BI' : 'CHECKOUT'}
+                </span>
                 <span
                   className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase border ${
                     dokuStatus.isProduction
@@ -395,7 +411,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <Zap className={`w-3.5 h-3.5 ${isTestingDoku ? 'animate-pulse' : ''}`} />
-              <span>{isTestingDoku ? 'Menguji Token B2B...' : 'Uji Koneksi DOKU'}</span>
+              <span>{isTestingDoku ? 'Menguji Koneksi...' : 'Uji Koneksi DOKU'}</span>
             </button>
           </div>
         </div>
@@ -404,22 +420,31 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
           {/* Checklist Kredensial VPS */}
           <div className="lg:col-span-6 grid grid-cols-2 gap-2">
             {[
-              { label: 'Client-Id', ok: Boolean(dokuStatus?.hasClientId) },
-              { label: 'Secret-Key', ok: Boolean(dokuStatus?.hasSecretKey) },
-              { label: 'RSA Private Key', ok: Boolean(dokuStatus?.hasPrivateKey) },
-              { label: 'Merchant ID', ok: Boolean(dokuStatus?.hasMerchantId) },
+              { label: 'Client-Id', ok: Boolean(dokuStatus?.hasClientId), optional: false },
+              { label: 'Secret-Key', ok: Boolean(dokuStatus?.hasSecretKey), optional: false },
+              { label: 'RSA Private Key', ok: Boolean(dokuStatus?.hasPrivateKey), optional: dokuStatus?.mode !== 'snap' },
+              { label: 'Merchant ID', ok: Boolean(dokuStatus?.hasMerchantId), optional: dokuStatus?.mode !== 'snap' },
             ].map((item) => (
               <div
                 key={item.label}
                 className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between ${
                   item.ok
                     ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200'
-                    : 'bg-slate-950/70 border-slate-800 text-slate-400'
+                    : item.optional
+                      ? 'bg-slate-950/50 border-slate-800/80 text-slate-400'
+                      : 'bg-slate-950/70 border-slate-800 text-slate-400'
                 }`}
               >
-                <span className="font-semibold">{item.label}</span>
+                <span className="font-semibold">
+                  {item.label}
+                  {item.optional && !item.ok ? (
+                    <span className="ml-1 text-[9px] font-normal text-slate-500">(Opsional)</span>
+                  ) : null}
+                </span>
                 {item.ok ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                ) : item.optional ? (
+                  <span className="text-[9px] font-mono text-slate-500">N/A</span>
                 ) : (
                   <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
                 )}
@@ -427,7 +452,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             ))}
           </div>
 
-          {/* Webhook URL & Panduan RSA */}
+          {/* Webhook URL & Panduan */}
           <div className="lg:col-span-6 p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -436,7 +461,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  const url = dokuStatus?.webhookUrl || 'https://rich.minja.my.id/api/payments/doku/webhook';
+                  const url = dokuStatus?.webhookUrl || 'https://rich.minja.my.id/api/payments/doku/checkout-webhook';
                   const ok = await copyToClipboard(url);
                   showFeedback(ok ? 'success' : 'error', ok ? 'Webhook URL DOKU disalin!' : 'Gagal menyalin URL.');
                 }}
@@ -447,10 +472,12 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               </button>
             </div>
             <div className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 font-mono text-[11px] text-emerald-300 truncate">
-              {dokuStatus?.webhookUrl || 'https://rich.minja.my.id/api/payments/doku/webhook'}
+              {dokuStatus?.webhookUrl || 'https://rich.minja.my.id/api/payments/doku/checkout-webhook'}
             </div>
             <p className="text-[10px] text-slate-400">
-              Generate kunci RSA di VPS via <code className="text-slate-200">npm run doku:keygen</code> lalu unggah Public Key ke Dashboard DOKU.
+              {dokuStatus?.mode === 'snap'
+                ? 'Generate kunci RSA di VPS via npm run doku:keygen lalu unggah Public Key ke Dashboard DOKU.'
+                : 'Pasang URL ini di DOKU Dashboard → Settings → Configuration → Notification URL.'}
             </p>
           </div>
         </div>

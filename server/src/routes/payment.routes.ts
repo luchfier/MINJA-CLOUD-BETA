@@ -49,17 +49,20 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
 
   /**
    * GET /api/payments/doku/health
-   * Pengecekan kesiapan gateway QRIS DOKU untuk layar Admin & Kiosk Booth
+   * Pengecekan kesiapan gateway QRIS DOKU (Checkout API / SNAP BI) untuk layar Admin & Kiosk Booth
    */
   app.get('/api/payments/doku/health', { preHandler: [requireBoothAuth] }, async (_request, reply) => {
     const status = dokuService.getConfigStatus();
+    const modeLabel = status.mode === 'checkout' ? 'DOKU Checkout' : 'DOKU SNAP BI';
     sendSuccess(reply, {
       configured: status.configured,
+      mode: status.mode,
+      checkoutMethods: status.checkoutMethods,
       isProduction: status.isProduction,
       environment: status.environment,
       message: status.configured
-        ? `Pembayaran QRIS DOKU (${status.isProduction ? 'Production' : 'Sandbox'}) aktif terpusat di Minja Cloud.`
-        : `Gateway DOKU di server Cloud belum lengkap (${status.missingFields.join(', ')}).`,
+        ? `Pembayaran QRIS ${modeLabel} (${status.isProduction ? 'Production' : 'Sandbox'}) aktif terpusat di Minja Cloud.`
+        : `Gateway ${modeLabel} di server Cloud belum lengkap (${status.missingFields.join(', ')}).`,
     });
   });
 
@@ -144,6 +147,30 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
       return reply.status(result.httpStatus).send({
         responseCode: result.responseCode,
         responseMessage: result.responseMessage,
+      });
+    });
+
+    /**
+     * POST /api/payments/doku/checkout-webhook
+     * Endpoint HTTP Notification resmi DOKU Checkout (HMACSHA256 + SHA-256 Digest)
+     * Mengembalikan HTTP 200 OK sesuai spesifikasi DOKU Checkout Notification
+     */
+    webhookScope.post('/api/payments/doku/checkout-webhook', { preHandler: [dokuWebhookRateLimiter] }, async (request, reply) => {
+      const wrapped = request.body as { __rawBody?: string; __parsed?: Record<string, any> } | undefined;
+      const rawBody = wrapped?.__rawBody ?? JSON.stringify(request.body || {});
+      const parsedBody = wrapped?.__parsed ?? ((request.body as Record<string, any>) || {});
+      const endpointPath = (request.url || '/api/payments/doku/checkout-webhook').split('?')[0];
+
+      const result = await dokuService.handleCheckoutWebhookNotification({
+        endpointPath,
+        rawBody,
+        body: parsedBody,
+        headers: request.headers as Record<string, string | string[] | undefined>,
+      });
+
+      return reply.status(result.httpStatus).send({
+        status: result.responseCode,
+        message: result.responseMessage,
       });
     });
   });
