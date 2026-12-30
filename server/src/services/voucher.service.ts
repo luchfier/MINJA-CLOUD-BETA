@@ -509,6 +509,12 @@ export class VoucherService {
       },
     });
 
+    const scopeChanged =
+      (existing.kioskId ?? null) !== (updated.kioskId ?? null) ||
+      (existing.partnerId ?? null) !== (updated.partnerId ?? null);
+    if (scopeChanged) {
+      realtimeHub.broadcastVoucherSync('DELETE', mapPrismaVoucherToSyncItem(existing));
+    }
     realtimeHub.broadcastVoucherSync('UPSERT', mapPrismaVoucherToSyncItem(updated));
 
     return {

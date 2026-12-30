@@ -308,7 +308,7 @@ export class AccessCodeService {
         realtimeHub.broadcastSessionEvent({
           event: 'PAYMENT_SETTLED',
           kioskId: eventKioskId,
-          partnerId: callerKiosk?.partnerId ?? accessCode.partnerId ?? null,
+          partnerId: callerKiosk?.partnerId ?? accessCode.partnerId ?? accessCode.kiosk?.partnerId ?? null,
           sessionId,
           amount: accessCode.amount,
         });
@@ -529,7 +529,7 @@ export class AccessCodeService {
         realtimeHub.broadcastSessionEvent({
           event: 'PAYMENT_SETTLED',
           kioskId: eventKioskId,
-          partnerId: callerKiosk?.partnerId ?? accessCode.partnerId ?? null,
+          partnerId: callerKiosk?.partnerId ?? accessCode.partnerId ?? accessCode.kiosk?.partnerId ?? null,
           sessionId,
           amount: accessCode.amount,
         });

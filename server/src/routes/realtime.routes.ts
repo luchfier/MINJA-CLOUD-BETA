@@ -16,7 +16,7 @@ import {
   type CloudVoucherSyncItem,
   type RealtimeSocket,
 } from '../services/realtimeHub.service.js';
-import { popRemoteCommands } from '../utils/remoteCommandQueue.util.js';
+import { popRemoteCommands, queueRemoteCommand } from '../utils/remoteCommandQueue.util.js';
 
 function sendAndClose(
   socket: any,
@@ -195,27 +195,34 @@ export async function realtimeRoutes(app: FastifyInstance): Promise<void> {
       initialSync
     );
 
-    // Kuras perintah offline RAM (reprint & remote command) langsung lewat WS begitu booth terhubung
+    // Kuras perintah offline RAM (reprint & remote command) langsung lewat WS begitu booth terhubung;
+    // jika socket tertutup di tengah drain, kembalikan ke antrean offline agar tidak hilang.
     const queuedPrints = KioskService.popPrintCommands(kiosk.id);
     for (const cmd of queuedPrints) {
-      realtimeHub.sendCommandToBooth(kiosk.id, {
+      const res = realtimeHub.sendCommandToBooth(kiosk.id, {
         id: cmd.id,
         command: 'REPRINT',
         payload: cmd as unknown as Record<string, unknown>,
         requestedBy: cmd.requestedBy,
         createdAt: cmd.createdAt,
       });
+      if (!res.deliveredRealtime) {
+        KioskService.enqueuePrintCommandOffline(kiosk.id, cmd);
+      }
     }
 
     const queuedRemote = popRemoteCommands(kiosk.id);
     for (const cmd of queuedRemote) {
-      realtimeHub.sendCommandToBooth(kiosk.id, {
+      const res = realtimeHub.sendCommandToBooth(kiosk.id, {
         id: cmd.id,
         command: cmd.type,
         payload: cmd as unknown as Record<string, unknown>,
         requestedBy: cmd.requestedBy,
         createdAt: cmd.createdAt,
       });
+      if (!res.deliveredRealtime) {
+        queueRemoteCommand(kiosk.id, cmd);
+      }
     }
   }) as any
   );

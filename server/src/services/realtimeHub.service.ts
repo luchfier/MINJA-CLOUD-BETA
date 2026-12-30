@@ -5,6 +5,7 @@
 // - Enforces all 7 hard RAM guardrails
 
 import crypto from 'node:crypto';
+import { registerPortalAuthInvalidator } from '../middleware/auth.middleware.js';
 
 export type RealtimeCommandType =
   | 'LOCK'
@@ -149,6 +150,7 @@ interface BoothSocketState {
   partnerId: string | null;
   socket: RealtimeSocket;
   isAlive: boolean;
+  disconnecting?: boolean;
   connectedAt: number;
 }
 
@@ -165,6 +167,8 @@ interface TicketEntry {
 }
 
 interface PendingLogRequest {
+  internalRequestId: string;
+  clientRequestId: string;
   kioskId: string;
   ownerSocket: RealtimeSocket;
   expiresAt: number;
@@ -183,6 +187,7 @@ const LOG_STREAM_IDLE_TIMEOUT_MS = 300_000; // 5 menit auto-stop
 const LOG_BACKPRESSURE_LIMIT_BYTES = 128 * 1024; // 128 KB
 const REAPER_INTERVAL_MS = 25_000;
 const DISCONNECT_FLUSH_MS = 150;
+const DISCONNECT_TERMINATE_FALLBACK_MS = 500;
 
 function trimStr(val: unknown, maxLen: number): string | null | undefined {
   if (val === undefined) return undefined;
@@ -353,8 +358,24 @@ export class RealtimeHubService {
     const prev = this.boothSockets.get(kioskId);
     if (prev && prev.socket !== socket) {
       // Replace immediately before terminating old socket so delayed close cannot evict the new one
+      // AND preserve logStreamSubscribers so active Owner live tail resumes on the new socket.
       this.boothSockets.delete(kioskId);
       this.safeTerminate(prev.socket);
+
+      // Fail any in-flight FETCH_LOGS sent to the previous socket so Owners do not hang 15s
+      for (const [internalId, req] of this.pendingLogRequests.entries()) {
+        if (req.kioskId === kioskId) {
+          clearTimeout(req.timer);
+          this.pendingLogRequests.delete(internalId);
+          this.safeSend(req.ownerSocket, {
+            type: 'BOOTH_LOGS_SNAPSHOT',
+            kioskId,
+            requestId: req.clientRequestId,
+            entries: [],
+            error: 'Booth terhubung ulang, silakan muat ulang log.',
+          });
+        }
+      }
     }
 
     const state: BoothSocketState = {
@@ -418,6 +439,15 @@ export class RealtimeHubService {
       initialSync: initialSyncPayload ?? {},
     });
 
+    // If any Owner already had an active live log stream subscribed for this booth, resume it immediately
+    const activeSubs = this.logStreamSubscribers.get(kioskId);
+    if (activeSubs && activeSubs.size > 0) {
+      this.safeSend(socket, {
+        type: 'LOG_STREAM_START',
+        kioskId,
+      });
+    }
+
     this.broadcastToScopedPortals(kioskId, state.partnerId, {
       type: 'BOOTH_STATUS',
       booth: liveState,
@@ -432,14 +462,14 @@ export class RealtimeHubService {
     this.boothSockets.delete(kioskId);
 
     // Clear all pending log snapshot requests targeted at this booth
-    for (const [reqId, req] of this.pendingLogRequests.entries()) {
+    for (const [internalId, req] of this.pendingLogRequests.entries()) {
       if (req.kioskId === kioskId) {
         clearTimeout(req.timer);
-        this.pendingLogRequests.delete(reqId);
+        this.pendingLogRequests.delete(internalId);
         this.safeSend(req.ownerSocket, {
           type: 'BOOTH_LOGS_SNAPSHOT',
           kioskId,
-          requestId: reqId,
+          requestId: req.clientRequestId,
           entries: [],
           error: 'Booth terputus sebelum log diterima.',
         });
@@ -468,7 +498,7 @@ export class RealtimeHubService {
       partnerId: active.partnerId,
       online: false,
       transport: 'offline',
-      screen: prevLive?.screen || 'OFFLINE',
+      screen: 'OFFLINE',
       activeSessionId: null,
       printerStatus: prevLive?.printerStatus ?? null,
       cameraStatus: prevLive?.cameraStatus ?? null,
@@ -509,6 +539,7 @@ export class RealtimeHubService {
   }
 
   private handleBoothMessage(state: BoothSocketState, raw: unknown): void {
+    if (state.disconnecting) return;
     const msg = this.parseMessage(raw);
     if (!msg || typeof msg.type !== 'string') return;
 
@@ -583,11 +614,11 @@ export class RealtimeHubService {
 
       case 'LOGS_SNAPSHOT': {
         // Strict pass-through to requesting Owner socket ONLY — zero disk, zero DB, zero RAM history
-        const requestId = trimStr(msg.requestId, 120);
-        if (!requestId) return;
-        const pending = this.pendingLogRequests.get(requestId);
+        const internalRequestId = trimStr(msg.requestId, 120);
+        if (!internalRequestId) return;
+        const pending = this.pendingLogRequests.get(internalRequestId);
         if (!pending || pending.kioskId !== kioskId) return;
-        this.pendingLogRequests.delete(requestId);
+        this.pendingLogRequests.delete(internalRequestId);
         clearTimeout(pending.timer);
         if (pending.expiresAt <= Date.now()) return;
 
@@ -597,7 +628,7 @@ export class RealtimeHubService {
         this.safeSend(pending.ownerSocket, {
           type: 'BOOTH_LOGS_SNAPSHOT',
           kioskId,
-          requestId,
+          requestId: pending.clientRequestId,
           entries: Array.isArray(msg.entries) ? msg.entries : [],
           error: trimStr(msg.error, 200) ?? undefined,
         });
@@ -819,15 +850,15 @@ export class RealtimeHubService {
       }
 
       if (msg.type === 'FETCH_LOGS') {
-        const requestId =
+        const clientRequestId =
           trimStr(msg.requestId, 120) ||
           `logreq_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         const booth = this.boothSockets.get(kioskId);
-        if (!booth || booth.socket.readyState !== WS_OPEN) {
+        if (!booth || booth.disconnecting || booth.socket.readyState !== WS_OPEN) {
           this.safeSend(state.socket, {
             type: 'BOOTH_LOGS_SNAPSHOT',
             kioskId,
-            requestId,
+            requestId: clientRequestId,
             entries: [],
             error: 'Booth sedang offline.',
           });
@@ -850,28 +881,26 @@ export class RealtimeHubService {
           this.pendingLogRequests.delete(oldestId);
         }
 
-        const existingReq = this.pendingLogRequests.get(requestId);
-        if (existingReq) {
-          clearTimeout(existingReq.timer);
-          this.pendingLogRequests.delete(requestId);
-        }
-
+        // Use server-generated internalRequestId so two Owner tabs with identical requestId never collide
+        const internalRequestId = `srvlog_${crypto.randomBytes(12).toString('base64url')}`;
         const timer = unrefTimer(
           setTimeout(() => {
-            const pending = this.pendingLogRequests.get(requestId);
+            const pending = this.pendingLogRequests.get(internalRequestId);
             if (!pending) return;
-            this.pendingLogRequests.delete(requestId);
+            this.pendingLogRequests.delete(internalRequestId);
             this.safeSend(pending.ownerSocket, {
               type: 'BOOTH_LOGS_SNAPSHOT',
               kioskId,
-              requestId,
+              requestId: pending.clientRequestId,
               entries: [],
               error: 'Permintaan log booth kehabisan waktu (timeout).',
             });
           }, PENDING_LOG_REQUEST_TTL_MS)
         );
 
-        this.pendingLogRequests.set(requestId, {
+        this.pendingLogRequests.set(internalRequestId, {
+          internalRequestId,
+          clientRequestId,
           kioskId,
           ownerSocket: state.socket,
           expiresAt: now + PENDING_LOG_REQUEST_TTL_MS,
@@ -886,7 +915,7 @@ export class RealtimeHubService {
 
         this.safeSend(booth.socket, {
           type: 'FETCH_LOGS',
-          requestId,
+          requestId: internalRequestId,
           ...(limit !== undefined ? { limit } : {}),
           ...(level ? { level } : {}),
         });
@@ -895,7 +924,7 @@ export class RealtimeHubService {
 
       if (msg.type === 'LOG_STREAM_START' || msg.type === 'LOG_STREAM_KEEPALIVE') {
         const booth = this.boothSockets.get(kioskId);
-        if (!booth || booth.socket.readyState !== WS_OPEN) {
+        if (!booth || booth.disconnecting || booth.socket.readyState !== WS_OPEN) {
           this.safeSend(state.socket, {
             type: 'BOOTH_LOG_STREAM_STOPPED',
             kioskId,
@@ -948,11 +977,84 @@ export class RealtimeHubService {
 
   public isBoothConnected(kioskId: string): boolean {
     const booth = this.boothSockets.get(kioskId);
-    return Boolean(booth && booth.socket.readyState === WS_OPEN);
+    return Boolean(booth && !booth.disconnecting && booth.socket.readyState === WS_OPEN);
   }
 
   public getLiveBoothState(kioskId: string): LiveBoothState | undefined {
     return this.liveBoothStates.get(kioskId);
+  }
+
+  public updateBoothPartner(kioskId: string, newPartnerId: string | null): void {
+    const booth = this.boothSockets.get(kioskId);
+    if (booth) {
+      booth.partnerId = newPartnerId ?? null;
+    }
+    const live = this.liveBoothStates.get(kioskId);
+    if (live) {
+      const updatedLive: LiveBoothState = {
+        ...live,
+        partnerId: newPartnerId ?? null,
+        lastSeenAt: new Date().toISOString(),
+      };
+      this.setLiveBoothState(updatedLive);
+      this.broadcastToScopedPortals(kioskId, updatedLive.partnerId, {
+        type: 'BOOTH_STATUS',
+        booth: updatedLive,
+      });
+    }
+  }
+
+  public detachPartnerBooths(partnerId: string): void {
+    if (!partnerId) return;
+    for (const booth of this.boothSockets.values()) {
+      if (booth.partnerId === partnerId) {
+        booth.partnerId = null;
+      }
+    }
+    for (const [kioskId, live] of this.liveBoothStates.entries()) {
+      if (live.partnerId === partnerId) {
+        const updatedLive: LiveBoothState = {
+          ...live,
+          partnerId: null,
+          lastSeenAt: new Date().toISOString(),
+        };
+        this.liveBoothStates.set(kioskId, updatedLive);
+        this.broadcastToScopedPortals(kioskId, null, {
+          type: 'BOOTH_STATUS',
+          booth: updatedLive,
+        });
+      }
+    }
+  }
+
+  public disconnectPortalPrincipals(filter: { userId?: string; partnerId?: string }): number {
+    if (!filter.userId && !filter.partnerId) return 0;
+    const toDisconnect: Array<{ socket: RealtimeSocket; userId: string; role: PortalRole }> = [];
+    for (const [sock, entry] of this.portalSockets.entries()) {
+      const matchUser = Boolean(filter.userId && entry.principal.userId === filter.userId);
+      const matchPartner = Boolean(filter.partnerId && entry.principal.partnerId === filter.partnerId);
+      if (matchUser || matchPartner) {
+        toDisconnect.push({ socket: sock, userId: entry.principal.userId, role: entry.principal.role });
+      }
+    }
+    for (const target of toDisconnect) {
+      this.cleanupPortalSocket(target.socket, target.userId, target.role);
+      try {
+        target.socket.close(4001, 'AUTH_REVOKED');
+      } catch {
+        this.safeTerminate(target.socket);
+      }
+      const fallbackTimer = unrefTimer(
+        setTimeout(() => {
+          this.disconnectTimers.delete(fallbackTimer);
+          if (target.socket.readyState !== 3) {
+            this.safeTerminate(target.socket);
+          }
+        }, DISCONNECT_TERMINATE_FALLBACK_MS)
+      );
+      this.disconnectTimers.add(fallbackTimer);
+    }
+    return toDisconnect.length;
   }
 
   public sendCommandToBooth(
@@ -960,7 +1062,7 @@ export class RealtimeHubService {
     cmd: RealtimeCommandPayload
   ): { deliveredRealtime: boolean } {
     const booth = this.boothSockets.get(kioskId);
-    if (!booth || booth.socket.readyState !== WS_OPEN) {
+    if (!booth || booth.disconnecting || booth.socket.readyState !== WS_OPEN) {
       return { deliveredRealtime: false };
     }
     const ok = this.safeSend(booth.socket, {
@@ -978,16 +1080,28 @@ export class RealtimeHubService {
   public disconnectBooth(kioskId: string, code = 4001, reason = 'DISCONNECTED'): void {
     const booth = this.boothSockets.get(kioskId);
     if (!booth) return;
+    // Immediately mark disconnecting so nothing slips out during the flush window
+    booth.disconnecting = true;
     const targetSocket = booth.socket;
     const timer = unrefTimer(
       setTimeout(() => {
         this.disconnectTimers.delete(timer);
         if (this.boothSockets.get(kioskId)?.socket !== targetSocket) return;
+        this.cleanupBoothSocket(kioskId, targetSocket);
         try {
           targetSocket.close(code, reason);
         } catch {
           this.safeTerminate(targetSocket);
         }
+        const terminateFallback = unrefTimer(
+          setTimeout(() => {
+            this.disconnectTimers.delete(terminateFallback);
+            if (targetSocket.readyState !== 3) {
+              this.safeTerminate(targetSocket);
+            }
+          }, DISCONNECT_TERMINATE_FALLBACK_MS)
+        );
+        this.disconnectTimers.add(terminateFallback);
       }, DISCONNECT_FLUSH_MS)
     );
     this.disconnectTimers.add(timer);
@@ -1007,13 +1121,14 @@ export class RealtimeHubService {
 
     if (voucher.kioskId) {
       const target = this.boothSockets.get(voucher.kioskId);
-      if (target && this.safeSend(target.socket, serialized)) {
+      if (target && !target.disconnecting && this.safeSend(target.socket, serialized)) {
         delivered++;
       }
       return delivered;
     }
 
     for (const booth of this.boothSockets.values()) {
+      if (booth.disconnecting) continue;
       if (voucher.partnerId && booth.partnerId !== voucher.partnerId) {
         continue;
       }
@@ -1148,6 +1263,10 @@ export class RealtimeHubService {
 }
 
 export const realtimeHub = new RealtimeHubService();
+
+registerPortalAuthInvalidator((filter) => {
+  realtimeHub.disconnectPortalPrincipals(filter);
+});
 
 /**
  * Error handler untuk @fastify/websocket:

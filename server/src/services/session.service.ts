@@ -514,12 +514,14 @@ export class SessionService {
     }
 
     // Kurangi sisa kertas di booth HANYA JIKA pelacakan kertas diaktifkan oleh Mitra (Default: OFF)
+    let resolvedPartnerId: string | null | undefined = undefined;
     if (existing.kioskId) {
       try {
         const kiosk = await this.prisma.kiosk.findUnique({
           where: { id: existing.kioskId },
-          select: { id: true, disabledPackageIds: true, paperRemaining: true },
+          select: { id: true, disabledPackageIds: true, paperRemaining: true, partnerId: true },
         });
+        resolvedPartnerId = kiosk?.partnerId ?? null;
 
         const isPaperTrackingEnabled = Boolean(
           kiosk &&
@@ -563,6 +565,7 @@ export class SessionService {
       realtimeHub.broadcastSessionEvent({
         event: 'SESSION_COMPLETED',
         kioskId: updated.kioskId,
+        partnerId: resolvedPartnerId,
         sessionId: updated.id,
         amount: updated.totalPrice,
       });

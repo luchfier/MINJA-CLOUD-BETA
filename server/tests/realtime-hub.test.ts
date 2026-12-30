@@ -16,7 +16,8 @@ import { kioskRoutes } from '../src/routes/kiosk.routes.js';
 import { ownerRoutes } from '../src/routes/owner.routes.js';
 import { partnerRoutes } from '../src/routes/partner.routes.js';
 import { operatorRoutes } from '../src/routes/operator.routes.js';
-import { KioskService, invalidateKioskHeartbeatCache } from '../src/services/kiosk.service.js';
+import { KioskService, invalidateKioskHeartbeatCache, resolveBoothForRealtime } from '../src/services/kiosk.service.js';
+import { PartnerService } from '../src/services/partner.service.js';
 import { VoucherService } from '../src/services/voucher.service.js';
 import {
   RealtimeHubService,
@@ -757,13 +758,15 @@ describe('Fase 1A: VPS-Direct Realtime WebSocket Hub', () => {
     ownerWs.send(JSON.stringify({ type: 'FETCH_LOGS', kioskId: 'kiosk-a1', requestId: 'req-123', limit: 50 }));
 
     const boothFetch = await boothFetchP;
-    expect(boothFetch.requestId).toBe('req-123');
+    expect(boothFetch.requestId).toBeDefined();
+    expect(boothFetch.requestId).not.toBe('req-123'); // server-generated internalRequestId
     boothA1.send(JSON.stringify({
       type: 'LOGS_SNAPSHOT',
-      requestId: 'req-123',
+      requestId: boothFetch.requestId,
       entries: [{ level: 'info', msg: 'Hello from booth RAM' }],
     }));
     const snap = await ownerSnapP;
+    expect(snap.requestId).toBe('req-123'); // mapped back to clientRequestId
     expect(snap.entries).toHaveLength(1);
     expect(snap.entries[0].msg).toBe('Hello from booth RAM');
 
@@ -938,5 +941,267 @@ describe('Fase 1A: VPS-Direct Realtime WebSocket Hub', () => {
     expect(sockets[5].terminated).toBe(false);
 
     hub.stop();
+  });
+
+  it('9. (Fix #1) Reassign partnerId langsung memutus akses partner lama & mengarahkan event/voucher ke partner baru; delete/invalidate memutus portal WS', async () => {
+    const boothA1 = track(new WebSocket(`${wsBaseUrl}/api/kiosk/ws`, {
+      headers: { 'x-booth-key': 'key-a1', 'x-hardware-id': 'HW-A1' },
+    }));
+    await waitForMessage(boothA1, (m) => m.type === 'WELCOME_ACK');
+
+    const partnerAToken = signCustomToken({ sub: 'partner-a', role: 'partner', partnerId: 'partner-a' }).token;
+    const partnerBToken = signCustomToken({ sub: 'partner-b', role: 'partner', partnerId: 'partner-b' }).token;
+    const partnerAWs = track(await connectWs(`${wsBaseUrl}/api/portal/ws?ticket=${await issueTicket(partnerAToken)}`));
+    const partnerBWs = track(await connectWs(`${wsBaseUrl}/api/portal/ws?ticket=${await issueTicket(partnerBToken)}`));
+
+    const partnerAMsgs: any[] = [];
+    const partnerBMsgPromise = waitForMessage(
+      partnerBWs,
+      (m) => m.type === 'COMMAND_ACK' && m.commandId === 'cmd-after-reassign'
+    );
+    partnerAWs.on('message', (raw) => partnerAMsgs.push(JSON.parse(raw.toString('utf8'))));
+
+    // Reassign kiosk-a1 from partner-a to partner-b via PartnerService.assignKiosk
+    const partnerSvc = new PartnerService(mockDb.prisma);
+    await partnerSvc.assignKiosk('kiosk-a1', 'partner-b');
+
+    // Clear initial messages recorded before reassign
+    partnerAMsgs.length = 0;
+
+    // Partner-scoped voucher for partner-a must NOT hit kiosk-a1; partner-b voucher MUST hit kiosk-a1
+    const aVoucherCount = realtimeHub.broadcastVoucherSync('UPSERT', {
+      id: 'va',
+      code: 'ONLYA',
+      name: 'Only A',
+      discountType: 'fixed',
+      discountValue: 1000,
+      quota: 5,
+      usedCount: 0,
+      validUntil: new Date(Date.now() + 86400_000).toISOString(),
+      isActive: true,
+      partnerId: 'partner-a',
+    });
+    const bVoucherCount = realtimeHub.broadcastVoucherSync('UPSERT', {
+      id: 'vb',
+      code: 'ONLYB',
+      name: 'Only B',
+      discountType: 'fixed',
+      discountValue: 1000,
+      quota: 5,
+      usedCount: 0,
+      validUntil: new Date(Date.now() + 86400_000).toISOString(),
+      isActive: true,
+      partnerId: 'partner-b',
+    });
+    expect(aVoucherCount).toBe(0);
+    expect(bVoucherCount).toBe(1);
+
+    // COMMAND_ACK from boothA1 must now route to partner B, NOT partner A
+    boothA1.send(JSON.stringify({
+      type: 'COMMAND_ACK',
+      commandId: 'cmd-after-reassign',
+      command: 'UNLOCK',
+      status: 'ok',
+    }));
+    const bAck = await partnerBMsgPromise;
+    expect(bAck.kioskId).toBe('kiosk-a1');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(partnerAMsgs.some((m) => m.commandId === 'cmd-after-reassign')).toBe(false);
+
+    // Invalidating partner-a auth cache immediately closes partner A's open portal socket
+    const pAClosedP = waitForClose(partnerAWs);
+    invalidatePartnerAuthCache('partner-a');
+    const pAClosed = await pAClosedP;
+    expect(pAClosed.code).toBe(4001);
+
+    // detachPartnerBooths clears partner-b from liveBoothStates & boothSockets
+    realtimeHub.detachPartnerBooths('partner-b');
+    expect(realtimeHub.getLiveBoothState('kiosk-a1')?.partnerId).toBeNull();
+  });
+
+  it('10. (Fix #2 & #8) disconnectBooth segera memblokir command/voucher saat flush window lalu menghapus socket dan set screen=OFFLINE', async () => {
+    const boothA1 = track(new WebSocket(`${wsBaseUrl}/api/kiosk/ws`, {
+      headers: { 'x-booth-key': 'key-a1', 'x-hardware-id': 'HW-A1' },
+    }));
+    await waitForMessage(boothA1, (m) => m.type === 'WELCOME_ACK');
+
+    boothA1.send(JSON.stringify({ type: 'STATUS_UPDATE', screen: 'CAPTURE' }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(realtimeHub.getLiveBoothState('kiosk-a1')?.screen).toBe('CAPTURE');
+
+    const closeP = waitForClose(boothA1);
+    realtimeHub.disconnectBooth('kiosk-a1', 4001, 'KEY_ROTATED');
+
+    // Immediately during 150ms flush window: blocked from commands, vouchers, and isBoothConnected
+    expect(realtimeHub.isBoothConnected('kiosk-a1')).toBe(false);
+    expect(realtimeHub.sendCommandToBooth('kiosk-a1', { id: 'blocked', command: 'UNLOCK' }).deliveredRealtime).toBe(false);
+    expect(
+      realtimeHub.broadcastVoucherSync('UPSERT', {
+        id: 'vx',
+        code: 'NOPE',
+        name: 'Nope',
+        discountType: 'fixed',
+        discountValue: 1000,
+        quota: 1,
+        usedCount: 0,
+        validUntil: new Date(Date.now() + 86400_000).toISOString(),
+        isActive: true,
+        kioskId: 'kiosk-a1',
+      })
+    ).toBe(0);
+
+    const closed = await closeP;
+    expect(closed.code).toBe(4001);
+    expect(realtimeHub.getLiveBoothState('kiosk-a1')?.online).toBe(false);
+    expect(realtimeHub.getLiveBoothState('kiosk-a1')?.screen).toBe('OFFLINE');
+  });
+
+  it('11. (Fix #3 & #6) Reconnect booth menggagalkan pending FETCH_LOGS & otomatis mengirim ulang LOG_STREAM_START; 2 tab Owner dengan requestId sama tidak bentrok', async () => {
+    const booth1 = track(new WebSocket(`${wsBaseUrl}/api/kiosk/ws`, {
+      headers: { 'x-booth-key': 'key-a1', 'x-hardware-id': 'HW-A1' },
+    }));
+    await waitForMessage(booth1, (m) => m.type === 'WELCOME_ACK');
+
+    const ownerToken = signCustomToken({ sub: 'owner-1', role: 'owner' }).token;
+    const ownerTab1 = track(await connectWs(`${wsBaseUrl}/api/portal/ws?ticket=${await issueTicket(ownerToken)}`));
+    const ownerTab2 = track(await connectWs(`${wsBaseUrl}/api/portal/ws?ticket=${await issueTicket(ownerToken)}`));
+
+    // Both Owner tabs send FETCH_LOGS with identical client requestId "same-id"
+    const boothReqs: any[] = [];
+    const twoReqsP = new Promise<void>((resolve) => {
+      booth1.on('message', (raw) => {
+        const m = JSON.parse(raw.toString('utf8'));
+        if (m.type === 'FETCH_LOGS') {
+          boothReqs.push(m);
+          if (boothReqs.length === 2) resolve();
+        }
+      });
+    });
+    const tab1SnapP = waitForMessage(ownerTab1, (m) => m.type === 'BOOTH_LOGS_SNAPSHOT');
+    const tab2SnapP = waitForMessage(ownerTab2, (m) => m.type === 'BOOTH_LOGS_SNAPSHOT');
+
+    ownerTab1.send(JSON.stringify({ type: 'FETCH_LOGS', kioskId: 'kiosk-a1', requestId: 'same-id' }));
+    ownerTab2.send(JSON.stringify({ type: 'FETCH_LOGS', kioskId: 'kiosk-a1', requestId: 'same-id' }));
+    await twoReqsP;
+    expect(boothReqs[0].requestId).not.toBe(boothReqs[1].requestId);
+
+    booth1.send(JSON.stringify({ type: 'LOGS_SNAPSHOT', requestId: boothReqs[0].requestId, entries: [{ msg: 'tab1' }] }));
+    booth1.send(JSON.stringify({ type: 'LOGS_SNAPSHOT', requestId: boothReqs[1].requestId, entries: [{ msg: 'tab2' }] }));
+    const [snap1, snap2] = await Promise.all([tab1SnapP, tab2SnapP]);
+    expect(snap1.requestId).toBe('same-id');
+    expect(snap2.requestId).toBe('same-id');
+    expect(snap1.entries[0].msg).toBe('tab1');
+    expect(snap2.entries[0].msg).toBe('tab2');
+
+    // Start live log stream + queue an in-flight FETCH_LOGS before booth reconnects
+    const start1P = waitForMessage(booth1, (m) => m.type === 'LOG_STREAM_START');
+    ownerTab1.send(JSON.stringify({ type: 'LOG_STREAM_START', kioskId: 'kiosk-a1' }));
+    await start1P;
+
+    const failedPendingP = waitForMessage(ownerTab1, (m) => m.type === 'BOOTH_LOGS_SNAPSHOT' && Boolean(m.error));
+    ownerTab1.send(JSON.stringify({ type: 'FETCH_LOGS', kioskId: 'kiosk-a1', requestId: 'inflight-reconnect' }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Booth reconnects -> in-flight FETCH_LOGS fails immediately AND new socket receives LOG_STREAM_START automatically!
+    const booth2 = track(new WebSocket(`${wsBaseUrl}/api/kiosk/ws`, {
+      headers: { 'x-booth-key': 'key-a1', 'x-hardware-id': 'HW-A1' },
+    }));
+    const resumedStreamP = waitForMessage(booth2, (m) => m.type === 'LOG_STREAM_START' && m.kioskId === 'kiosk-a1');
+    const [failedPending, resumed] = await Promise.all([failedPendingP, resumedStreamP]);
+    expect(failedPending.requestId).toBe('inflight-reconnect');
+    expect(failedPending.error).toContain('terhubung ulang');
+    expect(resumed.kioskId).toBe('kiosk-a1');
+  });
+
+  it('12. (Fix #4) broadcastSessionEvent dengan partnerId eksplisit tetap sampai ke Partner walau booth offline', async () => {
+    const partnerAToken = signCustomToken({ sub: 'partner-a', role: 'partner', partnerId: 'partner-a' }).token;
+    const partnerBToken = signCustomToken({ sub: 'partner-b', role: 'partner', partnerId: 'partner-b' }).token;
+    const partnerAWs = track(await connectWs(`${wsBaseUrl}/api/portal/ws?ticket=${await issueTicket(partnerAToken)}`));
+    const partnerBWs = track(await connectWs(`${wsBaseUrl}/api/portal/ws?ticket=${await issueTicket(partnerBToken)}`));
+
+    expect(realtimeHub.isBoothConnected('kiosk-a1')).toBe(false);
+    let partnerBGotIt = false;
+    partnerBWs.on('message', (raw) => {
+      if (JSON.parse(raw.toString('utf8')).type === 'SESSION_EVENT') partnerBGotIt = true;
+    });
+
+    const pAEventP = waitForMessage(partnerAWs, (m) => m.type === 'SESSION_EVENT' && m.sessionId === 'ses-offline-1');
+    realtimeHub.broadcastSessionEvent({
+      event: 'PAYMENT_SETTLED',
+      kioskId: 'kiosk-a1',
+      partnerId: 'partner-a',
+      sessionId: 'ses-offline-1',
+      amount: 35000,
+    });
+    const ev = await pAEventP;
+    expect(ev.amount).toBe(35000);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(partnerBGotIt).toBe(false);
+  });
+
+  it('13. (Minor #5 & #9) updateVoucher narrowing mengirim DELETE ke scope lama + UPSERT ke scope baru; resolveBoothForRealtime fail-closed jika bind DB gagal', async () => {
+    const boothA1 = track(new WebSocket(`${wsBaseUrl}/api/kiosk/ws`, {
+      headers: { 'x-booth-key': 'key-a1', 'x-hardware-id': 'HW-A1' },
+    }));
+    const boothA2 = track(new WebSocket(`${wsBaseUrl}/api/kiosk/ws`, {
+      headers: { 'x-booth-key': 'key-a2', 'x-hardware-id': 'HW-A2' },
+    }));
+    await Promise.all([
+      waitForMessage(boothA1, (m) => m.type === 'WELCOME_ACK'),
+      waitForMessage(boothA2, (m) => m.type === 'WELCOME_ACK'),
+    ]);
+
+    const gotA1: string[] = [];
+    const gotA2: string[] = [];
+    boothA1.on('message', (r) => {
+      const m = JSON.parse(r.toString('utf8'));
+      if (m.type === 'VOUCHER_SYNC') gotA1.push(`${m.action}:${m.voucher.code}`);
+    });
+    boothA2.on('message', (r) => {
+      const m = JSON.parse(r.toString('utf8'));
+      if (m.type === 'VOUCHER_SYNC') gotA2.push(`${m.action}:${m.voucher.code}`);
+    });
+
+    const voucherSvc = new VoucherService(mockDb.prisma);
+    await voucherSvc.updateVoucher('v-partner-a', { kioskId: 'kiosk-a1' });
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(gotA1).toEqual(['DELETE:ALPHAPROMO', 'UPSERT:ALPHAPROMO']);
+    expect(gotA2).toEqual(['DELETE:ALPHAPROMO']);
+
+    // Fail-closed hardware binding: if prisma.kiosk.update throws during initial bind -> 4503
+    const failBindPrisma = {
+      kiosk: {
+        findUnique: async () => ({
+          id: 'k-new',
+          code: 'MJA-NEW',
+          name: 'New Booth',
+          location: 'Test',
+          apiKey: 'key-new-bind',
+          hardwareId: null,
+          isLocked: false,
+          lockReason: null,
+          paperRemaining: 400,
+          paperRollCapacity: 400,
+          disabledPackageIds: [],
+          printerStatus: null,
+          cameraStatus: null,
+          appVersion: null,
+          ipAddress: null,
+          lastHeartbeat: null,
+          partnerId: null,
+          status: 'OFFLINE',
+        }),
+        update: async () => {
+          throw new Error('DB unavailable');
+        },
+      },
+    } as any;
+    const bindRes = await resolveBoothForRealtime(failBindPrisma, 'key-new-bind', 'HW-FIRST');
+    expect(bindRes.ok).toBe(false);
+    if (!bindRes.ok) {
+      expect(bindRes.closeCode).toBe(4503);
+      expect(bindRes.code).toBe('SERVICE_UNAVAILABLE');
+    }
   });
 });

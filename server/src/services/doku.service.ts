@@ -49,6 +49,7 @@ export interface CreateDokuQrisParams {
   sessionId?: string;
   kioskId?: string;
   kioskCode?: string;
+  partnerId?: string | null;
   itemName?: string;
   validitySeconds?: number;
 }
@@ -91,6 +92,7 @@ interface CachedDokuOrder {
   referenceNo?: string;
   sessionId?: string;
   kioskId?: string;
+  partnerId?: string | null;
   grossAmount: number;
   qrString: string;
   paymentUrl?: string;
@@ -806,6 +808,7 @@ export class DokuService {
           referenceNo,
           sessionId: params.sessionId,
           kioskId: params.kioskId,
+          partnerId: params.partnerId ?? null,
           grossAmount: Math.round(params.grossAmount),
           qrString: qrContent,
           status: 'pending',
@@ -978,6 +981,7 @@ export class DokuService {
           referenceNo,
           sessionId: params.sessionId,
           kioskId: params.kioskId,
+          partnerId: params.partnerId ?? null,
           grossAmount: amountInt,
           qrString: paymentUrl,
           paymentUrl,
@@ -1101,12 +1105,13 @@ export class DokuService {
             qrString: true,
             gatewayReferenceNo: true,
             session: {
-              select: { kioskId: true },
+              select: { kioskId: true, kiosk: { select: { partnerId: true } } },
             },
           },
         });
         if (dbPay) {
           const ownerKioskId = dbPay.session?.kioskId || undefined;
+          const ownerPartnerId = dbPay.session?.kiosk?.partnerId ?? null;
           if (callerKioskId && ownerKioskId && ownerKioskId !== callerKioskId) {
             throw new AppError(403, ErrorCode.FORBIDDEN, 'Akses ditolak: order pembayaran ini dimiliki oleh unit booth lain.');
           }
@@ -1127,6 +1132,7 @@ export class DokuService {
             mode: inferredMode,
             sessionId: dbPay.sessionId,
             kioskId: ownerKioskId,
+            partnerId: ownerPartnerId,
             grossAmount: dbPay.grossAmount,
             qrString: dbPay.qrString || '',
             paymentUrl: inferredMode === 'checkout' ? dbPay.qrString || undefined : undefined,
@@ -1296,6 +1302,7 @@ export class DokuService {
         realtimeHub.broadcastSessionEvent({
           event: 'PAYMENT_SETTLED',
           kioskId: cached.kioskId,
+          partnerId: cached.partnerId,
           sessionId: cached.sessionId,
           amount: cached.grossAmount,
         });
@@ -1431,6 +1438,7 @@ export class DokuService {
         realtimeHub.broadcastSessionEvent({
           event: 'PAYMENT_SETTLED',
           kioskId: cached.kioskId,
+          partnerId: cached.partnerId,
           sessionId: cached.sessionId,
           amount: cached.grossAmount,
         });
@@ -1596,21 +1604,25 @@ export class DokuService {
     let alreadySettled = cached?.status === 'settlement';
     let expectedAmount: number | null = cached ? cached.grossAmount : null;
     let resolvedKioskId: string | undefined = cached?.kioskId;
+    let resolvedPartnerId: string | null | undefined = cached?.partnerId;
 
-    if (this.prisma?.payment?.findUnique && (expectedAmount === null || !alreadySettled || !resolvedKioskId)) {
+    if (this.prisma?.payment?.findUnique && (expectedAmount === null || !alreadySettled || !resolvedKioskId || resolvedPartnerId === undefined)) {
       try {
         const dbPay = await this.prisma.payment.findUnique({
           where: { orderId },
           select: {
             grossAmount: true,
             transactionStatus: true,
-            session: { select: { kioskId: true } },
+            session: { select: { kioskId: true, kiosk: { select: { partnerId: true } } } },
           },
         });
         if (dbPay) {
           if (expectedAmount === null) expectedAmount = dbPay.grossAmount;
           if (dbPay.transactionStatus === 'settlement') alreadySettled = true;
           if (!resolvedKioskId && dbPay.session?.kioskId) resolvedKioskId = dbPay.session.kioskId;
+          if (resolvedPartnerId === undefined && dbPay.session?.kiosk) {
+            resolvedPartnerId = dbPay.session.kiosk.partnerId ?? null;
+          }
         }
       } catch {
         // Non-fatal untuk Lazy Cloud Sync
@@ -1649,6 +1661,7 @@ export class DokuService {
       cached.status = txStatus;
       if (referenceNo) cached.referenceNo = referenceNo;
       if (!cached.kioskId && resolvedKioskId) cached.kioskId = resolvedKioskId;
+      if (cached.partnerId === undefined && resolvedPartnerId !== undefined) cached.partnerId = resolvedPartnerId;
       if (txStatus === 'settlement') {
         cached.settlementTime = settlementIso;
       }
@@ -1659,6 +1672,7 @@ export class DokuService {
         mode: 'checkout',
         referenceNo,
         kioskId: resolvedKioskId,
+        partnerId: resolvedPartnerId,
         grossAmount: paidAmount ?? 0,
         qrString: '',
         status: txStatus,
@@ -1692,6 +1706,7 @@ export class DokuService {
       realtimeHub.broadcastSessionEvent({
         event: 'PAYMENT_SETTLED',
         kioskId: resolvedKioskId,
+        partnerId: resolvedPartnerId,
         sessionId: cached?.sessionId,
         amount: paidAmount ?? cached?.grossAmount,
       });
@@ -1853,14 +1868,15 @@ export class DokuService {
     // Anti-Spoofing Nominal & proteksi status settlement + isolasi kepemilikan kiosk di DB
     let expectedAmount: number | null = cached ? cached.grossAmount : null;
     let resolvedKioskId: string | undefined = cached?.kioskId;
-    if (this.prisma?.payment?.findUnique && (expectedAmount === null || !alreadySettled || !resolvedKioskId)) {
+    let resolvedPartnerId: string | null | undefined = cached?.partnerId;
+    if (this.prisma?.payment?.findUnique && (expectedAmount === null || !alreadySettled || !resolvedKioskId || resolvedPartnerId === undefined)) {
       try {
         const dbPay = await this.prisma.payment.findUnique({
           where: { orderId },
           select: {
             grossAmount: true,
             transactionStatus: true,
-            session: { select: { kioskId: true } },
+            session: { select: { kioskId: true, kiosk: { select: { partnerId: true } } } },
           },
         });
         if (dbPay) {
@@ -1872,6 +1888,9 @@ export class DokuService {
           }
           if (!resolvedKioskId && dbPay.session?.kioskId) {
             resolvedKioskId = dbPay.session.kioskId;
+          }
+          if (resolvedPartnerId === undefined && dbPay.session?.kiosk) {
+            resolvedPartnerId = dbPay.session.kiosk.partnerId ?? null;
           }
         }
       } catch {
@@ -1915,6 +1934,7 @@ export class DokuService {
       cached.status = txStatus;
       if (referenceNo) cached.referenceNo = referenceNo;
       if (!cached.kioskId && resolvedKioskId) cached.kioskId = resolvedKioskId;
+      if (cached.partnerId === undefined && resolvedPartnerId !== undefined) cached.partnerId = resolvedPartnerId;
       if (txStatus === 'settlement') {
         cached.settlementTime = settlementIso;
       }
@@ -1924,6 +1944,7 @@ export class DokuService {
         orderId,
         referenceNo,
         kioskId: resolvedKioskId,
+        partnerId: resolvedPartnerId,
         grossAmount: paidAmount ?? 0,
         qrString: String(body.additionalInfo?.qrContent || ''),
         status: txStatus,
@@ -1957,6 +1978,7 @@ export class DokuService {
       realtimeHub.broadcastSessionEvent({
         event: 'PAYMENT_SETTLED',
         kioskId: resolvedKioskId,
+        partnerId: resolvedPartnerId,
         sessionId: cached?.sessionId,
         amount: paidAmount ?? cached?.grossAmount,
       });

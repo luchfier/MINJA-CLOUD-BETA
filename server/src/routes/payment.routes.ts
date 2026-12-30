@@ -85,6 +85,7 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
       sessionId: body.sessionId,
       kioskId: request.kiosk?.id,
       kioskCode: request.kiosk?.code,
+      partnerId: request.kiosk?.partnerId ?? null,
       itemName: body.itemName,
       validitySeconds: body.validitySeconds,
     });

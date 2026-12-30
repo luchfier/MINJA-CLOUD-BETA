@@ -96,6 +96,16 @@ const operatorAuthCache = new Map<
   { isActive: boolean; partnerActive: boolean; partnerId: string; kioskId: string | null; expiresAt: number }
 >();
 
+const portalAuthInvalidators = new Set<
+  (filter: { userId?: string; partnerId?: string }) => void
+>();
+
+export function registerPortalAuthInvalidator(
+  fn: (filter: { userId?: string; partnerId?: string }) => void
+): void {
+  portalAuthInvalidators.add(fn);
+}
+
 export function invalidatePartnerAuthCache(partnerId?: string | null): void {
   if (!partnerId) {
     partnerAuthCache.clear();
@@ -108,6 +118,13 @@ export function invalidatePartnerAuthCache(partnerId?: string | null): void {
       operatorAuthCache.delete(opId);
     }
   }
+  for (const invalidator of portalAuthInvalidators) {
+    try {
+      invalidator({ partnerId });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function invalidateOperatorAuthCache(operatorId?: string | null): void {
@@ -116,6 +133,13 @@ export function invalidateOperatorAuthCache(operatorId?: string | null): void {
     return;
   }
   operatorAuthCache.delete(operatorId);
+  for (const invalidator of portalAuthInvalidators) {
+    try {
+      invalidator({ userId: operatorId });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**

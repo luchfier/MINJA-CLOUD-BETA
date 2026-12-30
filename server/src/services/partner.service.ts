@@ -426,6 +426,8 @@ export class PartnerService {
     });
 
     invalidateBoothAuthCache({ partnerId });
+    realtimeHub.detachPartnerBooths(partnerId);
+    realtimeHub.disconnectPortalPrincipals({ partnerId });
     invalidatePartnerAuthCache(partnerId);
     humanLogger.success('PARTNER', `Mitra [${partner.name}] berhasil dihapus & seluruh booth dikembalikan ke Pusat.`);
     return { success: true, message: `Mitra ${partner.name} berhasil dihapus.` };
@@ -487,6 +489,7 @@ export class PartnerService {
 
     invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
     if (ownerChanged) {
+      realtimeHub.updateBoothPartner(kioskId, partnerId);
       invalidateOperatorAuthCache();
       TransactionEngineService.invalidateCache();
     }

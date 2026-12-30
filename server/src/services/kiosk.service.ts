@@ -74,8 +74,8 @@ export type ResolveBoothRealtimeResult =
   | { ok: true; kiosk: CachedHeartbeatKiosk }
   | {
       ok: false;
-      closeCode: 4001 | 4003;
-      code: 'UNAUTHORIZED' | 'HARDWARE_MISMATCH';
+      closeCode: 4001 | 4003 | 4503;
+      code: 'UNAUTHORIZED' | 'HARDWARE_MISMATCH' | 'SERVICE_UNAVAILABLE';
       message: string;
     };
 
@@ -212,7 +212,12 @@ export async function resolveBoothForRealtime(
         });
       }
     } catch {
-      kiosk = { ...kiosk, hardwareId: incomingHw };
+      return {
+        ok: false,
+        closeCode: 4503,
+        code: 'SERVICE_UNAVAILABLE',
+        message: 'Gagal menyimpan ikatan perangkat fisik ke database.',
+      };
     }
   }
 
@@ -300,28 +305,8 @@ export class KioskService {
     return nowMs - ts <= KioskService.PRINT_COMMAND_TTL_MS;
   }
 
-  public static queuePrintCommand(
-    kioskId: string,
-    cmd: PendingPrintCommand
-  ): { deliveredRealtime: boolean; queuedOffline: boolean } {
-    if (!kioskId) return { deliveredRealtime: false, queuedOffline: false };
-
-    // Realtime-first: kirim langsung via WebSocket jika booth sedang terhubung (tanpa duplikasi di antrean heartbeat)
-    const push = realtimeHub.sendCommandToBooth(kioskId, {
-      id: cmd.id,
-      command: 'REPRINT',
-      payload: cmd as unknown as Record<string, unknown>,
-      requestedBy: cmd.requestedBy,
-      createdAt: cmd.createdAt,
-    });
-    if (push.deliveredRealtime) {
-      humanLogger.info(
-        'REMOTE_PRINT_WS',
-        `Perintah cetak terkirim realtime ke booth ${kioskId}: Sesi ${cmd.sessionId} (${cmd.copies} lembar)`
-      );
-      return { deliveredRealtime: true, queuedOffline: false };
-    }
-
+  public static enqueuePrintCommandOffline(kioskId: string, cmd: PendingPrintCommand): void {
+    if (!kioskId) return;
     const nowMs = Date.now();
     if (KioskService.pendingPrintCommands.size >= KioskService.MAX_PRINT_QUEUE_KIOSKS) {
       for (const [key, list] of KioskService.pendingPrintCommands.entries()) {
@@ -346,6 +331,31 @@ export class KioskService {
       existing.splice(0, existing.length - KioskService.MAX_PRINT_COMMANDS_PER_KIOSK);
     }
     KioskService.pendingPrintCommands.set(kioskId, existing);
+  }
+
+  public static queuePrintCommand(
+    kioskId: string,
+    cmd: PendingPrintCommand
+  ): { deliveredRealtime: boolean; queuedOffline: boolean } {
+    if (!kioskId) return { deliveredRealtime: false, queuedOffline: false };
+
+    // Realtime-first: kirim langsung via WebSocket jika booth sedang terhubung (tanpa duplikasi di antrean heartbeat)
+    const push = realtimeHub.sendCommandToBooth(kioskId, {
+      id: cmd.id,
+      command: 'REPRINT',
+      payload: cmd as unknown as Record<string, unknown>,
+      requestedBy: cmd.requestedBy,
+      createdAt: cmd.createdAt,
+    });
+    if (push.deliveredRealtime) {
+      humanLogger.info(
+        'REMOTE_PRINT_WS',
+        `Perintah cetak terkirim realtime ke booth ${kioskId}: Sesi ${cmd.sessionId} (${cmd.copies} lembar)`
+      );
+      return { deliveredRealtime: true, queuedOffline: false };
+    }
+
+    KioskService.enqueuePrintCommandOffline(kioskId, cmd);
     humanLogger.info('REMOTE_PRINT_QUEUE', `Perintah cetak didaftarkan untuk booth ${kioskId}: Sesi ${cmd.sessionId} (${cmd.copies} lembar)`);
     return { deliveredRealtime: false, queuedOffline: true };
   }
@@ -670,6 +680,7 @@ export class KioskService {
 
     invalidateBoothAuthCache({ kioskId: id, apiKey: existing.apiKey });
     if (ownerChanged) {
+      realtimeHub.updateBoothPartner(id, updated.partnerId ?? null);
       invalidateOperatorAuthCache();
       TransactionEngineService.invalidateCache();
     }
