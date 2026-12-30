@@ -7,7 +7,7 @@ Dokumen ini adalah SOP eksekusi resmi untuk **Hermes Agent** yang berjalan di se
 ## 0. Identitas Target & Larangan Mutlak (Hard Guardrails)
 
 - **Repositori Resmi:** `https://github.com/luchfier/MINJA-CLOUD-BETA.git` (branch: `main`)
-- **Target Commit Minimum:** `4fd995c` (mencakup Fase 1–5 hardening, 10 indeks hemat egress Supabase, `POST /api/kiosk/upload-urls` R2 presigned, DOKU SNAP BI, iOS Safari/ZIP streaming, expiry & operator hardening).
+- **Target Commit Minimum:** `54d09fe` (mencakup Fase 1–5 hardening, 10 indeks hemat egress Supabase, `POST /api/kiosk/upload-urls` R2 presigned, **DOKU Dual Mode Checkout QRIS tanpa Merchant ID/SNAP BI**, iOS Safari/ZIP streaming, Mobile Gallery autoplay/borderless video, expiry & operator hardening).
 - **Direktori Default VPS:** `/var/www/minja-cloud` *(deteksi lebih dulu path eksisting via PM2 sebelum membuat folder baru)*.
 - **Nama Proses PM2:** `minja-cloud` (port internal `127.0.0.1:3000`).
 - **3 Domain Resmi (TIDAK BOLEH DITAMBAH SUBDOMAIN LAIN):**
@@ -106,7 +106,7 @@ fi
 git log -n 2 --oneline
 ```
 
-> **Gate Fase 2:** Pastikan `HEAD` berada di commit `4fd995c` atau lebih baru, dan file `server/prisma/migrations/rename_midtrans_id_to_gateway_reference_no.sql` ada di disk.
+> **Gate Fase 2:** Pastikan `HEAD` berada di commit `54d09fe` atau lebih baru, dan file `server/prisma/migrations/rename_midtrans_id_to_gateway_reference_no.sql` ada di disk.
 
 ---
 
@@ -136,6 +136,7 @@ const keys = [
   "GALLERY_BASE_URL", "TRUST_CLOUDFLARE_PROXY",
   "S3_ENDPOINT", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_BUCKET_NAME", "S3_REGION",
   "R2_PUBLIC_DOMAIN", "R2_USE_SIGNED_URLS",
+  "DOKU_MODE", "DOKU_CHECKOUT_METHODS",
   "DOKU_IS_PRODUCTION", "DOKU_CLIENT_ID", "DOKU_SECRET_KEY", "DOKU_MERCHANT_ID",
   "DOKU_TERMINAL_ID", "DOKU_PRIVATE_KEY_PATH", "DOKU_WEBHOOK_BASE_URL",
   "RESEND_API_KEY", "RESEND_FROM"
@@ -147,7 +148,7 @@ for (const k of keys) {
   if (k === "DATABASE_URL" && v) {
     note += v.includes("connection_limit=1") ? " (WARN: connection_limit=1 -> ubah ke 5!)" : " (OK)";
   }
-  if (k === "R2_USE_SIGNED_URLS" || k === "NODE_ENV" || k === "TRUST_CLOUDFLARE_PROXY" || k === "DOKU_IS_PRODUCTION" || k === "PORT") {
+  if (k === "R2_USE_SIGNED_URLS" || k === "NODE_ENV" || k === "TRUST_CLOUDFLARE_PROXY" || k === "DOKU_MODE" || k === "DOKU_CHECKOUT_METHODS" || k === "DOKU_IS_PRODUCTION" || k === "PORT") {
     note += ` [${v || "unset"}]`;
   }
   console.log(`${k.padEnd(26)} : ${note}`);
@@ -161,11 +162,18 @@ for (const k of keys) {
 3. Pastikan `R2_USE_SIGNED_URLS="true"` (wajib agar galeri kompatibel dengan bucket R2 Privat).
 4. Jika `DATABASE_URL` memakai Supabase Pooler (`:6543`) dengan `connection_limit=1`, ubah menjadi `connection_limit=5` (mencegah antrean/timeout pada request paralel).
 5. Set `TRUST_CLOUDFLARE_PROXY="true"` **HANYA** jika seluruh domain melewati Cloudflare Proxy (orange cloud) / Cloudflare Tunnel; jika koneksi langsung ke IP VPS via Nginx, set `"false"`.
-6. Pastikan `chmod 600 /var/www/minja-cloud/server/.env`.
+6. **DOKU Dual Mode (Checkout QRIS tanpa Merchant ID / SNAP BI):**
+   - Jika `DOKU_MODE` belum ada di `server/.env`, tambahkan:
+     ```env
+     DOKU_MODE="checkout"
+     DOKU_CHECKOUT_METHODS="QRIS"
+     ```
+   - Di mode `checkout`, **hanya `DOKU_CLIENT_ID` dan `DOKU_SECRET_KEY` yang wajib terisi** (`DOKU_MERCHANT_ID` dan `certs/doku-private.pem` bersifat opsional / khusus mode `snap`).
+7. Pastikan `chmod 600 /var/www/minja-cloud/server/.env`.
 
 ### Kondisi STOP & Minta Input User
 - Jika `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, atau `S3_*` berstatus `MISSING`/`PLACEHOLDER` → **berhenti dan minta kredensial asli ke user**.
-- Jika user ingin mengaktifkan **DOKU QRIS** tetapi `server/certs/doku-private.pem` belum ada:
+- Jika `DOKU_MODE="snap"` secara eksplisit tetapi `server/certs/doku-private.pem` belum ada:
   ```bash
   cd /var/www/minja-cloud/server
   npm run doku:keygen
@@ -173,7 +181,7 @@ for (const k of keys) {
   # Tampilkan HANYA PUBLIC KEY agar user bisa upload ke Dashboard DOKU:
   cat certs/doku-public.pem
   ```
-  *(DILARANG mencetak `certs/doku-private.pem`!)*
+  *(DILARANG mencetak `certs/doku-private.pem`! Jika `DOKU_MODE="checkout"` atau `"auto"` tanpa Merchant ID, langkah RSA keygen ini TIDAK diperlukan.)*
 
 ---
 
@@ -447,7 +455,9 @@ Setelah VPS hijau, ingatkan user untuk memastikan 2 hal di dashboard eksternal (
    ]
    ```
    Setelah semua booth memakai `minja-app` v2.0.0 dan `R2_USE_SIGNED_URLS="true"`, akses publik bucket R2 dapat dinonaktifkan (*Private*).
-2. **DOKU Dashboard (jika QRIS DOKU diaktifkan):** Pastikan `doku-public.pem` sudah di-upload ke DOKU Dashboard dan Callback/Notification URL mengarah ke `https://rich.minja.my.id/api/payments/doku/webhook`.
+2. **DOKU Dashboard (jika QRIS DOKU diaktifkan):**
+   - **Mode `checkout` (Direkomendasikan — tanpa Merchant ID / ASPI SNAP BI):** Buka **DOKU Dashboard → Settings → Payment Settings → QRIS → Edit/Konfigurasi**, lalu pasang **Payment Notification URL** ke `https://rich.minja.my.id/api/payments/doku/checkout-webhook`.
+   - **Mode `snap` (Opsional jika Merchant ID SNAP BI sudah disetujui):** Upload `doku-public.pem` ke DOKU Dashboard dan arahkan Callback/Notification URL ke `https://rich.minja.my.id/api/payments/doku/webhook`.
 
 ---
 

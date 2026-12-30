@@ -70,7 +70,9 @@ cp .env.example .env
 nano .env
 ```
 
-> 💡 **PENTING:** Pembayaran QRIS dikelola terpusat di VPS Cloud melalui **DOKU SNAP BI Direct API** (`DOKU_CLIENT_ID`, `DOKU_SECRET_KEY`, `DOKU_PRIVATE_KEY_PATH`, `DOKU_MERCHANT_ID`). Secret & RSA Private Key hanya disimpan di `.env`/disk VPS (tidak pernah di DB atau PC booth). Jalankan `npm run doku:keygen` di `server/` untuk membuat pasangan kunci RSA.
+> 💡 **PENTING:** Pembayaran QRIS dikelola terpusat di VPS Cloud melalui **DOKU Dual Mode**:
+> - **Mode `checkout` (Direkomendasikan — tanpa Merchant ID / ASPI SNAP BI):** Cukup isi `DOKU_MODE="checkout"`, `DOKU_CLIENT_ID`, `DOKU_SECRET_KEY`, dan `DOKU_CHECKOUT_METHODS="QRIS"`. Pasang Notification URL di DOKU Dashboard (`Settings → Payment Settings → QRIS`) ke `https://rich.minja.my.id/api/payments/doku/checkout-webhook`.
+> - **Mode `snap` (Opsional — Direct QRIS SNAP BI):** Hanya jika `DOKU_MERCHANT_ID` & RSA Key (`npm run doku:keygen`) sudah disetujui ASPI/DOKU. Secret tidak pernah disimpan di DB maupun PC booth.
 
 **Contoh isi `.env` produksi yang valid:**
 ```ini
@@ -105,15 +107,20 @@ R2_PUBLIC_DOMAIN="https://pub-<HASH>.r2.dev"
 # "true" = bucket R2 dapat disetel Privat dan galeri menggunakan Presigned GET URL berbatas waktu
 R2_USE_SIGNED_URLS="true"
 
-# 6. PAYMENT GATEWAY (DOKU SNAP BI DIRECT QRIS — TERPUSAT DI VPS)
-# Jalankan `npm run doku:keygen` di folder server/ lalu upload public key ke DOKU Dashboard
+# 6. PAYMENT GATEWAY (DOKU DUAL MODE — TERPUSAT DI VPS)
+# "checkout" = Cukup Client-Id + Secret-Key (tanpa Merchant ID / RSA / ASPI SNAP BI)
+# "snap"     = Direct QRIS SNAP BI (butuh Merchant ID + certs/doku-private.pem)
+# "auto"     = Otomatis pilih "snap" jika Merchant ID & RSA Key terisi, selain itu "checkout"
+DOKU_MODE="checkout"
 DOKU_IS_PRODUCTION="true"
 DOKU_CLIENT_ID="<YOUR_DOKU_CLIENT_ID>"
 DOKU_SECRET_KEY="<YOUR_DOKU_SECRET_KEY>"
-DOKU_MERCHANT_ID="<YOUR_DOKU_MERCHANT_ID>"
+DOKU_CHECKOUT_METHODS="QRIS"
+DOKU_WEBHOOK_BASE_URL="https://rich.minja.my.id"
+# Opsional (HANYA diperlukan jika memakai DOKU_MODE="snap"):
+DOKU_MERCHANT_ID=""
 DOKU_TERMINAL_ID="MJA01"
 DOKU_PRIVATE_KEY_PATH="certs/doku-private.pem"
-DOKU_WEBHOOK_BASE_URL="https://rich.minja.my.id"
 
 # 7. EMAIL DELIVERY SERVICE (Pilih salah satu)
 RESEND_API_KEY="re_xxxxxxxxxxxx"
