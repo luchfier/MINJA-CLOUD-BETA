@@ -487,6 +487,7 @@ describe('DOKU Checkout API Mode — Tanpa Merchant ID / Tanpa ASPI SNAP BI (Iso
         expect(String(init?.headers?.Signature || '')).toMatch(/^HMACSHA256=/);
         const parsed = JSON.parse(String(init?.body || '{}'));
         expect(parsed.order.amount).toBe(35000);
+        expect(parsed.order.language).toBe('ID');
         expect(parsed.payment.payment_method_types).toEqual(['QRIS']);
         return new Response(
           JSON.stringify({

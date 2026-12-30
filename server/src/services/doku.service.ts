@@ -883,6 +883,7 @@ export class DokuService {
         amount: amountInt,
         invoice_number: params.orderId,
         currency: 'IDR',
+        language: 'ID',
         auto_redirect: false,
         line_items: [
           {
