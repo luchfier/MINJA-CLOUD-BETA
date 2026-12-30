@@ -12,6 +12,7 @@ import {
   formatCheckoutUtcTimestamp,
   formatSnapAmount,
   formatSnapWibTimestamp,
+  mapCheckoutTransactionStatus,
   signCheckoutRequest,
   signSnapAsymmetric,
   signSnapSymmetric,
@@ -703,5 +704,343 @@ describe('DOKU Checkout API Mode — Tanpa Merchant ID / Tanpa ASPI SNAP BI (Iso
     expect(hJson.data.configured).toBe(true);
 
     await app.close();
+  });
+
+  it('maps ORDER_EXPIRED to expire and REFUNDED to cancel', () => {
+    expect(mapCheckoutTransactionStatus('ORDER_EXPIRED')).toBe('expire');
+    expect(mapCheckoutTransactionStatus('order_expired')).toBe('expire');
+    expect(mapCheckoutTransactionStatus('REFUNDED')).toBe('cancel');
+    expect(mapCheckoutTransactionStatus('refunded')).toBe('cancel');
+  });
+
+  it('does not truncate string data.message errors, appends Sandbox QRIS hint, and extracts array data.message[0]', async () => {
+    const strErrSvc = new DokuService(undefined, (async () =>
+      new Response(JSON.stringify({ message: 'Channel QRIS is unavailable in sandbox' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })) as any);
+    const strRes = await strErrSvc.createQrisCharge({ orderId: 'MJA-ERR-STR', grossAmount: 15000 });
+    expect(strRes.success).toBe(false);
+    expect(strRes.error).toContain('Channel QRIS is unavailable in sandbox');
+    expect(strRes.error).toContain('DOKU Sandbox tidak mendukung channel QRIS');
+
+    const arrErrSvc = new DokuService(undefined, (async () =>
+      new Response(JSON.stringify({ message: ['Invalid invoice_number format'] }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })) as any);
+    const arrRes = await arrErrSvc.createQrisCharge({ orderId: 'MJA-ERR-ARR', grossAmount: 15000 });
+    expect(arrRes.success).toBe(false);
+    expect(arrRes.error).toContain('Invalid invoice_number format');
+    expect(arrRes.error).toContain('DOKU Sandbox tidak mendukung channel QRIS');
+  });
+
+  it('rejects < 100 IDR amounts without calling DOKU and truncates customer.id to 50 chars with min 5m due date', async () => {
+    let fetchCalls = 0;
+    let capturedBody: any = null;
+    const mockFetch: typeof fetch = (async (_input: any, init?: any) => {
+      fetchCalls++;
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      const twoMinLater = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+      return new Response(
+        JSON.stringify({
+          response: {
+            payment: {
+              url: 'https://sandbox.doku.com/checkout/link/MOCK-50-CHAR',
+              token_id: 'TOK-50',
+              expired_datetime: twoMinLater,
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as any;
+
+    const svc = new DokuService(undefined, mockFetch);
+
+    // Nominal < 100 harus ditolak tanpa memanggil DOKU
+    const lowRes = await svc.createQrisCharge({ orderId: 'MJA-LOW-99', grossAmount: 99 });
+    expect(lowRes.success).toBe(false);
+    expect(lowRes.error).toBe('Nominal minimal pembayaran DOKU Checkout adalah Rp 100.');
+    expect(fetchCalls).toBe(0);
+
+    // customer.id dipotong ke max 50 karakter, payment_due_date minimal 5 menit, dan expired_datetime valid dipakai
+    const longSessionId = 'S'.repeat(75);
+    const okRes = await svc.createQrisCharge({
+      orderId: 'MJA-CUST-50',
+      grossAmount: 10000,
+      sessionId: longSessionId,
+      validitySeconds: 60,
+    });
+    expect(okRes.success).toBe(true);
+    expect(fetchCalls).toBe(1);
+    expect(capturedBody.customer.id.length).toBe(50);
+    expect(capturedBody.payment.payment_due_date).toBe(5);
+    const expiryDeltaMs = Date.parse(okRes.expiryTime!) - Date.now();
+    expect(expiryDeltaMs).toBeGreaterThan(60 * 1000);
+    expect(expiryDeltaMs).toBeLessThan(4 * 60 * 1000);
+
+    // expired_datetime yang tidak parseable harus fallback ke expired_date yang valid
+    const fallbackExpSvc = new DokuService(undefined, (async () =>
+      new Response(
+        JSON.stringify({
+          response: {
+            payment: {
+              url: 'https://sandbox.doku.com/checkout/link/MOCK-FALLBACK-EXP',
+              token_id: 'TOK-FB-EXP',
+              expired_datetime: 'not-a-valid-date',
+              expired_date: new Date(Date.now() + 3 * 60 * 1000).toISOString(),
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as any);
+    const fbExpRes = await fallbackExpSvc.createQrisCharge({
+      orderId: 'MJA-EXP-FB',
+      grossAmount: 12000,
+      validitySeconds: 60,
+    });
+    expect(fbExpRes.success).toBe(true);
+    const fbExpDeltaMs = Date.parse(fbExpRes.expiryTime!) - Date.now();
+    expect(fbExpDeltaMs).toBeGreaterThan(2 * 60 * 1000);
+    expect(fbExpDeltaMs).toBeLessThan(4 * 60 * 1000);
+
+    // expired_datetime terlalu dekat (<= 60s) harus diabaikan dan memakai default dueMinutes (5m)
+    const tooCloseExpSvc = new DokuService(undefined, (async () =>
+      new Response(
+        JSON.stringify({
+          response: {
+            payment: {
+              url: 'https://sandbox.doku.com/checkout/link/MOCK-CLOSE-EXP',
+              token_id: 'TOK-CLOSE-EXP',
+              expired_datetime: new Date(Date.now() + 20 * 1000).toISOString(),
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as any);
+    const closeExpRes = await tooCloseExpSvc.createQrisCharge({
+      orderId: 'MJA-EXP-CLOSE',
+      grossAmount: 12000,
+      validitySeconds: 60,
+    });
+    expect(closeExpRes.success).toBe(true);
+    const closeExpDeltaMs = Date.parse(closeExpRes.expiryTime!) - Date.now();
+    expect(closeExpDeltaMs).toBeGreaterThan(4 * 60 * 1000);
+
+    // expired_datetime yang terlalu jauh (> dueMinutes + 5 menit) harus di-clamp
+    const farFutureSvc = new DokuService(undefined, (async () =>
+      new Response(
+        JSON.stringify({
+          response: {
+            payment: {
+              url: 'https://sandbox.doku.com/checkout/link/MOCK-CLAMP',
+              token_id: 'TOK-CLAMP',
+              expired_date: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as any);
+    const clampedRes = await farFutureSvc.createQrisCharge({
+      orderId: 'MJA-CLAMP-01',
+      grossAmount: 12000,
+      validitySeconds: 60,
+    });
+    expect(clampedRes.success).toBe(true);
+    const clampedDeltaMs = Date.parse(clampedRes.expiryTime!) - Date.now();
+    expect(clampedDeltaMs).toBeLessThanOrEqual(10 * 60 * 1000 + 2000);
+    expect(clampedDeltaMs).toBeGreaterThan(9 * 60 * 1000);
+  });
+
+  it('validates sessionId max(80) and grossAmount min(100) on POST /api/payments/doku/qris/charge', async () => {
+    const app = Fastify();
+    app.setErrorHandler(globalErrorHandler);
+    app.decorate('prisma', {
+      kiosk: {
+        findUnique: async ({ where }: any) =>
+          where.apiKey === 'booth-key-valid'
+            ? { id: 'k1', code: 'MJA-01', name: 'Booth 1', isLocked: false }
+            : null,
+        findFirst: async () => null,
+      },
+      payment: { findUnique: async () => null },
+      session: { findUnique: async () => null },
+    } as any);
+    await app.register(paymentRoutes);
+
+    const tooLongRes = await app.inject({
+      method: 'POST',
+      url: '/api/payments/doku/qris/charge',
+      headers: { 'x-booth-key': 'booth-key-valid' },
+      payload: {
+        orderId: 'MJA-ZOD-81',
+        grossAmount: 15000,
+        sessionId: 'x'.repeat(81),
+      },
+    });
+    expect(tooLongRes.statusCode).toBe(400);
+
+    const lowAmountRes = await app.inject({
+      method: 'POST',
+      url: '/api/payments/doku/qris/charge',
+      headers: { 'x-booth-key': 'booth-key-valid' },
+      payload: {
+        orderId: 'MJA-ZOD-50',
+        grossAmount: 50,
+      },
+    });
+    expect(lowAmountRes.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it('returns cached active pending charge idempotently without duplicate DOKU requests (Checkout & SNAP)', async () => {
+    let checkoutCalls = 0;
+    const checkoutSvc = new DokuService(undefined, (async () => {
+      checkoutCalls++;
+      return new Response(
+        JSON.stringify({
+          response: {
+            payment: {
+              url: `https://sandbox.doku.com/checkout/link/MOCK-IDEM-${checkoutCalls}`,
+              token_id: `TOK-IDEM-${checkoutCalls}`,
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as any);
+
+    const first = await checkoutSvc.createQrisCharge({
+      orderId: 'MJA-IDEM-CHK',
+      grossAmount: 25000,
+      kioskId: 'kiosk-1',
+      validitySeconds: 180,
+    });
+    const second = await checkoutSvc.createQrisCharge({
+      orderId: 'MJA-IDEM-CHK',
+      grossAmount: 25000,
+      kioskId: 'kiosk-1',
+      validitySeconds: 180,
+    });
+    expect(checkoutCalls).toBe(1);
+    expect(second).toEqual(first);
+    expect(second.mode).toBe('checkout');
+    expect(second.paymentUrl).toBe('https://sandbox.doku.com/checkout/link/MOCK-IDEM-1');
+
+    // Cross-booth hijack pada cached pending order tetap harus ditolak 403
+    await expect(
+      checkoutSvc.createQrisCharge({
+        orderId: 'MJA-IDEM-CHK',
+        grossAmount: 25000,
+        kioskId: 'kiosk-2',
+        validitySeconds: 180,
+      })
+    ).rejects.toMatchObject({ statusCode: 403 });
+    expect(checkoutCalls).toBe(1);
+
+    // Jika nominal berubah -> tidak boleh memakai cache lama
+    const differentAmount = await checkoutSvc.createQrisCharge({
+      orderId: 'MJA-IDEM-CHK',
+      grossAmount: 30000,
+      validitySeconds: 180,
+    });
+    expect(checkoutCalls).toBe(2);
+    expect(differentAmount.paymentUrl).toBe('https://sandbox.doku.com/checkout/link/MOCK-IDEM-2');
+
+    // Jika sisa waktu <= 15 detik -> buat tagihan baru
+    const cached = DokuService.getCachedOrder('MJA-IDEM-CHK')!;
+    cached.expiryTimeMs = Date.now() + 10_000;
+    const nearExpiry = await checkoutSvc.createQrisCharge({
+      orderId: 'MJA-IDEM-CHK',
+      grossAmount: 30000,
+      validitySeconds: 180,
+    });
+    expect(checkoutCalls).toBe(3);
+    expect(nearExpiry.paymentUrl).toBe('https://sandbox.doku.com/checkout/link/MOCK-IDEM-3');
+
+    // Uji SNAP mode idempotency
+    const prevMode = process.env['DOKU_MODE'];
+    const prevMid = process.env['DOKU_MERCHANT_ID'];
+    const prevKey = process.env['DOKU_PRIVATE_KEY'];
+    process.env['DOKU_MODE'] = 'snap';
+    process.env['DOKU_MERCHANT_ID'] = TEST_MERCHANT_ID;
+    process.env['DOKU_PRIVATE_KEY'] = TEST_PRIVATE_PEM;
+    reloadEnv();
+    try {
+      let qrCalls = 0;
+      const snapSvc = new DokuService(undefined, (async (input: any) => {
+        const url = String(input);
+        if (url.includes('/access-token/b2b')) {
+          return new Response(JSON.stringify({ accessToken: 'tok_idem_snap', expiresIn: '900' }), { status: 200 });
+        }
+        qrCalls++;
+        return new Response(
+          JSON.stringify({
+            responseCode: '2004700',
+            referenceNo: `DK-IDEM-${qrCalls}`,
+            qrContent: `000201010212IDEM${qrCalls}`,
+          }),
+          { status: 200 }
+        );
+      }) as any);
+
+      const s1 = await snapSvc.createQrisCharge({ orderId: 'MJA-IDEM-SNAP', grossAmount: 20000 });
+      const s2 = await snapSvc.createQrisCharge({ orderId: 'MJA-IDEM-SNAP', grossAmount: 20000 });
+      expect(qrCalls).toBe(1);
+      expect(s2).toEqual(s1);
+      expect(s2.mode).toBe('snap');
+      expect(s2.qrString).toBe('000201010212IDEM1');
+      expect(s2.paymentUrl).toBeUndefined();
+    } finally {
+      if (prevMode === undefined) delete process.env['DOKU_MODE'];
+      else process.env['DOKU_MODE'] = prevMode;
+      if (prevMid === undefined) delete process.env['DOKU_MERCHANT_ID'];
+      else process.env['DOKU_MERCHANT_ID'] = prevMid;
+      if (prevKey === undefined) delete process.env['DOKU_PRIVATE_KEY'];
+      else process.env['DOKU_PRIVATE_KEY'] = prevKey;
+      reloadEnv();
+    }
+  });
+
+  it('appends actionable Sandbox QRIS note in testConnection only when QRIS is the sole Checkout method in Sandbox', async () => {
+    const ok404Fetch: typeof fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: 'Order not found' } }), { status: 404 })) as any;
+
+    const svcOnlyQris = new DokuService(undefined, ok404Fetch);
+    const resOnlyQris = await svcOnlyQris.testConnection();
+    expect(resOnlyQris.success).toBe(true);
+    expect(resOnlyQris.message).toContain(
+      '(Catatan: QRIS DOKU hanya tersedia di Production; untuk uji Sandbox tambahkan channel VA/e-Wallet atau aktifkan Production.)'
+    );
+
+    const prevMethods = process.env['DOKU_CHECKOUT_METHODS'];
+    process.env['DOKU_CHECKOUT_METHODS'] = 'QRIS,VIRTUAL_ACCOUNT_BCA';
+    reloadEnv();
+    try {
+      const svcMulti = new DokuService(undefined, ok404Fetch);
+      const resMulti = await svcMulti.testConnection();
+      expect(resMulti.success).toBe(true);
+      expect(resMulti.message).not.toContain('Catatan: QRIS DOKU hanya tersedia di Production');
+    } finally {
+      if (prevMethods === undefined) delete process.env['DOKU_CHECKOUT_METHODS'];
+      else process.env['DOKU_CHECKOUT_METHODS'] = prevMethods;
+      reloadEnv();
+    }
+
+    const prevProd = process.env['DOKU_IS_PRODUCTION'];
+    process.env['DOKU_IS_PRODUCTION'] = 'true';
+    reloadEnv();
+    try {
+      const svcProd = new DokuService(undefined, ok404Fetch);
+      const resProd = await svcProd.testConnection();
+      expect(resProd.success).toBe(true);
+      expect(resProd.isProduction).toBe(true);
+      expect(resProd.message).not.toContain('Catatan: QRIS DOKU hanya tersedia di Production');
+    } finally {
+      if (prevProd === undefined) delete process.env['DOKU_IS_PRODUCTION'];
+      else process.env['DOKU_IS_PRODUCTION'] = prevProd;
+      reloadEnv();
+    }
   });
 });

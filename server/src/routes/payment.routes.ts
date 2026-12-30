@@ -73,8 +73,8 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/payments/doku/qris/charge', { preHandler: [dokuChargeRateLimiter, requireBoothAuth] }, async (request: any, reply) => {
     const schema = z.object({
       orderId: z.string().min(4).max(64),
-      grossAmount: z.number().int().positive(),
-      sessionId: z.string().optional(),
+      grossAmount: z.number().int().min(100),
+      sessionId: z.string().max(80).optional(),
       itemName: z.string().max(100).optional(),
       validitySeconds: z.number().int().min(60).max(3600).optional(),
     });

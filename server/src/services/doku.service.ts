@@ -229,8 +229,16 @@ export function signCheckoutRequest(params: {
 export function mapCheckoutTransactionStatus(status?: string | null): NormalizedPaymentStatus {
   const clean = String(status || '').trim().toUpperCase();
   if (clean === 'SUCCESS' || clean === 'SETTLEMENT' || clean === 'PAID') return 'settlement';
-  if (clean === 'EXPIRED' || clean === 'EXPIRE') return 'expire';
-  if (clean === 'FAILED' || clean === 'CANCELLED' || clean === 'CANCELED' || clean === 'VOID') return 'cancel';
+  if (clean === 'EXPIRED' || clean === 'EXPIRE' || clean === 'ORDER_EXPIRED') return 'expire';
+  if (
+    clean === 'FAILED' ||
+    clean === 'CANCELLED' ||
+    clean === 'CANCELED' ||
+    clean === 'VOID' ||
+    clean === 'REFUNDED'
+  ) {
+    return 'cancel';
+  }
   return 'pending';
 }
 
@@ -576,9 +584,15 @@ export class DokuService {
         }
 
         if (resp.status === 200 || resp.status === 404) {
+          const sandboxQrisNote =
+            !status.isProduction &&
+            status.checkoutMethods.length === 1 &&
+            status.checkoutMethods[0] === 'QRIS'
+              ? ' (Catatan: QRIS DOKU hanya tersedia di Production; untuk uji Sandbox tambahkan channel VA/e-Wallet atau aktifkan Production.)'
+              : '';
           return {
             success: true,
-            message: `Koneksi DOKU Checkout (${status.isProduction ? 'Production' : 'Sandbox'}) terverifikasi! Channel aktif: ${status.checkoutMethods.join(', ')}.`,
+            message: `Koneksi DOKU Checkout (${status.isProduction ? 'Production' : 'Sandbox'}) terverifikasi! Channel aktif: ${status.checkoutMethods.join(', ')}.${sandboxQrisNote}`,
             mode: 'checkout',
             isProduction: status.isProduction,
             environment: status.environment,
@@ -706,6 +720,29 @@ export class DokuService {
       }
     }
 
+    // Idempotent pending order re-charge: kembalikan tagihan aktif di RAM agar tidak mengirim invoice_number duplikat ke DOKU
+    if (
+      cachedOrder &&
+      cachedOrder.status === 'pending' &&
+      Date.now() < cachedOrder.expiryTimeMs - 15_000 &&
+      cachedOrder.grossAmount === Math.round(params.grossAmount) &&
+      (Boolean(cachedOrder.qrString?.trim()) || Boolean(cachedOrder.paymentUrl?.trim()))
+    ) {
+      const cachedMode: DokuIntegrationMode =
+        cachedOrder.mode || (cachedOrder.paymentUrl ? 'checkout' : 'snap');
+      return {
+        success: true,
+        orderId: cachedOrder.orderId,
+        mode: cachedMode,
+        referenceNo: cachedOrder.referenceNo,
+        ...(cachedMode === 'snap'
+          ? { qrString: cachedOrder.qrString }
+          : { paymentUrl: cachedOrder.paymentUrl || cachedOrder.qrString }),
+        expiryTime: new Date(cachedOrder.expiryTimeMs).toISOString(),
+        isProduction: status.isProduction,
+      };
+    }
+
     // Routing otomatis sesuai mode aktif ('checkout' tanpa Merchant ID/SNAP BI, atau 'snap' Direct QRIS)
     if (status.mode === 'checkout') {
       return this.createCheckoutCharge(params, status);
@@ -824,12 +861,21 @@ export class DokuService {
     const clientId = env.DOKU_CLIENT_ID.trim();
     const secretKey = env.DOKU_SECRET_KEY.trim();
     const checkoutPath = env.DOKU_CHECKOUT_PATH || '/checkout/v1/payment';
-    const amountInt = Math.max(100, Math.round(Number(params.grossAmount) || 0));
+    const amountInt = Math.round(Number(params.grossAmount) || 0);
+    if (!Number.isFinite(amountInt) || amountInt < 100) {
+      return {
+        success: false,
+        orderId: params.orderId,
+        mode: 'checkout',
+        isProduction: status.isProduction,
+        error: 'Nominal minimal pembayaran DOKU Checkout adalah Rp 100.',
+      };
+    }
 
-    // DOKU Checkout payment_due_date memakai satuan menit (min 3 menit agar sinkron dengan timer layar kiosk)
+    // DOKU Checkout payment_due_date memakai satuan menit (min 5 menit agar sinkron dengan timer layar kiosk & batas DOKU)
     const validitySec = Math.max(60, Math.min(3600, Math.round(params.validitySeconds || 180) + 30));
-    const dueMinutes = Math.max(3, Math.min(60, Math.ceil(validitySec / 60)));
-    const expiryDate = new Date(Date.now() + dueMinutes * 60 * 1000);
+    const dueMinutes = Math.max(5, Math.min(60, Math.ceil(validitySec / 60)));
+    let expiryDate = new Date(Date.now() + dueMinutes * 60 * 1000);
     const itemLabel = (params.itemName || 'Sesi Foto MinjaBooth').trim().slice(0, 80) || 'Sesi Foto MinjaBooth';
 
     const requestBody = {
@@ -851,7 +897,7 @@ export class DokuService {
         payment_method_types: status.checkoutMethods,
       },
       customer: {
-        id: (params.sessionId || params.orderId).slice(0, 64),
+        id: (params.sessionId?.trim() || params.orderId).slice(0, 50),
         name: 'Pelanggan MinjaBooth',
         email: 'booth@minja.my.id',
       },
@@ -892,21 +938,36 @@ export class DokuService {
       if (!resp.ok || !paymentUrl) {
         const errMsg =
           data?.error?.message ||
-          data?.message?.[0] ||
-          data?.message ||
+          (Array.isArray(data?.message) ? data.message[0] : data?.message) ||
           `DOKU Checkout gagal membuat tagihan (HTTP ${resp.status})`;
+        const sandboxQrisHint =
+          !status.isProduction && status.checkoutMethods.includes('QRIS')
+            ? ' (DOKU Sandbox tidak mendukung channel QRIS — gunakan Production untuk QRIS atau channel VA/e-Wallet di Sandbox.)'
+            : '';
         return {
           success: false,
           orderId: params.orderId,
           mode: 'checkout',
           isProduction: status.isProduction,
-          error: String(errMsg),
+          error: `${String(errMsg)}${sandboxQrisHint}`,
         };
+      }
+
+      const nowMs = Date.now();
+      const maxAllowedMs = nowMs + (dueMinutes + 5) * 60 * 1000;
+      for (const rawExpired of [paymentObj?.expired_datetime, paymentObj?.expired_date]) {
+        if (typeof rawExpired !== 'string' || !rawExpired.trim()) continue;
+        const parsedMs = new Date(rawExpired.trim()).getTime();
+        if (!Number.isNaN(parsedMs)) {
+          if (parsedMs > nowMs + 60_000) {
+            expiryDate = new Date(Math.min(parsedMs, maxAllowedMs));
+          }
+          break;
+        }
       }
 
       this.pruneOrderCache();
       unknownOrderNegativeCache.delete(params.orderId);
-      const nowMs = Date.now();
       const existingCached = orderStatusCache.get(params.orderId);
       if (!existingCached || existingCached.status !== 'settlement') {
         orderStatusCache.set(params.orderId, {
