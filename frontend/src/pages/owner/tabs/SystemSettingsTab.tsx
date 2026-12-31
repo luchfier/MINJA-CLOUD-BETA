@@ -317,7 +317,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         <div className="flex flex-wrap items-center gap-2.5 bg-slate-950/80 border border-slate-800 rounded-2xl p-3 text-xs">
           <div className="flex items-center gap-1.5">
             <Server className="w-4 h-4 text-indigo-400" />
-            <span className="text-slate-400">API v{health?.version || '2.0.0'}</span>
+            <span className="text-slate-400">API v{health?.version || __APP_VERSION__}</span>
           </div>
           <span
             className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${

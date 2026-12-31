@@ -2,9 +2,14 @@
 // Test health check endpoint
 // Milestone 1: minimal test sesuai M1 deliverables
 
+import fs from 'node:fs';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { buildApp } from '../src/app.js';
 import type { FastifyInstance } from 'fastify';
+
+const SERVER_PKG_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 
 // Setup environment for testing
 process.env['DATABASE_URL'] = process.env['DATABASE_URL'] || 'postgresql://localhost:5432/minjaphotobooth_test';
@@ -37,7 +42,8 @@ describe('System Health Check', () => {
     expect(body.success).toBe(true);
     expect(body.data).toBeDefined();
     expect(body.data.status).toBeDefined();
-    expect(body.data.version).toBe('2.0.0');
+    expect(SERVER_PKG_VERSION).toBe('0.8.0-beta.1');
+    expect(body.data.version).toBe(SERVER_PKG_VERSION);
     expect(body.data.uptime).toBeTypeOf('number');
     expect(body.data.database).toBeDefined();
     expect(body.timestamp).toBeDefined();

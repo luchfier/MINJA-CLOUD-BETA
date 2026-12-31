@@ -1,10 +1,24 @@
 // src/routes/system.routes.ts
 // System endpoints: health check & version info Minja Cloud VPS
 
+import fs from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 import { sendSuccess } from '../middleware/error.middleware.js';
 
-const APP_VERSION = '2.0.0';
+function readServerPackageVersion(): string {
+  try {
+    const pkgUrl = new URL('../../package.json', import.meta.url);
+    const parsed = JSON.parse(fs.readFileSync(pkgUrl, 'utf8'));
+    if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fallback aman bila file tidak dapat dibaca
+  }
+  return '0.8.0-beta.1';
+}
+
+const APP_VERSION = readServerPackageVersion();
 const startTime = Date.now();
 
 export async function systemRoutes(app: FastifyInstance): Promise<void> {

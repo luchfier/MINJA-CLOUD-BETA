@@ -1758,7 +1758,7 @@ export const OwnerPortal: React.FC = () => {
           {/* Security Footnote */}
           <div className="pt-2 border-t border-slate-800/80 text-center space-y-1">
             <p className="text-[10px] text-slate-500">
-              MinjaPhotobooth Enterprise Platform v2.4 • Secured Node
+              MinjaPhotobooth Platform v{__APP_VERSION__} • Secured Node
             </p>
             <p className="text-[9px] text-slate-600 font-mono">
               Audit logging aktif. Seluruh upaya autentikasi dicatat secara permanen.
