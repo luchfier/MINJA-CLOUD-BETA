@@ -739,12 +739,48 @@ export class CloudApi {
     }
   }
 
+  async requestRealtimeTicket(
+    token: string
+  ): Promise<ApiResponse<{ ticket: string; expiresInSeconds: number; wsPath: string }>> {
+    try {
+      const res = await apiFetch(`${API_BASE}/realtime/ticket`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        return json;
+      }
+      if (res.status === 401) {
+        return errResponse('UNAUTHORIZED', json?.error?.message || 'Sesi login kedaluwarsa');
+      }
+      return errResponse(
+        json?.error?.code || 'TICKET_FAILED',
+        json?.error?.message || 'Gagal meminta tiket WebSocket realtime'
+      );
+    } catch (e: any) {
+      return errResponse('NETWORK_ERROR', e?.message || 'Gagal terhubung ke backend server');
+    }
+  }
+
   async toggleOwnerKioskLock(
     token: string | undefined,
     id: string,
     enabled: boolean,
-    reason?: string
-  ): Promise<ApiResponse<{ id: string; code: string; isLocked: boolean; lockReason: string | null; status: KioskStatus }>> {
+    reason?: string,
+    forceNow?: boolean
+  ): Promise<
+    ApiResponse<{
+      id: string;
+      code: string;
+      isLocked: boolean;
+      lockReason: string | null;
+      status: KioskStatus;
+      deliveredRealtime?: boolean;
+    }>
+  > {
     const url = `${API_BASE}/owner/kiosks/${encodeURIComponent(id)}/lock`;
     try {
       const res = await apiFetch(url, {
@@ -753,7 +789,7 @@ export class CloudApi {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ enabled, reason }),
+        body: JSON.stringify({ enabled, reason, forceNow: Boolean(forceNow) }),
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
@@ -1346,7 +1382,13 @@ export class CloudApi {
     }
   }
 
-  async remoteLockPartnerKiosk(token: string | undefined, kioskId: string, isLocked: boolean, reason?: string): Promise<ApiResponse<{ success: boolean; isLocked: boolean; lockReason?: string }>> {
+  async remoteLockPartnerKiosk(
+    token: string | undefined,
+    kioskId: string,
+    isLocked: boolean,
+    reason?: string,
+    forceNow?: boolean
+  ): Promise<ApiResponse<{ success: boolean; isLocked: boolean; lockReason?: string; deliveredRealtime?: boolean }>> {
     try {
       const res = await apiFetch(`${API_BASE}/partner/kiosks/${encodeURIComponent(kioskId)}/lock`, {
         method: 'POST',
@@ -1354,7 +1396,7 @@ export class CloudApi {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ isLocked, reason }),
+        body: JSON.stringify({ isLocked, reason, forceNow: Boolean(forceNow) }),
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));

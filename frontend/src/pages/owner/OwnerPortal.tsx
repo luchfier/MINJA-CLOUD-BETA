@@ -2,7 +2,7 @@
 // SUPER ADMIN & EXECUTIVE NETWORK COMMAND CENTER (MinjaPhotobooth Enterprise)
 // Mendukung Tampilan Desktop Widescreen (1700px) & Mobile Smartphone via Cloudflare Tunnel
 
-import React, { useState, useEffect, useCallback, useMemo, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, Suspense, lazy } from 'react';
 import { copyToClipboard } from '../../utils/clipboard';
 import {
   ShieldCheck,
@@ -51,6 +51,17 @@ import { cloudApi, isJwtExpired } from '../../services/cloudApi';
 import { LiveWibClock } from '../../components/common/LiveWibClock';
 import { getWibDateString, getWibMonthString, getWibDateOffsetString } from '../../utils/formatters';
 import { usePwaInstall } from '../../utils/usePwaInstall';
+import { usePortalRealtime } from '../../hooks/usePortalRealtime';
+import {
+  formatCommandAckFeedback,
+  PortalCommandAckEvent,
+  PortalSessionEvent,
+  BoothLogsSnapshotEvent,
+  BoothLogLineEvent,
+  BoothLogStreamStoppedEvent,
+  RemoteBoothLogEntry,
+  FetchBoothLogsParams,
+} from '../../utils/portalRealtime';
 
 const FleetTab = lazy(() =>
   import('./tabs/FleetTab').then((m) => ({ default: m.FleetTab }))
@@ -66,6 +77,9 @@ const SystemSettingsTab = lazy(() =>
 );
 const ExecutiveSummaryModal = lazy(() =>
   import('../../components/admin/ExecutiveSummaryModal').then((m) => ({ default: m.ExecutiveSummaryModal }))
+);
+const BoothLiveLogDrawer = lazy(() =>
+  import('../../components/owner/BoothLiveLogDrawer').then((m) => ({ default: m.BoothLiveLogDrawer }))
 );
 import {
   CategorizedTransactionItem,
@@ -152,22 +166,83 @@ export const OwnerPortal: React.FC = () => {
   const [kiosks, setKiosks] = useState<KioskItem[]>([]);
   const [partners, setPartners] = useState<PartnerItem[]>([]);
 
-  // Feedback Notification
-  const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const showFeedback = (type: 'success' | 'error', text: string) => {
+  // Feedback Notification (supports success / info / error with timeout ref cleanup)
+  const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showFeedback = useCallback((type: 'success' | 'info' | 'error', text: string) => {
+    if (feedbackTimerRef.current !== null) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
     setFeedbackMsg({ type, text });
-    setTimeout(() => setFeedbackMsg(null), 4000);
-  };
+    feedbackTimerRef.current = setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setFeedbackMsg(null);
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        clearTimeout(feedbackTimerRef.current);
+        feedbackTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // On-demand Booth Live Log Drawer states (max 300 streamed entries in browser RAM)
+  const [activeLogKiosk, setActiveLogKiosk] = useState<KioskItem | null>(null);
+  const [logSnapshot, setLogSnapshot] = useState<BoothLogsSnapshotEvent | null>(null);
+  const [streamLines, setStreamLines] = useState<RemoteBoothLogEntry[]>([]);
+  const [isLogStreaming, setIsLogStreaming] = useState(false);
+  const [logStreamStopReason, setLogStreamStopReason] = useState<string | null>(null);
+  const [isFetchingLogs, setIsFetchingLogs] = useState(false);
+  const activeLogKioskIdRef = useRef<string | null>(null);
+  const activeLogRequestIdRef = useRef<string | null>(null);
+  const isLogStreamingRef = useRef(false);
+  const stopLogStreamRef = useRef<(kioskId: string) => boolean>(() => false);
+  const sessionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const kiosksRef = useRef<KioskItem[]>([]);
+  const tokenRef = useRef<string | null>(token);
+  const fetchAllDataRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    isLogStreamingRef.current = isLogStreaming;
+  }, [isLogStreaming]);
+
+  useEffect(() => {
+    kiosksRef.current = kiosks;
+  }, [kiosks]);
+
+  useEffect(() => {
+    tokenRef.current = token;
+  }, [token]);
 
   // PWA Install & Executive Report States
   const { isInstallable, triggerInstall } = usePwaInstall();
   const [isExecutiveModalOpen, setIsExecutiveModalOpen] = useState(false);
   const [executiveModalSource, setExecutiveModalSource] = useState<'overview' | 'transactions'>('overview');
 
-  // Bersihkan seluruh state sensitif di RAM (API key booth, password partner baru, transaksi, modal) saat logout / 401
+  // Bersihkan seluruh state sensitif di RAM (API key booth, password partner baru, transaksi, modal, log) saat logout / 401
   const clearOwnerSessionState = useCallback(() => {
     localStorage.removeItem('minja_owner_token');
     hasInitializedMasterRef.current = false;
+    if (sessionRefreshTimerRef.current !== null) {
+      clearTimeout(sessionRefreshTimerRef.current);
+      sessionRefreshTimerRef.current = null;
+    }
+    if (activeLogKioskIdRef.current && isLogStreamingRef.current) {
+      isLogStreamingRef.current = false;
+      stopLogStreamRef.current(activeLogKioskIdRef.current);
+    }
+    activeLogKioskIdRef.current = null;
+    activeLogRequestIdRef.current = null;
+    setActiveLogKiosk(null);
+    setLogSnapshot(null);
+    setStreamLines([]);
+    setIsLogStreaming(false);
+    setLogStreamStopReason(null);
+    setIsFetchingLogs(false);
     setToken(null);
     setPasswordInput('');
     setKiosks([]);
@@ -188,6 +263,7 @@ export const OwnerPortal: React.FC = () => {
     setResetPinTarget(null);
     setEditingKioskTarget(null);
     setTargetLockKiosk(null);
+    setLockForceNow(false);
     setResendModalSession(null);
     setIsExecutiveModalOpen(false);
     setIsCreatePartnerModalOpen(false);
@@ -833,6 +909,210 @@ export const OwnerPortal: React.FC = () => {
     return undefined;
   }, [token, fetchAllData]);
 
+  useEffect(() => {
+    fetchAllDataRef.current = fetchAllData;
+  }, [fetchAllData]);
+
+  // ==========================================
+  // VPS-DIRECT REALTIME WEBSOCKET HUB
+  // ==========================================
+  const handleCommandAck = useCallback(
+    (ack: PortalCommandAckEvent) => {
+      const boothCode = kiosksRef.current.find((k) => k.id === ack.kioskId)?.code;
+      const fb = formatCommandAckFeedback(ack, boothCode);
+      showFeedback(fb.type, fb.text);
+
+      const cmd = String(ack.command || '').toUpperCase();
+      if (cmd === 'LOCK' || cmd === 'UNLOCK' || cmd === 'REFILL_PAPER') {
+        const activeToken = tokenRef.current;
+        if (activeToken) {
+          void cloudApi.getOwnerKiosks(activeToken).then((res) => {
+            if (res.success && res.data && tokenRef.current === activeToken) {
+              setKiosks(res.data);
+            }
+          });
+        }
+      }
+    },
+    [showFeedback]
+  );
+
+  const handleSessionEvent = useCallback(
+    (ev: PortalSessionEvent) => {
+      const boothCode = kiosksRef.current.find((k) => k.id === ev.kioskId)?.code || 'BOOTH';
+      if (ev.event === 'PAYMENT_SETTLED') {
+        const amountLabel =
+          typeof ev.amount === 'number' && ev.amount > 0
+            ? ` Rp ${ev.amount.toLocaleString('id-ID')}`
+            : '';
+        showFeedback('info', `[${boothCode}] Pembayaran masuk${amountLabel}.`);
+      } else {
+        showFeedback('info', `[${boothCode}] Sesi foto selesai.`);
+      }
+
+      if (sessionRefreshTimerRef.current !== null) {
+        clearTimeout(sessionRefreshTimerRef.current);
+      }
+      sessionRefreshTimerRef.current = setTimeout(() => {
+        sessionRefreshTimerRef.current = null;
+        if (tokenRef.current) {
+          void fetchAllDataRef.current();
+        }
+      }, 1500);
+    },
+    [showFeedback]
+  );
+
+  const handleLogsSnapshot = useCallback((snap: BoothLogsSnapshotEvent) => {
+    if (!activeLogKioskIdRef.current || snap.kioskId !== activeLogKioskIdRef.current) return;
+    if (activeLogRequestIdRef.current && snap.requestId !== activeLogRequestIdRef.current) return;
+    setLogSnapshot(snap);
+    setIsFetchingLogs(false);
+  }, []);
+
+  const handleLogLine = useCallback((line: BoothLogLineEvent) => {
+    if (!activeLogKioskIdRef.current || line.kioskId !== activeLogKioskIdRef.current) return;
+    if (!line.entry) return;
+    setStreamLines((prev) => {
+      const next = [...prev, line.entry as RemoteBoothLogEntry];
+      return next.length > 300 ? next.slice(next.length - 300) : next;
+    });
+  }, []);
+
+  const handleLogStreamStopped = useCallback((ev: BoothLogStreamStoppedEvent) => {
+    if (!activeLogKioskIdRef.current || ev.kioskId !== activeLogKioskIdRef.current) return;
+    setIsLogStreaming(false);
+    setLogStreamStopReason(ev.reason || 'STOPPED');
+  }, []);
+
+  const handleRealtimeError = useCallback(
+    (err: { code: string; message: string }) => {
+      if (err?.message) {
+        showFeedback('error', err.message);
+      }
+    },
+    [showFeedback]
+  );
+
+  const {
+    wsStatus,
+    liveBoothsById,
+    fetchBoothLogs,
+    startLogStream,
+    keepaliveLogStream,
+    stopLogStream,
+  } = usePortalRealtime({
+    token,
+    enabled: Boolean(token),
+    onCommandAck: handleCommandAck,
+    onSessionEvent: handleSessionEvent,
+    onLogsSnapshot: handleLogsSnapshot,
+    onLogLine: handleLogLine,
+    onLogStreamStopped: handleLogStreamStopped,
+    onError: handleRealtimeError,
+  });
+
+  useEffect(() => {
+    stopLogStreamRef.current = stopLogStream;
+  }, [stopLogStream]);
+
+  useEffect(() => {
+    if (wsStatus !== 'connected') {
+      setIsFetchingLogs(false);
+      if (isLogStreamingRef.current) {
+        setIsLogStreaming(false);
+        setLogStreamStopReason('WS_DISCONNECTED');
+      }
+    }
+  }, [wsStatus]);
+
+  useEffect(() => {
+    return () => {
+      if (sessionRefreshTimerRef.current !== null) {
+        clearTimeout(sessionRefreshTimerRef.current);
+        sessionRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleOpenLiveLogs = useCallback(
+    (kiosk: KioskItem) => {
+      if (
+        activeLogKioskIdRef.current &&
+        activeLogKioskIdRef.current !== kiosk.id &&
+        isLogStreamingRef.current
+      ) {
+        isLogStreamingRef.current = false;
+        stopLogStream(activeLogKioskIdRef.current);
+      }
+      activeLogKioskIdRef.current = kiosk.id;
+      activeLogRequestIdRef.current = null;
+      setActiveLogKiosk(kiosk);
+      setLogSnapshot(null);
+      setStreamLines([]);
+      setIsLogStreaming(false);
+      setLogStreamStopReason(null);
+      setIsFetchingLogs(false);
+    },
+    [stopLogStream]
+  );
+
+  const handleCloseLiveLogs = useCallback(() => {
+    if (activeLogKioskIdRef.current && isLogStreamingRef.current) {
+      isLogStreamingRef.current = false;
+      stopLogStream(activeLogKioskIdRef.current);
+    }
+    activeLogKioskIdRef.current = null;
+    activeLogRequestIdRef.current = null;
+    setActiveLogKiosk(null);
+    setLogSnapshot(null);
+    setStreamLines([]);
+    setIsLogStreaming(false);
+    setLogStreamStopReason(null);
+    setIsFetchingLogs(false);
+  }, [stopLogStream]);
+
+  const handleFetchBoothLogs = useCallback(
+    (params: FetchBoothLogsParams): boolean => {
+      activeLogRequestIdRef.current = params.requestId;
+      const sent = fetchBoothLogs(params);
+      if (sent) {
+        setIsFetchingLogs(true);
+      } else {
+        setIsFetchingLogs(false);
+        showFeedback('error', 'WebSocket portal belum terhubung untuk menarik log booth.');
+      }
+      return sent;
+    },
+    [fetchBoothLogs, showFeedback]
+  );
+
+  const handleStartLogStream = useCallback(
+    (kioskId: string): boolean => {
+      const sent = startLogStream(kioskId);
+      if (sent) {
+        isLogStreamingRef.current = true;
+        setIsLogStreaming(true);
+        setLogStreamStopReason(null);
+      } else {
+        showFeedback('error', 'Gagal memulai live stream — WebSocket belum terhubung.');
+      }
+      return sent;
+    },
+    [startLogStream, showFeedback]
+  );
+
+  const handleStopLogStream = useCallback(
+    (kioskId: string): boolean => {
+      isLogStreamingRef.current = false;
+      const sent = stopLogStream(kioskId);
+      setIsLogStreaming(false);
+      setLogStreamStopReason('OWNER_STOPPED');
+      return sent;
+    },
+    [stopLogStream]
+  );
+
   // ==========================================
   // OPERATIONAL ACTION MODALS
   // ==========================================
@@ -1125,17 +1405,28 @@ export const OwnerPortal: React.FC = () => {
   const [isLockKioskModalOpen, setIsLockKioskModalOpen] = useState(false);
   const [targetLockKiosk, setTargetLockKiosk] = useState<KioskItem | null>(null);
   const [lockReasonInput, setLockReasonInput] = useState('Pengisian ulang kertas / pemeliharaan');
+  const [lockForceNow, setLockForceNow] = useState(false);
   const [isSubmittingLock, setIsSubmittingLock] = useState(false);
 
   const handleConfirmLockKiosk = async () => {
     if (!token || !targetLockKiosk) return;
     setIsSubmittingLock(true);
     try {
-      const res = await cloudApi.toggleOwnerKioskLock(token, targetLockKiosk.id, true, lockReasonInput);
+      const res = await cloudApi.toggleOwnerKioskLock(
+        token,
+        targetLockKiosk.id,
+        true,
+        lockReasonInput,
+        lockForceNow
+      );
       if (res.success) {
-        showFeedback('success', `Booth [${targetLockKiosk.code}] berhasil dikunci.`);
+        const deliveryHint = res.data?.deliveredRealtime
+          ? ' Perintah dikirim realtime via WS.'
+          : ' Booth offline — diterapkan saat online kembali.';
+        showFeedback('success', `Booth [${targetLockKiosk.code}] berhasil dikunci.${deliveryHint}`);
         setIsLockKioskModalOpen(false);
         setTargetLockKiosk(null);
+        setLockForceNow(false);
         fetchAllData();
       } else {
         showFeedback('error', res.error?.message || 'Gagal mengunci booth');
@@ -1152,7 +1443,10 @@ export const OwnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.toggleOwnerKioskLock(token, kioskId, false);
       if (res.success) {
-        showFeedback('success', `Booth [${kioskCode}] berhasil dibuka kembali.`);
+        const deliveryHint = res.data?.deliveredRealtime
+          ? ' Perintah dikirim realtime via WS.'
+          : ' Booth offline — disinkronkan saat online kembali.';
+        showFeedback('success', `Booth [${kioskCode}] berhasil dibuka kembali.${deliveryHint}`);
         fetchAllData();
       } else {
         showFeedback('error', res.error?.message || 'Gagal membuka kunci booth');
@@ -1494,7 +1788,13 @@ export const OwnerPortal: React.FC = () => {
           id: 'fleet' as const,
           label: 'Booth',
           icon: Monitor,
-          badge: kiosks.filter((k) => k.status === 'ONLINE' || k.status === 'IN_SESSION' || k.status === 'PRINTING').length,
+          badge: kiosks.filter(
+            (k) =>
+              Boolean(liveBoothsById[k.id]?.online) ||
+              k.status === 'ONLINE' ||
+              k.status === 'IN_SESSION' ||
+              k.status === 'PRINTING'
+          ).length,
         },
       ],
     },
@@ -1512,10 +1812,37 @@ export const OwnerPortal: React.FC = () => {
     },
   ];
 
-  // Helper Status Counts
-  const onlineKiosksCount = kiosks.filter((k) => k.status === 'ONLINE' || k.status === 'IN_SESSION' || k.status === 'PRINTING').length;
+  // Helper Status Counts (merge realtime WS presence)
+  const onlineKiosksCount = kiosks.filter(
+    (k) =>
+      Boolean(liveBoothsById[k.id]?.online) ||
+      k.status === 'ONLINE' ||
+      k.status === 'IN_SESSION' ||
+      k.status === 'PRINTING'
+  ).length;
   const lockedKiosksCount = kiosks.filter((k) => k.isLocked || k.status === 'MAINTENANCE').length;
-  const offlineKiosksCount = kiosks.filter((k) => k.status === 'OFFLINE').length;
+  const offlineKiosksCount = kiosks.filter(
+    (k) => !liveBoothsById[k.id]?.online && k.status === 'OFFLINE'
+  ).length;
+
+  const wsBadgeMeta =
+    wsStatus === 'connected'
+      ? {
+          label: 'LIVE · WS',
+          wrapper: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
+          dot: 'bg-emerald-400 animate-ping',
+        }
+      : wsStatus === 'connecting'
+      ? {
+          label: 'Menyambung...',
+          wrapper: 'bg-amber-500/10 border-amber-500/30 text-amber-300',
+          dot: 'bg-amber-400 animate-pulse',
+        }
+      : {
+          label: 'Offline',
+          wrapper: 'bg-slate-800 border-slate-700 text-slate-400',
+          dot: 'bg-slate-500',
+        };
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans antialiased selection:bg-indigo-500 selection:text-white">
@@ -1524,12 +1851,21 @@ export const OwnerPortal: React.FC = () => {
       {/* ========================================================= */}
       {feedbackMsg && (
         <div
-          className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-2xl shadow-2xl border text-xs font-bold flex items-center gap-2.5 transition-all animate-bounce ${feedbackMsg.type === 'success'
-            ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
-            : 'bg-rose-950/90 border-rose-500/50 text-rose-200'
-            }`}
+          className={`fixed top-4 right-4 z-[60] max-w-sm px-4 py-3 rounded-2xl shadow-2xl border text-xs font-bold flex items-center gap-2.5 transition-all ${
+            feedbackMsg.type === 'success'
+              ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-200'
+              : feedbackMsg.type === 'info'
+              ? 'bg-cyan-950/95 border-cyan-500/50 text-cyan-100'
+              : 'bg-rose-950/95 border-rose-500/50 text-rose-200'
+          }`}
         >
-          {feedbackMsg.type === 'success' ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <AlertTriangle className="w-4 h-4 text-rose-400" />}
+          {feedbackMsg.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : feedbackMsg.type === 'info' ? (
+            <Activity className="w-4 h-4 text-cyan-400 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+          )}
           <span>{feedbackMsg.text}</span>
         </div>
       )}
@@ -1553,9 +1889,11 @@ export const OwnerPortal: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-300 font-bold">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                  <span>LIVE</span>
+                <div
+                  className={`flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10px] font-bold shrink-0 ${wsBadgeMeta.wrapper}`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${wsBadgeMeta.dot}`} />
+                  <span>{wsBadgeMeta.label}</span>
                 </div>
               </div>
 
@@ -1735,6 +2073,12 @@ export const OwnerPortal: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-1.5">
+              <div
+                className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[9px] font-bold shrink-0 ${wsBadgeMeta.wrapper}`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${wsBadgeMeta.dot}`} />
+                <span>{wsBadgeMeta.label}</span>
+              </div>
               {isInstallable && (
                 <button
                   type="button"
@@ -1888,11 +2232,14 @@ export const OwnerPortal: React.FC = () => {
               partners={partners}
               globalPartnerFilter={globalPartnerFilter}
               globalKioskFilter={globalKioskFilter}
+              liveBoothsById={liveBoothsById}
+              onOpenLiveLogs={handleOpenLiveLogs}
               onOpenCreateModal={() => openCreateKioskModal()}
               onOpenEditModal={handleOpenEditKiosk}
               onCopyApiKey={handleCopyKioskValue}
               onOpenLockModal={(k) => {
                 setTargetLockKiosk(k);
+                setLockForceNow(false);
                 setIsLockKioskModalOpen(true);
               }}
               onUnlockKiosk={handleUnlockKiosk}
@@ -4084,6 +4431,28 @@ export const OwnerPortal: React.FC = () => {
           </div>
         )}
 
+        {/* ON-DEMAND BOOTH LIVE LOG DRAWER (Lazy-loaded, VPS RAM WS only) */}
+        {activeLogKiosk && (
+          <Suspense fallback={null}>
+            <BoothLiveLogDrawer
+              isOpen={Boolean(activeLogKiosk)}
+              onClose={handleCloseLiveLogs}
+              kiosk={activeLogKiosk}
+              liveState={liveBoothsById[activeLogKiosk.id]}
+              wsConnected={wsStatus === 'connected'}
+              onFetchLogs={handleFetchBoothLogs}
+              onStartStream={handleStartLogStream}
+              onKeepaliveStream={keepaliveLogStream}
+              onStopStream={handleStopLogStream}
+              snapshot={logSnapshot}
+              streamLines={streamLines}
+              isStreaming={isLogStreaming}
+              streamStopReason={logStreamStopReason}
+              isFetching={isFetchingLogs}
+            />
+          </Suspense>
+        )}
+
         {/* MODAL KUNCI BOOTH */}
         {isLockKioskModalOpen && targetLockKiosk && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
@@ -4094,7 +4463,7 @@ export const OwnerPortal: React.FC = () => {
                 </div>
                 <div>
                   <h3 className="text-sm font-black text-white">Kunci Booth [{targetLockKiosk.code}]?</h3>
-                  <p className="text-xs text-slate-400">Kiosk akan seketika masuk ke Mode Pemeliharaan</p>
+                  <p className="text-xs text-slate-400">Kiosk akan masuk ke Mode Pemeliharaan</p>
                 </div>
               </div>
 
@@ -4108,10 +4477,25 @@ export const OwnerPortal: React.FC = () => {
                 />
               </div>
 
+              <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-rose-950/30 border border-rose-500/25 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={lockForceNow}
+                  onChange={(e) => setLockForceNow(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-rose-500 focus:ring-rose-500 cursor-pointer"
+                />
+                <span className="text-[11px] text-rose-200 leading-snug">
+                  <strong>Paksa Kunci Sekarang</strong> (interupsi sesi pelanggan aktif)
+                </span>
+              </label>
+
               <div className="flex items-center gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setIsLockKioskModalOpen(false)}
+                  onClick={() => {
+                    setIsLockKioskModalOpen(false);
+                    setLockForceNow(false);
+                  }}
                   className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300 cursor-pointer"
                 >
                   Batal

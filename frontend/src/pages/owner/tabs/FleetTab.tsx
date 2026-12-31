@@ -14,14 +14,19 @@ import {
   Printer,
   Camera,
   Clock,
+  Terminal,
+  AlertTriangle,
 } from 'lucide-react';
 import { KioskItem, PartnerItem } from '../../../types/api';
+import { LiveBoothState, formatKioskScreenLabel } from '../../../utils/portalRealtime';
 
 export interface FleetTabProps {
   kiosks: KioskItem[];
   partners: PartnerItem[];
   globalPartnerFilter: string;
   globalKioskFilter?: string;
+  liveBoothsById?: Record<string, LiveBoothState>;
+  onOpenLiveLogs?: (kiosk: KioskItem) => void;
   onOpenCreateModal: () => void;
   onOpenEditModal: (kiosk: KioskItem) => void;
   onCopyApiKey: (value: string, label: string) => void;
@@ -38,6 +43,8 @@ export const FleetTab: React.FC<FleetTabProps> = ({
   partners,
   globalPartnerFilter,
   globalKioskFilter = 'ALL',
+  liveBoothsById,
+  onOpenLiveLogs,
   onOpenCreateModal,
   onOpenEditModal,
   onCopyApiKey,
@@ -60,14 +67,17 @@ export const FleetTab: React.FC<FleetTabProps> = ({
   const q = fleetSearch.trim().toLowerCase();
   const relevantKiosks = baseKiosks.filter((k) => {
     const partnerName = partners.find((p) => p.id === k.partnerId)?.name || 'Pusat Minja';
+    const isWsOnline = Boolean(liveBoothsById?.[k.id]?.online);
     if (fleetStatusFilter === 'LOCKED' && !(k.isLocked || k.status === 'MAINTENANCE')) return false;
     if (
       fleetStatusFilter === 'ONLINE' &&
-      (k.isLocked || !['ONLINE', 'IN_SESSION', 'PRINTING'].includes(k.status))
+      (k.isLocked || (!isWsOnline && !['ONLINE', 'IN_SESSION', 'PRINTING'].includes(k.status)))
     ) {
       return false;
     }
-    if (fleetStatusFilter === 'OFFLINE' && (k.isLocked || k.status !== 'OFFLINE')) return false;
+    if (fleetStatusFilter === 'OFFLINE' && (k.isLocked || isWsOnline || k.status !== 'OFFLINE')) {
+      return false;
+    }
     if (q) {
       const hay = `${k.code} ${k.name} ${k.location} ${partnerName}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -153,7 +163,16 @@ export const FleetTab: React.FC<FleetTabProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
         {relevantKiosks.map((k) => {
           const partner = partners.find((p) => p.id === k.partnerId);
-          const isLowPaper = k.paperTrackingEnabled && k.paperRemaining <= 50;
+          const live = liveBoothsById?.[k.id];
+          const isWsOnline = Boolean(live?.online);
+          const screenInfo = live ? formatKioskScreenLabel(isWsOnline ? live.screen : 'OFFLINE') : null;
+          const paperRemaining =
+            typeof live?.paperRemaining === 'number' ? live.paperRemaining : k.paperRemaining;
+          const printerStatus = live?.printerStatus ?? k.printerStatus;
+          const cameraStatus = live?.cameraStatus ?? k.cameraStatus;
+          const appVersion = live?.appVersion || k.appVersion;
+          const lastSeen = live?.lastSeenAt || k.lastHeartbeat;
+          const isLowPaper = Boolean(k.paperTrackingEnabled && paperRemaining <= 50);
 
           return (
             <div
@@ -162,26 +181,51 @@ export const FleetTab: React.FC<FleetTabProps> = ({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-xs font-mono font-bold text-amber-300 bg-amber-400/10 px-2 py-0.5 rounded-md border border-amber-400/20">
                       {k.code}
                     </span>
-                    <span
-                      className={`text-[9px] px-2 py-0.5 rounded-full font-bold ${
-                        k.isLocked || k.status === 'MAINTENANCE'
-                          ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                          : k.status === 'ONLINE'
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                          : k.status === 'IN_SESSION' || k.status === 'PRINTING'
-                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
-                          : 'bg-slate-800 text-slate-400 border border-slate-700'
-                      }`}
-                    >
-                      {k.isLocked || k.status === 'MAINTENANCE' ? 'Terkunci' : k.status}
-                    </span>
-                    {k.appVersion && (
+                    {isWsOnline ? (
+                      <span className="inline-flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-full font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                        <span>LIVE · WS</span>
+                      </span>
+                    ) : (
+                      <span
+                        className={`text-[9px] px-2 py-0.5 rounded-full font-bold ${
+                          k.isLocked || k.status === 'MAINTENANCE'
+                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                            : k.status === 'ONLINE'
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                            : k.status === 'IN_SESSION' || k.status === 'PRINTING'
+                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                            : 'bg-slate-800 text-slate-400 border border-slate-700'
+                        }`}
+                      >
+                        {k.isLocked || k.status === 'MAINTENANCE' ? 'Terkunci' : live ? 'OFFLINE' : k.status}
+                      </span>
+                    )}
+                    {isWsOnline && (k.isLocked || k.status === 'MAINTENANCE') && (
+                      <span className="text-[9px] px-2 py-0.5 rounded-full font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                        Terkunci
+                      </span>
+                    )}
+                    {screenInfo && isWsOnline && (
+                      <span
+                        className={`text-[9px] px-2 py-0.5 rounded-full font-bold border ${
+                          screenInfo.tone === 'active'
+                            ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                            : screenInfo.tone === 'idle'
+                            ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                        }`}
+                      >
+                        {screenInfo.label}
+                      </span>
+                    )}
+                    {appVersion && (
                       <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                        v{k.appVersion}
+                        v{appVersion}
                       </span>
                     )}
                   </div>
@@ -200,6 +244,13 @@ export const FleetTab: React.FC<FleetTabProps> = ({
                   <Edit3 className="w-3.5 h-3.5" />
                 </button>
               </div>
+
+              {live?.errorSummary && (
+                <div className="p-2.5 rounded-xl bg-rose-950/40 border border-rose-500/35 text-[11px] text-rose-200 flex items-start gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                  <span className="line-clamp-2 break-words">{live.errorSummary}</span>
+                </div>
+              )}
 
               {/* Omzet Hari Ini + Hardware Telemetry */}
               <div className="grid grid-cols-2 gap-2 text-[11px]">
@@ -224,7 +275,7 @@ export const FleetTab: React.FC<FleetTabProps> = ({
                     }`}
                   >
                     {k.paperTrackingEnabled
-                      ? `${k.paperRemaining} / ${k.paperRollCapacity} lbr`
+                      ? `${paperRemaining} / ${k.paperRollCapacity} lbr`
                       : 'Tracking Off'}
                   </span>
                   <span className="text-[9px] text-slate-500">
@@ -238,19 +289,19 @@ export const FleetTab: React.FC<FleetTabProps> = ({
                   <span className="flex items-center gap-1">
                     <Printer className="w-3 h-3 text-slate-400" /> Printer:
                   </span>
-                  <span className="font-semibold text-slate-200 truncate">{k.printerStatus || '-'}</span>
+                  <span className="font-semibold text-slate-200 truncate">{printerStatus || '-'}</span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1">
                     <Camera className="w-3 h-3 text-slate-400" /> Kamera:
                   </span>
-                  <span className="font-semibold text-slate-200 truncate">{k.cameraStatus || '-'}</span>
+                  <span className="font-semibold text-slate-200 truncate">{cameraStatus || '-'}</span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1">
-                    <Clock className="w-3 h-3 text-slate-400" /> Heartbeat:
+                    <Clock className="w-3 h-3 text-slate-400" /> {live ? 'Terakhir WS:' : 'Heartbeat:'}
                   </span>
-                  <span className="font-mono text-slate-300">{formatHeartbeat(k.lastHeartbeat)}</span>
+                  <span className="font-mono text-slate-300">{formatHeartbeat(lastSeen)}</span>
                 </div>
               </div>
 
@@ -318,6 +369,16 @@ export const FleetTab: React.FC<FleetTabProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                {onOpenLiveLogs && (
+                  <button
+                    onClick={() => onOpenLiveLogs(k)}
+                    className="py-1.5 px-3 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-200 text-xs font-bold border border-indigo-500/30 flex items-center justify-center gap-1 cursor-pointer"
+                    title="Tarik log diagnostik langsung dari SSD booth (on-demand via WS)"
+                  >
+                    <Terminal className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>Log Live</span>
+                  </button>
+                )}
                 <button
                   onClick={() => onRemoteReset(k.id, k.code)}
                   className="flex-1 py-1.5 px-3 rounded-xl bg-slate-800/80 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 text-xs font-bold border border-slate-700 cursor-pointer"
