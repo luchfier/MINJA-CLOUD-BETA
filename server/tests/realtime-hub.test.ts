@@ -770,10 +770,16 @@ describe('Fase 1A: VPS-Direct Realtime WebSocket Hub', () => {
     expect(snap.entries).toHaveLength(1);
     expect(snap.entries[0].msg).toBe('Hello from booth RAM');
 
-    // Owner LOG_STREAM_START -> live LOG_LINE pass-through -> LOG_STREAM_STOP when Owner closes
+    // Owner LOG_STREAM_START -> live LOG_LINE pass-through -> LOG_STREAM_KEEPALIVE refreshes booth timer -> LOG_STREAM_STOP when Owner closes
     const streamStartP = waitForMessage(boothA1, (m) => m.type === 'LOG_STREAM_START');
     ownerWs.send(JSON.stringify({ type: 'LOG_STREAM_START', kioskId: 'kiosk-a1' }));
     await streamStartP;
+
+    const keepaliveStartP = waitForMessage(boothA1, (m) => m.type === 'LOG_STREAM_START' && m.kioskId === 'kiosk-a1');
+    ownerWs.send(JSON.stringify({ type: 'LOG_STREAM_KEEPALIVE', kioskId: 'kiosk-a1' }));
+    const keepaliveStart = await keepaliveStartP;
+    expect(keepaliveStart.type).toBe('LOG_STREAM_START');
+    expect(keepaliveStart.kioskId).toBe('kiosk-a1');
 
     const lineP = waitForMessage(ownerWs, (m) => m.type === 'BOOTH_LOG_LINE');
     boothA1.send(JSON.stringify({

@@ -46,12 +46,20 @@ import {
   Camera,
   Building2,
   PackagePlus,
+  Activity,
 } from 'lucide-react';
 import { cloudApi, isJwtExpired } from '../../services/cloudApi';
 import { copyToClipboard } from '../../utils/clipboard';
 import { RecentSessionItem, AccessCodeItem } from '../../types/api';
 import { ThermalReceiptDocument } from '../../components/common/ThermalReceiptDocument';
 import { printThermalReceiptElement, formatPassValidityLabel } from '../../utils/thermalPrint';
+import { usePortalRealtime } from '../../hooks/usePortalRealtime';
+import {
+  formatCommandAckFeedback,
+  formatKioskScreenLabel,
+  PortalCommandAckEvent,
+  PortalSessionEvent,
+} from '../../utils/portalRealtime';
 
 function formatRelativeHeartbeat(iso: string | null | undefined): string {
   if (!iso) return 'Belum pernah terhubung';
@@ -129,10 +137,47 @@ export const OperatorPortal: React.FC = () => {
   const [recentSessions, setRecentSessions] = useState<RecentSessionItem[]>([]);
   const [myPasses, setMyPasses] = useState<AccessCodeItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [statusMessage, setStatusMessageRaw] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const operatorTokenRef = useRef<string | null>(operatorToken);
+  const kioskStatusRef = useRef<any | null>(null);
+
+  const clearStatusTimer = useCallback(() => {
+    if (statusTimerRef.current !== null) {
+      clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+  }, []);
+
+  const setStatusMessage = useCallback(
+    (msg: { type: 'success' | 'info' | 'error'; text: string } | null) => {
+      clearStatusTimer();
+      setStatusMessageRaw(msg);
+    },
+    [clearStatusTimer]
+  );
+
+  const showTransientStatusMessage = useCallback(
+    (msg: { type: 'success' | 'info' | 'error'; text: string }) => {
+      clearStatusTimer();
+      setStatusMessageRaw(msg);
+      const duration = msg.type === 'error' ? 7000 : msg.type === 'info' ? 5500 : 5000;
+      statusTimerRef.current = setTimeout(() => {
+        statusTimerRef.current = null;
+        setStatusMessageRaw(null);
+      }, duration);
+    },
+    [clearStatusTimer]
+  );
 
   // Bersihkan seluruh state sensitif kasir di RAM (PASS aktif, riwayat sesi, shift summary, PIN) saat logout / 401
   const clearOperatorSessionState = useCallback(() => {
+    clearStatusTimer();
+    if (sessionRefreshTimerRef.current !== null) {
+      clearTimeout(sessionRefreshTimerRef.current);
+      sessionRefreshTimerRef.current = null;
+    }
     localStorage.removeItem('minja_operator_token');
     localStorage.removeItem('minja_operator_info');
     sessionStorage.removeItem('minja_operator_kiosk_id');
@@ -153,7 +198,8 @@ export const OperatorPortal: React.FC = () => {
     setShowPaperModal(false);
     setSelectedSessionForReprint(null);
     setSessionToEmail(null);
-  }, []);
+    setStatusMessageRaw(null);
+  }, [clearStatusTimer]);
 
   // Tangkap event 401 Unauthorized secara terpusat & watchdog kedaluwarsa JWT proaktif
   useEffect(() => {
@@ -465,6 +511,110 @@ export const OperatorPortal: React.FC = () => {
       }
     }
   }, [operatorToken]);
+
+  useEffect(() => {
+    operatorTokenRef.current = operatorToken;
+  }, [operatorToken]);
+
+  useEffect(() => {
+    kioskStatusRef.current = kioskStatus;
+  }, [kioskStatus]);
+
+  useEffect(() => {
+    return () => {
+      clearStatusTimer();
+      if (sessionRefreshTimerRef.current !== null) clearTimeout(sessionRefreshTimerRef.current);
+    };
+  }, [clearStatusTimer]);
+
+  // ==========================================
+  // VPS-DIRECT REALTIME WEBSOCKET HUB (NO LOCK/CONFIG/LOGS)
+  // ==========================================
+  const handleCommandAck = useCallback(
+    (ack: PortalCommandAckEvent) => {
+      const current = kioskStatusRef.current;
+      const boothCode =
+        ack.kioskId === current?.kioskId
+          ? current?.code
+          : Array.isArray(current?.availableKiosks)
+          ? current.availableKiosks.find((b: any) => b.id === ack.kioskId)?.code
+          : undefined;
+      const fb = formatCommandAckFeedback(ack, boothCode);
+      showTransientStatusMessage(fb);
+
+      const cmd = String(ack.command || '').toUpperCase();
+      if (cmd === 'REFILL_PAPER' || cmd === 'LOCK' || cmd === 'UNLOCK') {
+        const activeToken = operatorTokenRef.current;
+        if (activeToken) {
+          const activeKioskId = selectedKioskIdRef.current || undefined;
+          void cloudApi.getOperatorKioskStatus(activeToken, activeKioskId).then((res) => {
+            if (res.success && res.data && operatorTokenRef.current === activeToken) {
+              setKioskStatus(res.data.kiosk || res.data);
+            }
+          });
+        }
+      }
+    },
+    [showTransientStatusMessage]
+  );
+
+  const handleSessionEvent = useCallback(
+    (ev: PortalSessionEvent) => {
+      const current = kioskStatusRef.current;
+      const boothCode =
+        ev.kioskId === current?.kioskId
+          ? current?.code
+          : Array.isArray(current?.availableKiosks)
+          ? current.availableKiosks.find((b: any) => b.id === ev.kioskId)?.code
+          : 'BOOTH';
+      if (ev.event === 'PAYMENT_SETTLED') {
+        const amountLabel =
+          typeof ev.amount === 'number' && ev.amount > 0
+            ? ` Rp ${ev.amount.toLocaleString('id-ID')}`
+            : '';
+        showTransientStatusMessage({
+          type: 'info',
+          text: `[${boothCode || 'BOOTH'}] Pembayaran masuk${amountLabel}.`,
+        });
+      } else {
+        showTransientStatusMessage({
+          type: 'info',
+          text: `[${boothCode || 'BOOTH'}] Sesi foto selesai — daftar cetak ulang diperbarui.`,
+        });
+      }
+
+      if (sessionRefreshTimerRef.current !== null) {
+        clearTimeout(sessionRefreshTimerRef.current);
+      }
+      sessionRefreshTimerRef.current = setTimeout(() => {
+        sessionRefreshTimerRef.current = null;
+        const activeToken = operatorTokenRef.current;
+        if (!activeToken) return;
+        const activeKioskId = selectedKioskIdRef.current || undefined;
+        void Promise.all([
+          cloudApi.getOperatorRecentSessions(activeToken, 20, activeKioskId),
+          cloudApi.getOperatorShiftSummary(activeToken),
+        ]).then(([sessionsRes, shiftRes]) => {
+          if (operatorTokenRef.current !== activeToken) return;
+          if ((selectedKioskIdRef.current || undefined) !== activeKioskId) return;
+          if (sessionsRes.success && sessionsRes.data) {
+            setRecentSessions(sessionsRes.data);
+          }
+          if (shiftRes.success && shiftRes.data) {
+            setShiftSummary(shiftRes.data);
+          }
+        });
+      }, 1500);
+    },
+    [showTransientStatusMessage]
+  );
+
+  const { wsStatus, liveBoothsById } = usePortalRealtime({
+    token: operatorToken,
+    enabled: Boolean(operatorToken),
+    onCommandAck: handleCommandAck,
+    onSessionEvent: handleSessionEvent,
+  });
 
   useEffect(() => {
     if (operatorToken) {
@@ -814,10 +964,23 @@ export const OperatorPortal: React.FC = () => {
       );
 
       if (res.success) {
-        setStatusMessage({
-          type: 'success',
-          text: `Perintah cetak ulang untuk ${selectedSessionForReprint.customerName || selectedSessionForReprint.sessionCode || 'Sesi'} (${reprintCopies} lembar) berhasil dikirim ke printer booth!`,
-        });
+        const deliveredRealtime = res.data?.deliveredRealtime;
+        if (deliveredRealtime === true) {
+          showTransientStatusMessage({
+            type: 'success',
+            text: `Perintah cetak ulang langsung dikirim ke booth — menunggu konfirmasi printer... (${selectedSessionForReprint.customerName || selectedSessionForReprint.sessionCode || 'Sesi'}, ${reprintCopies} lbr)`,
+          });
+        } else if (deliveredRealtime === false) {
+          showTransientStatusMessage({
+            type: 'info',
+            text: `Booth sedang offline — perintah cetak masuk antrean RAM 15 menit (${selectedSessionForReprint.customerName || selectedSessionForReprint.sessionCode || 'Sesi'}, ${reprintCopies} lbr).`,
+          });
+        } else {
+          setStatusMessage({
+            type: 'success',
+            text: `Perintah cetak ulang untuk ${selectedSessionForReprint.customerName || selectedSessionForReprint.sessionCode || 'Sesi'} (${reprintCopies} lembar) berhasil dikirim ke printer booth!`,
+          });
+        }
         setSelectedSessionForReprint(null);
         fetchAllOperatorData(true);
       } else {
@@ -982,14 +1145,52 @@ export const OperatorPortal: React.FC = () => {
     );
   }
 
-  const paperRemaining = Math.max(0, kioskStatus?.paperRemaining ?? 400);
+  const activeKioskIdForLive = kioskStatus?.kioskId || selectedKioskId || '';
+  const liveBooth = activeKioskIdForLive ? liveBoothsById[activeKioskIdForLive] : undefined;
+  const paperRemaining = Math.max(
+    0,
+    liveBooth && liveBooth.online && typeof liveBooth.paperRemaining === 'number'
+      ? liveBooth.paperRemaining
+      : kioskStatus?.paperRemaining ?? 400
+  );
   const paperRollCapacity =
     kioskStatus?.paperRollCapacity && kioskStatus.paperRollCapacity > 0
       ? kioskStatus.paperRollCapacity
       : 400;
   const paperPct = Math.min(100, Math.max(0, Math.round((paperRemaining / paperRollCapacity) * 100)));
   const isLowPaper = paperRemaining <= 50;
-  const isBoothOnline = Boolean(kioskStatus && kioskStatus.status !== 'OFFLINE');
+  const isBoothOnline = liveBooth
+    ? Boolean(liveBooth.online)
+    : Boolean(kioskStatus && kioskStatus.status !== 'OFFLINE');
+  const effectivePrinterStatus =
+    liveBooth && liveBooth.online && liveBooth.printerStatus
+      ? liveBooth.printerStatus
+      : kioskStatus?.printerStatus;
+  const effectiveCameraStatus =
+    liveBooth && liveBooth.online && liveBooth.cameraStatus
+      ? liveBooth.cameraStatus
+      : kioskStatus?.cameraStatus;
+  const screenMeta = formatKioskScreenLabel(
+    liveBooth ? liveBooth.screen : isBoothOnline ? 'WELCOME' : 'OFFLINE'
+  );
+  const wsBadgeMeta =
+    wsStatus === 'connected'
+      ? {
+          label: 'LIVE · WS',
+          wrapper: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
+          dot: 'bg-emerald-400 animate-ping',
+        }
+      : wsStatus === 'connecting'
+      ? {
+          label: 'Menyambung...',
+          wrapper: 'bg-amber-500/10 border-amber-500/30 text-amber-300',
+          dot: 'bg-amber-400 animate-pulse',
+        }
+      : {
+          label: 'Offline',
+          wrapper: 'bg-slate-800 border-slate-700 text-slate-400',
+          dot: 'bg-slate-500',
+        };
   const sessionCashToday =
     shiftSummary?.sessionCashAmount ??
     validTodayPasses
@@ -1036,11 +1237,15 @@ export const OperatorPortal: React.FC = () => {
                       className="bg-transparent text-[11px] font-mono font-bold text-amber-200 focus:outline-none cursor-pointer"
                       title="Pindah Booth Aktif"
                     >
-                      {kioskStatus.availableKiosks.map((bk: any) => (
-                        <option key={bk.id} value={bk.id} className="bg-[#0E131F] text-white">
-                          [{bk.code}] {bk.name} ({bk.status === 'OFFLINE' ? 'Offline' : 'Online'})
-                        </option>
-                      ))}
+                      {kioskStatus.availableKiosks.map((bk: any) => {
+                        const bkLive = liveBoothsById[bk.id];
+                        const bkOnline = bkLive ? Boolean(bkLive.online) : bk.status !== 'OFFLINE';
+                        return (
+                          <option key={bk.id} value={bk.id} className="bg-[#0E131F] text-white">
+                            [{bk.code}] {bk.name} ({bkOnline ? 'Online' : 'Offline'})
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 ) : (
@@ -1056,24 +1261,47 @@ export const OperatorPortal: React.FC = () => {
               <div className="flex items-center flex-wrap gap-2 mt-0.5 text-[10px]">
                 <span
                   className={`inline-flex items-center gap-1 font-bold ${isBoothOnline ? 'text-emerald-400' : 'text-rose-400'}`}
-                  title={`Heartbeat terakhir: ${formatRelativeHeartbeat(kioskStatus.lastHeartbeat)}`}
+                  title={`Heartbeat terakhir: ${formatRelativeHeartbeat(liveBooth?.lastSeenAt || kioskStatus.lastHeartbeat)}`}
                 >
-                  {isBoothOnline ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-                  <span>{isBoothOnline ? 'ONLINE' : 'OFFLINE'}</span>
+                  {liveBooth?.online ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  ) : isBoothOnline ? (
+                    <Wifi className="w-3 h-3" />
+                  ) : (
+                    <WifiOff className="w-3 h-3" />
+                  )}
+                  <span>{liveBooth?.online ? 'LIVE · WS' : isBoothOnline ? 'ONLINE' : 'OFFLINE'}</span>
                   <span className="text-slate-500 font-normal hidden sm:inline">
-                    • {formatRelativeHeartbeat(kioskStatus.lastHeartbeat)}
+                    • {liveBooth?.online ? 'Realtime' : formatRelativeHeartbeat(kioskStatus.lastHeartbeat)}
                   </span>
                 </span>
-                {kioskStatus.printerStatus && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full font-semibold border ${
+                    screenMeta.tone === 'active'
+                      ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'
+                      : screenMeta.tone === 'idle'
+                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                      : 'bg-slate-800/80 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {screenMeta.label}
+                </span>
+                {effectivePrinterStatus && (
                   <span className="hidden lg:inline-flex items-center gap-1 text-slate-400">
                     <Printer className="w-3 h-3 text-sky-400" />
-                    <span>{kioskStatus.printerStatus}</span>
+                    <span>{effectivePrinterStatus}</span>
                   </span>
                 )}
-                {kioskStatus.cameraStatus && (
+                {effectiveCameraStatus && (
                   <span className="hidden lg:inline-flex items-center gap-1 text-slate-400">
                     <Camera className="w-3 h-3 text-purple-400" />
-                    <span>{kioskStatus.cameraStatus}</span>
+                    <span>{effectiveCameraStatus}</span>
+                  </span>
+                )}
+                {liveBooth?.errorSummary && liveBooth.errorSummary.trim() && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-200 max-w-[220px] truncate" title={liveBooth.errorSummary}>
+                    <AlertCircle className="w-2.5 h-2.5 text-amber-400 shrink-0" />
+                    <span className="truncate">{liveBooth.errorSummary}</span>
                   </span>
                 )}
               </div>
@@ -1082,6 +1310,15 @@ export const OperatorPortal: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 md:gap-2.5">
+          {/* Compact Realtime WS Status Pill */}
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[10px] font-bold tracking-wide shrink-0 ${wsBadgeMeta.wrapper}`}
+            title="Status koneksi WebSocket realtime VPS"
+          >
+            <span className={`inline-flex h-1.5 w-1.5 rounded-full ${wsBadgeMeta.dot}`} />
+            <span className="hidden sm:inline">{wsBadgeMeta.label}</span>
+            <span className="sm:hidden">{wsStatus === 'connected' ? 'LIVE' : wsStatus === 'connecting' ? '...' : 'OFF'}</span>
+          </div>
           {/* Paper Remaining Indicator with Quick Adjust */}
           {kioskStatus?.paperTrackingEnabled ? (
             <button
@@ -1189,20 +1426,35 @@ export const OperatorPortal: React.FC = () => {
           <div
             className={`p-4 rounded-2xl text-xs font-semibold flex items-center justify-between shadow-lg ${statusMessage.type === 'success'
               ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-300'
+              : statusMessage.type === 'info'
+              ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-200'
               : 'bg-rose-500/15 border border-rose-500/30 text-rose-300'
               }`}
           >
             <div className="flex items-center gap-2.5">
               {statusMessage.type === 'success' ? (
                 <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+              ) : statusMessage.type === 'info' ? (
+                <Activity className="w-5 h-5 text-cyan-400 shrink-0" />
               ) : (
                 <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
               )}
               <span>{statusMessage.text}</span>
             </div>
-            <button onClick={() => setStatusMessage(null)} className="underline text-[11px]">
+            <button onClick={() => setStatusMessage(null)} className="underline text-[11px] shrink-0 ml-3">
               Tutup
             </button>
+          </div>
+        )}
+
+        {/* Concise Booth Hardware Error Summary Banner (No Raw Logs) */}
+        {liveBooth?.errorSummary && liveBooth.errorSummary.trim() && (
+          <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-200 text-xs flex items-center gap-2.5 shadow-lg">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+            <div>
+              <span className="font-bold">Kendala Booth:</span>{' '}
+              <span className="text-amber-100">{liveBooth.errorSummary}</span>
+            </div>
           </div>
         )}
 

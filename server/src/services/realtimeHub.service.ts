@@ -962,7 +962,7 @@ export class RealtimeHubService {
         );
         subs.set(state.socket, idleTimer);
 
-        if (isFirstSubscriber) {
+        if (isFirstSubscriber || msg.type === 'LOG_STREAM_KEEPALIVE') {
           this.safeSend(booth.socket, {
             type: 'LOG_STREAM_START',
             kioskId,

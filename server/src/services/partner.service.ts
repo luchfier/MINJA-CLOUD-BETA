@@ -1364,11 +1364,12 @@ export class PartnerService {
       : kiosk;
 
     // Invalidasi cache heartbeat & auth booth secara instan agar refill kertas tidak ditimpa balik oleh heartbeat lama
+    let deliveredRealtime: boolean | undefined;
     if (Object.keys(updateData).length > 0) {
       invalidateBoothAuthCache({ kioskId, apiKey: kiosk.apiKey });
       invalidateKioskHeartbeatCache({ kioskId, apiKey: kiosk.apiKey });
       if (input.paperRemaining !== undefined) {
-        realtimeHub.sendCommandToBooth(kioskId, {
+        const pushRes = realtimeHub.sendCommandToBooth(kioskId, {
           id: `refill_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           command: 'REFILL_PAPER',
           payload: {
@@ -1378,6 +1379,7 @@ export class PartnerService {
           },
           requestedBy: 'Mitra',
         });
+        deliveredRealtime = pushRes.deliveredRealtime;
       }
     }
 
@@ -1396,6 +1398,7 @@ export class PartnerService {
       paperRemaining: updated.paperRemaining,
       paperRollCapacity: updated.paperRollCapacity,
       paperTrackingEnabled: isTrackingEnabled,
+      ...(deliveredRealtime !== undefined ? { deliveredRealtime } : {}),
     };
   }
 

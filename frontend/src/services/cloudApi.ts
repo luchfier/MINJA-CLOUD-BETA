@@ -1113,7 +1113,7 @@ export class CloudApi {
     }
   }
 
-  async updatePartnerKioskPaper(token: string | undefined, kioskId: string, paperRemaining?: number, paperTrackingEnabled?: boolean): Promise<ApiResponse<any>> {
+  async updatePartnerKioskPaper(token: string | undefined, kioskId: string, paperRemaining?: number, paperTrackingEnabled?: boolean): Promise<ApiResponse<{ kioskId: string; code: string; name: string; paperRemaining: number; paperRollCapacity: number; paperTrackingEnabled: boolean; deliveredRealtime?: boolean }>> {
     try {
       const res = await apiFetch(`${API_BASE}/partner/kiosks/${encodeURIComponent(kioskId)}/paper`, {
         method: 'POST',
@@ -1354,7 +1354,7 @@ export class CloudApi {
     }
   }
 
-  async remoteResetPartnerKiosk(token: string | undefined, kioskId: string): Promise<ApiResponse<{ success: boolean; message: string }>> {
+  async remoteResetPartnerKiosk(token: string | undefined, kioskId: string): Promise<ApiResponse<{ success: boolean; message: string; deliveredRealtime?: boolean }>> {
     try {
       const res = await apiFetch(`${API_BASE}/partner/kiosks/${encodeURIComponent(kioskId)}/reset`, {
         method: 'POST',
@@ -1368,7 +1368,7 @@ export class CloudApi {
     }
   }
 
-  async remoteBypassPartnerKiosk(token: string | undefined, kioskId: string): Promise<ApiResponse<{ success: boolean; mode: string; sessionCode?: string; passCode?: string; message: string }>> {
+  async remoteBypassPartnerKiosk(token: string | undefined, kioskId: string): Promise<ApiResponse<{ success: boolean; mode: string; sessionCode?: string; passCode?: string; message: string; deliveredRealtime?: boolean }>> {
     try {
       const res = await apiFetch(`${API_BASE}/partner/kiosks/${encodeURIComponent(kioskId)}/bypass`, {
         method: 'POST',
@@ -1607,7 +1607,7 @@ export class CloudApi {
     sessionId: string,
     copies = 1,
     reason?: string
-  ): Promise<ApiResponse<{ jobId: string; status: string; message: string }>> {
+  ): Promise<ApiResponse<{ jobId: string; status: string; message: string; deliveredRealtime?: boolean }>> {
     try {
       const res = await apiFetch(`${API_BASE}/operator/reprint-session`, {
         method: 'POST',

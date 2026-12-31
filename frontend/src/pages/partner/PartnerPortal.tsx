@@ -61,11 +61,19 @@ import {
   Download,
   WifiOff,
   Share,
+  Activity,
 } from 'lucide-react';
 import { cloudApi, isJwtExpired } from '../../services/cloudApi';
 import { LiveWibClock } from '../../components/common/LiveWibClock';
 import { getWibDateString, getWibDateOffsetString } from '../../utils/formatters';
 import { usePwaInstall } from '../../utils/usePwaInstall';
+import { usePortalRealtime } from '../../hooks/usePortalRealtime';
+import {
+  formatCommandAckFeedback,
+  formatKioskScreenLabel,
+  PortalCommandAckEvent,
+  PortalSessionEvent,
+} from '../../utils/portalRealtime';
 
 const ExecutiveSummaryModal = lazy(() =>
   import('../../components/admin/ExecutiveSummaryModal').then((m) => ({ default: m.ExecutiveSummaryModal }))
@@ -117,10 +125,28 @@ export const PartnerPortal: React.FC = () => {
   const [myKiosks, setMyKiosks] = useState<KioskItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [actionSuccessMsg, setActionSuccessMsg] = useState<string | null>(null);
+  const [actionInfoMsg, setActionInfoMsg] = useState<string | null>(null);
   const [actionErrorMsg, setActionErrorMsg] = useState<string | null>(null);
+  const partnerTokenRef = useRef<string | null>(partnerToken);
+  const myKiosksRef = useRef<KioskItem[]>([]);
+  const activeTabRef = useRef<TabKey>(activeTab);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchKiosksAndProfileRef = useRef<() => Promise<void>>(async () => {});
+  const fetchFinancialAnalyticsRef = useRef<() => Promise<void>>(async () => {});
+  const fetchTransactionsRef = useRef<() => Promise<void>>(async () => {});
+  const fetchSessionsRef = useRef<() => Promise<void>>(async () => {});
 
   // Bersihkan seluruh state sensitif di RAM (API key booth, operator, PASS, voucher, transaksi, sandi) saat logout / 401
   const clearPartnerSessionState = useCallback(() => {
+    if (feedbackTimerRef.current !== null) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    if (sessionRefreshTimerRef.current !== null) {
+      clearTimeout(sessionRefreshTimerRef.current);
+      sessionRefreshTimerRef.current = null;
+    }
     localStorage.removeItem('minja_partner_token');
     localStorage.removeItem('minja_partner_info');
     setPartnerToken(null);
@@ -152,6 +178,7 @@ export const PartnerPortal: React.FC = () => {
     setEditingKiosk(null);
     setPaperModalKiosk(null);
     setLockKiosk(null);
+    setLockForceNow(false);
     setResetKioskTarget(null);
     setBypassKioskTarget(null);
     setResendEmailTargetSession(null);
@@ -162,6 +189,7 @@ export const PartnerPortal: React.FC = () => {
     setShowCreateVoucherModal(false);
     setIsExecutiveModalOpen(false);
     setActionSuccessMsg(null);
+    setActionInfoMsg(null);
     setActionErrorMsg(null);
   }, []);
 
@@ -357,6 +385,7 @@ export const PartnerPortal: React.FC = () => {
   // Remote lock modal
   const [lockKiosk, setLockKiosk] = useState<KioskItem | null>(null);
   const [lockReason, setLockReason] = useState('Pengisian ulang kertas / pemeliharaan berkala');
+  const [lockForceNow, setLockForceNow] = useState(false);
   const [isLocking, setIsLocking] = useState(false);
 
   // Remote Reset confirmation modal
@@ -375,21 +404,44 @@ export const PartnerPortal: React.FC = () => {
   const [editKioskCapacity, setEditKioskCapacity] = useState('400');
   const [isUpdatingKiosk, setIsUpdatingKiosk] = useState(false);
 
-  // Notification helper
-  const showNotification = (successMsg?: string, errorMsg?: string) => {
-    if (successMsg) {
-      setActionSuccessMsg(successMsg);
-      setTimeout(() => setActionSuccessMsg(null), 4000);
+  // Notification helper (ref-safe so rapid realtime ACKs never get cut off by stale timers)
+  const showNotification = useCallback((successMsg?: string, errorMsg?: string, infoMsg?: string) => {
+    if (feedbackTimerRef.current !== null) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
     }
-    if (errorMsg) {
-      setActionErrorMsg(errorMsg);
-      setTimeout(() => setActionErrorMsg(null), 5000);
+    setActionSuccessMsg(successMsg || null);
+    setActionErrorMsg(errorMsg || null);
+    setActionInfoMsg(infoMsg || null);
+    if (successMsg || errorMsg || infoMsg) {
+      const duration = errorMsg ? 5500 : infoMsg ? 5000 : 4000;
+      feedbackTimerRef.current = setTimeout(() => {
+        feedbackTimerRef.current = null;
+        setActionSuccessMsg(null);
+        setActionInfoMsg(null);
+        setActionErrorMsg(null);
+      }, duration);
     }
-  };
+  }, []);
 
-  const onlineKiosksCount = myKiosks.filter(
-    (k) => !k.isLocked && (k.status === 'ONLINE' || k.status === 'IN_SESSION' || k.status === 'PRINTING')
-  ).length;
+  useEffect(() => {
+    partnerTokenRef.current = partnerToken;
+  }, [partnerToken]);
+
+  useEffect(() => {
+    myKiosksRef.current = myKiosks;
+  }, [myKiosks]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) clearTimeout(feedbackTimerRef.current);
+      if (sessionRefreshTimerRef.current !== null) clearTimeout(sessionRefreshTimerRef.current);
+    };
+  }, []);
 
   const handlePwaInstallClick = async () => {
     if (isInstallable) {
@@ -686,6 +738,107 @@ export const PartnerPortal: React.FC = () => {
     fetchOperatorsAndPasses,
   ]);
 
+  useEffect(() => {
+    fetchKiosksAndProfileRef.current = fetchKiosksAndProfile;
+    fetchFinancialAnalyticsRef.current = fetchFinancialAnalytics;
+    fetchTransactionsRef.current = fetchTransactions;
+    fetchSessionsRef.current = fetchSessions;
+  }, [fetchKiosksAndProfile, fetchFinancialAnalytics, fetchTransactions, fetchSessions]);
+
+  // ==========================================
+  // VPS-DIRECT REALTIME WEBSOCKET HUB (NO RAW LOGS)
+  // ==========================================
+  const handleCommandAck = useCallback(
+    (ack: PortalCommandAckEvent) => {
+      const boothCode = myKiosksRef.current.find((k) => k.id === ack.kioskId)?.code;
+      const fb = formatCommandAckFeedback(ack, boothCode);
+      if (fb.type === 'success') showNotification(fb.text);
+      else if (fb.type === 'error') showNotification(undefined, fb.text);
+      else showNotification(undefined, undefined, fb.text);
+
+      const cmd = String(ack.command || '').toUpperCase();
+      if (cmd === 'LOCK' || cmd === 'UNLOCK' || cmd === 'REFILL_PAPER') {
+        const activeToken = partnerTokenRef.current;
+        if (activeToken) {
+          void cloudApi.getMyKiosks(activeToken).then((res) => {
+            if (res.success && res.data && partnerTokenRef.current === activeToken) {
+              setMyKiosks(res.data);
+            }
+          });
+        }
+      }
+    },
+    [showNotification]
+  );
+
+  const handleSessionEvent = useCallback(
+    (ev: PortalSessionEvent) => {
+      const boothCode = myKiosksRef.current.find((k) => k.id === ev.kioskId)?.code || 'BOOTH';
+      if (ev.event === 'PAYMENT_SETTLED') {
+        const amountLabel =
+          typeof ev.amount === 'number' && ev.amount > 0
+            ? ` Rp ${ev.amount.toLocaleString('id-ID')}`
+            : '';
+        showNotification(undefined, undefined, `[${boothCode}] Pembayaran masuk${amountLabel}.`);
+      } else {
+        showNotification(undefined, undefined, `[${boothCode}] Sesi foto selesai.`);
+      }
+
+      if (sessionRefreshTimerRef.current !== null) {
+        clearTimeout(sessionRefreshTimerRef.current);
+      }
+      sessionRefreshTimerRef.current = setTimeout(() => {
+        sessionRefreshTimerRef.current = null;
+        if (!partnerTokenRef.current) return;
+        const tab = activeTabRef.current;
+        if (tab === 'analytics') {
+          void fetchFinancialAnalyticsRef.current();
+          void fetchTransactionsRef.current();
+        } else if (tab === 'sessions') {
+          void fetchSessionsRef.current();
+        } else if (tab === 'kiosks') {
+          void fetchKiosksAndProfileRef.current();
+        }
+      }, 1500);
+    },
+    [showNotification]
+  );
+
+  const { wsStatus, liveBoothsById } = usePortalRealtime({
+    token: partnerToken,
+    enabled: Boolean(partnerToken),
+    onCommandAck: handleCommandAck,
+    onSessionEvent: handleSessionEvent,
+  });
+
+  const onlineKiosksCount = myKiosks.filter((k) => {
+    if (k.isLocked) return false;
+    const live = liveBoothsById[k.id];
+    const effectiveOnline = live
+      ? Boolean(live.online)
+      : k.status === 'ONLINE' || k.status === 'IN_SESSION' || k.status === 'PRINTING';
+    return effectiveOnline;
+  }).length;
+
+  const wsBadgeMeta =
+    wsStatus === 'connected'
+      ? {
+          label: 'LIVE · WS',
+          wrapper: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
+          dot: 'bg-emerald-400 animate-ping',
+        }
+      : wsStatus === 'connecting'
+      ? {
+          label: 'Menyambung...',
+          wrapper: 'bg-amber-500/10 border-amber-500/30 text-amber-300',
+          dot: 'bg-amber-400 animate-pulse',
+        }
+      : {
+          label: 'Offline',
+          wrapper: 'bg-slate-800 border-slate-700 text-slate-400',
+          dot: 'bg-slate-500',
+        };
+
   const handleRefreshActiveTab = () => {
     if (activeTab === 'analytics') {
       if (
@@ -967,7 +1120,20 @@ export const PartnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.remoteResetPartnerKiosk(partnerToken, resetKioskTarget.id);
       if (res.success) {
-        showNotification(`Status Cloud booth [${resetKioskTarget.code}] berhasil dikembalikan ke standby ONLINE.`);
+        const deliveredRealtime = res.data?.deliveredRealtime;
+        if (deliveredRealtime === true) {
+          showNotification(
+            `Reset booth [${resetKioskTarget.code}] langsung dikirim via VPS — menunggu konfirmasi booth.`
+          );
+        } else if (deliveredRealtime === false) {
+          showNotification(
+            undefined,
+            undefined,
+            `Status Cloud booth [${resetKioskTarget.code}] direset; booth sedang offline sehingga perintah masuk antrean RAM 15 menit.`
+          );
+        } else {
+          showNotification(`Status Cloud booth [${resetKioskTarget.code}] berhasil dikembalikan ke standby ONLINE.`);
+        }
         setResetKioskTarget(null);
         fetchKiosksAndProfile();
       } else {
@@ -988,7 +1154,21 @@ export const PartnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.remoteBypassPartnerKiosk(partnerToken, bypassKioskTarget.id);
       if (res.success && res.data) {
-        showNotification(res.data.message || `Booth [${bypassKioskTarget.code}] berhasil di-bypass.`);
+        const deliveredRealtime = res.data.deliveredRealtime;
+        if (res.data.mode === 'SESSION_BYPASS' && deliveredRealtime === false) {
+          showNotification(
+            undefined,
+            undefined,
+            `Bypass sesi booth [${bypassKioskTarget.code}] tersimpan — booth sedang offline, perintah masuk antrean RAM 15 menit.`
+          );
+        } else {
+          const baseMsg = res.data.message || `Booth [${bypassKioskTarget.code}] berhasil di-bypass.`;
+          showNotification(
+            res.data.mode === 'SESSION_BYPASS' && deliveredRealtime === true
+              ? `${baseMsg} (Terkirim instan via VPS)`
+              : baseMsg
+          );
+        }
         if (res.data.mode === 'PASS_CODE_GENERATED' && res.data.passCode) {
           setCreatedPassResult({
             id: 'temp-' + Date.now(),
@@ -1028,12 +1208,28 @@ export const PartnerPortal: React.FC = () => {
         partnerToken,
         lockKiosk.id,
         targetState,
-        targetState ? lockReason : undefined
+        targetState ? lockReason : undefined,
+        targetState ? lockForceNow : false
       );
 
       if (res.success) {
-        showNotification(`Booth [${lockKiosk.code}] berhasil ${targetState ? 'DIKUNCI (Mode Pemeliharaan)' : 'DIBUKA KEMBALI'}.`);
+        const actionLabel = targetState ? 'DIKUNCI (Mode Pemeliharaan)' : 'DIBUKA KEMBALI';
+        const deliveredRealtime = res.data?.deliveredRealtime;
+        if (deliveredRealtime === true) {
+          showNotification(
+            `Booth [${lockKiosk.code}] ${actionLabel} — perintah terkirim instan via VPS.`
+          );
+        } else if (deliveredRealtime === false) {
+          showNotification(
+            undefined,
+            undefined,
+            `Booth [${lockKiosk.code}] ${actionLabel} di Cloud — booth sedang offline, diterapkan saat booth terhubung.`
+          );
+        } else {
+          showNotification(`Booth [${lockKiosk.code}] berhasil ${actionLabel}.`);
+        }
         setLockKiosk(null);
+        setLockForceNow(false);
         fetchKiosksAndProfile();
       } else {
         showNotification(undefined, res.error?.message || 'Gagal mengubah status lock booth.');
@@ -1058,7 +1254,20 @@ export const PartnerPortal: React.FC = () => {
     try {
       const res = await cloudApi.updatePartnerKioskPaper(partnerToken, paperModalKiosk.id, sheets, true);
       if (res.success) {
-        showNotification(`Sisa kertas [${paperModalKiosk.code}] diperbarui menjadi ${sheets} lembar (Pelacakan Aktif).`);
+        const deliveredRealtime = res.data?.deliveredRealtime;
+        if (deliveredRealtime === true) {
+          showNotification(
+            `Sisa kertas [${paperModalKiosk.code}] diperbarui menjadi ${sheets} lembar — terkirim instan via VPS.`
+          );
+        } else if (deliveredRealtime === false) {
+          showNotification(
+            undefined,
+            undefined,
+            `Sisa kertas [${paperModalKiosk.code}] tersimpan (${sheets} lbr) — booth sedang offline, tersinkron saat terhubung.`
+          );
+        } else {
+          showNotification(`Sisa kertas [${paperModalKiosk.code}] diperbarui menjadi ${sheets} lembar (Pelacakan Aktif).`);
+        }
         setPaperModalKiosk(null);
         fetchKiosksAndProfile();
       } else {
@@ -1573,10 +1782,21 @@ export const PartnerPortal: React.FC = () => {
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-emerald-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-2 text-sm font-semibold border border-emerald-400/40"
+            className="fixed top-5 left-1/2 -translate-x-1/2 z-[60] max-w-md bg-emerald-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-2 text-sm font-semibold border border-emerald-400/40"
           >
             <CheckCircle2 className="w-5 h-5 flex-shrink-0" />
             <span>{actionSuccessMsg}</span>
+          </motion.div>
+        )}
+        {actionInfoMsg && (
+          <motion.div
+            initial={{ opacity: 0, y: -20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -20 }}
+            className="fixed top-5 left-1/2 -translate-x-1/2 z-[60] max-w-md bg-cyan-950/95 text-cyan-100 px-5 py-3 rounded-xl shadow-2xl flex items-center gap-2 text-sm font-semibold border border-cyan-500/50"
+          >
+            <Activity className="w-5 h-5 text-cyan-400 flex-shrink-0" />
+            <span>{actionInfoMsg}</span>
           </motion.div>
         )}
         {actionErrorMsg && (
@@ -1584,7 +1804,7 @@ export const PartnerPortal: React.FC = () => {
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-rose-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-2 text-sm font-semibold border border-rose-400/40"
+            className="fixed top-5 left-1/2 -translate-x-1/2 z-[60] max-w-md bg-rose-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-2 text-sm font-semibold border border-rose-400/40"
           >
             <AlertCircle className="w-5 h-5 flex-shrink-0" />
             <span>{actionErrorMsg}</span>
@@ -1898,6 +2118,17 @@ export const PartnerPortal: React.FC = () => {
                 </button>
               )}
 
+              {/* Realtime WS Status Pill */}
+              <div
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[10px] font-bold tracking-wide shrink-0 ${wsBadgeMeta.wrapper}`}
+                title="Status koneksi WebSocket realtime VPS"
+              >
+                <span className="relative flex h-2 w-2">
+                  <span className={`inline-flex h-full w-full rounded-full ${wsBadgeMeta.dot}`} />
+                </span>
+                <span>{wsBadgeMeta.label}</span>
+              </div>
+
               {/* Global Refresh Button */}
               <button
                 onClick={handleRefreshActiveTab}
@@ -1972,6 +2203,15 @@ export const PartnerPortal: React.FC = () => {
                   {canShowInstall && <span>Pasang</span>}
                 </button>
               )}
+
+              <div
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[9px] font-bold shrink-0 ${wsBadgeMeta.wrapper}`}
+                title="Status koneksi WebSocket realtime VPS"
+              >
+                <span className={`inline-flex h-1.5 w-1.5 rounded-full ${wsBadgeMeta.dot}`} />
+                <span className="hidden sm:inline">{wsBadgeMeta.label}</span>
+                <span className="sm:hidden">{wsStatus === 'connected' ? 'LIVE' : wsStatus === 'connecting' ? '...' : 'OFF'}</span>
+              </div>
 
               <button
                 onClick={handleRefreshActiveTab}
@@ -2412,19 +2652,41 @@ export const PartnerPortal: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/60">
-                        {financialData?.kiosksComparison.map((k) => (
+                        {financialData?.kiosksComparison.map((k) => {
+                          const live = liveBoothsById[k.kioskId];
+                          const matchedKiosk = myKiosks.find((mk) => mk.id === k.kioskId);
+                          const isLocked = Boolean(matchedKiosk?.isLocked) || k.status === 'MAINTENANCE';
+                          const effectiveOnline = !isLocked && (live
+                            ? Boolean(live.online)
+                            : k.status === 'ONLINE' || k.status === 'IN_SESSION' || k.status === 'PRINTING');
+                          const effectivePaper =
+                            live && live.online && typeof live.paperRemaining === 'number'
+                              ? live.paperRemaining
+                              : k.paperRemaining;
+                          return (
                           <tr key={k.kioskId} className="hover:bg-slate-800/30 transition-colors">
                             <td className="py-2.5 px-3 font-bold text-white">
                               <span className="text-emerald-400">[{k.kioskCode}]</span> {k.kioskName}
                             </td>
                             <td className="py-2.5 px-3">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${k.status === 'ONLINE' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/10 text-amber-400'
-                                }`}>
-                                {k.status}
-                              </span>
+                              {isLocked ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/30">
+                                  DIKUNCI
+                                </span>
+                              ) : live?.online ? (
+                                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                  LIVE · WS
+                                </span>
+                              ) : (
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${effectiveOnline ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
+                                  }`}>
+                                  {effectiveOnline ? 'ONLINE' : 'OFFLINE'}
+                                </span>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 font-semibold text-slate-300">
-                              {(k as any).paperTrackingEnabled ? `${k.paperRemaining} / ${k.paperRollCapacity} lbr` : <span className="text-slate-500 text-xs">Nonaktif</span>}
+                              {(k as any).paperTrackingEnabled ? `${effectivePaper} / ${k.paperRollCapacity} lbr` : <span className="text-slate-500 text-xs">Nonaktif</span>}
                             </td>
                             <td className="py-2.5 px-3 font-semibold text-slate-300">
                               {k.sessionsCount} sesi ({k.paperUsed} lbr)
@@ -2436,7 +2698,8 @@ export const PartnerPortal: React.FC = () => {
                               {formatRp(k.partnerShare)}
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2986,8 +3249,27 @@ export const PartnerPortal: React.FC = () => {
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
                   {myKiosks.map((kiosk) => {
-                    const paperPct = Math.round((kiosk.paperRemaining / (kiosk.paperRollCapacity || 400)) * 100);
-                    const isPaperLow = kiosk.paperRemaining < 50;
+                    const live = liveBoothsById[kiosk.id];
+                    const effectiveOnline = live
+                      ? Boolean(live.online)
+                      : kiosk.status === 'ONLINE' || kiosk.status === 'IN_SESSION' || kiosk.status === 'PRINTING';
+                    const effectivePaperRemaining =
+                      live && live.online && typeof live.paperRemaining === 'number'
+                        ? live.paperRemaining
+                        : kiosk.paperRemaining;
+                    const effectivePrinterStatus =
+                      live && live.online && live.printerStatus
+                        ? live.printerStatus
+                        : kiosk.printerStatus || 'READY';
+                    const effectiveCameraStatus =
+                      live && live.online && live.cameraStatus
+                        ? live.cameraStatus
+                        : kiosk.cameraStatus || 'READY';
+                    const screenMeta = formatKioskScreenLabel(
+                      live ? live.screen : effectiveOnline ? 'WELCOME' : 'OFFLINE'
+                    );
+                    const paperPct = Math.round((effectivePaperRemaining / (kiosk.paperRollCapacity || 400)) * 100);
+                    const isPaperLow = effectivePaperRemaining < 50;
 
                     return (
                       <div
@@ -2998,17 +3280,37 @@ export const PartnerPortal: React.FC = () => {
                           {/* Header card */}
                           <div className="flex items-start justify-between gap-2">
                             <div>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center flex-wrap gap-1.5">
                                 <span className="font-mono font-black text-xs px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
                                   {kiosk.code}
                                 </span>
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${kiosk.isLocked
-                                  ? 'bg-rose-500/10 text-rose-400 border border-rose-500/30'
-                                  : kiosk.status === 'ONLINE'
+                                {kiosk.isLocked ? (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/30">
+                                    DIKUNCI
+                                  </span>
+                                ) : live?.online ? (
+                                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                    LIVE · WS
+                                  </span>
+                                ) : (
+                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${effectiveOnline
                                     ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                                    : 'bg-amber-500/10 text-amber-400'
-                                  }`}>
-                                  {kiosk.isLocked ? 'DIKUNCI' : kiosk.status}
+                                    : 'bg-slate-800 text-slate-400 border border-slate-700'
+                                    }`}>
+                                    {effectiveOnline ? 'ONLINE' : 'OFFLINE'}
+                                  </span>
+                                )}
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                    screenMeta.tone === 'active'
+                                      ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'
+                                      : screenMeta.tone === 'idle'
+                                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                                      : 'bg-slate-800/80 text-slate-400 border-slate-700'
+                                  }`}
+                                >
+                                  {screenMeta.label}
                                 </span>
                               </div>
                               <h3 className="text-base font-bold text-white mt-1.5 leading-snug">{kiosk.name}</h3>
@@ -3059,7 +3361,7 @@ export const PartnerPortal: React.FC = () => {
                                 <div className="flex items-center justify-between text-xs">
                                   <span className="text-[11px] text-slate-400">Sisa Lembar:</span>
                                   <span className={`font-mono font-bold ${isPaperLow ? 'text-rose-400' : 'text-slate-200'}`}>
-                                    {kiosk.paperRemaining} / {kiosk.paperRollCapacity || 400} lbr ({paperPct}%)
+                                    {effectivePaperRemaining} / {kiosk.paperRollCapacity || 400} lbr ({paperPct}%)
                                   </span>
                                 </div>
                                 <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
@@ -3088,13 +3390,20 @@ export const PartnerPortal: React.FC = () => {
                           <div className="grid grid-cols-2 gap-2 mt-3 text-[11px]">
                             <div className="p-2 rounded-lg bg-slate-800/30">
                               <span className="text-slate-500 block text-[10px]">Printer</span>
-                              <span className="font-bold text-slate-200">{kiosk.printerStatus || 'READY'}</span>
+                              <span className="font-bold text-slate-200">{effectivePrinterStatus}</span>
                             </div>
                             <div className="p-2 rounded-lg bg-slate-800/30">
                               <span className="text-slate-500 block text-[10px]">Kamera</span>
-                              <span className="font-bold text-slate-200">{kiosk.cameraStatus || 'READY'}</span>
+                              <span className="font-bold text-slate-200">{effectiveCameraStatus}</span>
                             </div>
                           </div>
+
+                          {live?.errorSummary && live.errorSummary.trim() && (
+                            <div className="mt-3 p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 flex items-start gap-2">
+                              <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                              <span className="break-words">{live.errorSummary}</span>
+                            </div>
+                          )}
 
                           {kiosk.isLocked && kiosk.lockReason && (
                             <div className="mt-3 p-2 rounded-lg bg-rose-500/10 border border-rose-500/20 text-[11px] text-rose-300">
@@ -3110,7 +3419,7 @@ export const PartnerPortal: React.FC = () => {
                               <button
                                 onClick={() => {
                                   setPaperModalKiosk(kiosk);
-                                  setPaperInputSheets(String(kiosk.paperRemaining));
+                                  setPaperInputSheets(String(effectivePaperRemaining));
                                 }}
                                 className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold transition-all text-center"
                               >
@@ -3127,6 +3436,7 @@ export const PartnerPortal: React.FC = () => {
 
                             <button
                               onClick={() => {
+                                setLockForceNow(false);
                                 setLockKiosk(kiosk);
                                 setLockReason(kiosk.lockReason || 'Pemeliharaan berkala oleh Mitra');
                               }}
@@ -4227,7 +4537,10 @@ export const PartnerPortal: React.FC = () => {
               className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl relative"
             >
               <button
-                onClick={() => setLockKiosk(null)}
+                onClick={() => {
+                  setLockKiosk(null);
+                  setLockForceNow(false);
+                }}
                 className="absolute top-4 right-4 text-slate-400 hover:text-white"
               >
                 <X className="w-5 h-5" />
@@ -4242,18 +4555,31 @@ export const PartnerPortal: React.FC = () => {
 
               <div className="space-y-4">
                 {!lockKiosk.isLocked && (
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-400 uppercase mb-1">
-                      Alasan Pemeliharaan (Tampil di Layar Kiosk)
+                  <>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-400 uppercase mb-1">
+                        Alasan Pemeliharaan (Tampil di Layar Kiosk)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={lockReason}
+                        onChange={(e) => setLockReason(e.target.value)}
+                        placeholder="Pengisian ulang kertas / pemeliharaan berkala"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs focus:outline-none"
+                      />
+                    </div>
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/20 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={lockForceNow}
+                        onChange={(e) => setLockForceNow(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-600 bg-slate-950 text-rose-500 focus:ring-rose-500 cursor-pointer"
+                      />
+                      <span className="text-[11px] leading-snug text-rose-200">
+                        Paksa Kunci Sekarang (interupsi pelanggan aktif jika sedang berfoto)
+                      </span>
                     </label>
-                    <textarea
-                      rows={2}
-                      value={lockReason}
-                      onChange={(e) => setLockReason(e.target.value)}
-                      placeholder="Pengisian ulang kertas / pemeliharaan berkala"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs focus:outline-none"
-                    />
-                  </div>
+                  </>
                 )}
 
                 <button
