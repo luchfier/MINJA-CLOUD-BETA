@@ -260,4 +260,98 @@ describe('Stage 3 Partner Portal Backend Endpoints (100% Offline)', () => {
     expect(res.items[0].emailDeliveryStatus).toBe('SENT');
     expect(res.items[0].customerEmail).toBe('fan@example.com');
   });
+
+  it('4. PATCH /api/partner/profile menerima payload penuh ThermalReceiptSettingsTab (logoSize small/medium/large & dividerStyle stars)', async () => {
+    const partnerRecord: any = {
+      id: 'partner-a',
+      name: 'Mitra Alpha',
+      email: 'alpha@example.com',
+      phone: '08123456789',
+      revenueSharePct: 70,
+      receiptHeader: null,
+      receiptFooter: null,
+      receiptAddress: null,
+      receiptSocial: null,
+      receiptPolicy: null,
+      receiptPaperWidth: 58,
+      receiptConfig: null,
+      isActive: true,
+    };
+
+    const app = Fastify();
+    app.setErrorHandler(globalErrorHandler);
+    app.decorate('prisma', {
+      partner: {
+        findUnique: async ({ where }: any) =>
+          where.id === 'partner-a' ? { ...partnerRecord } : null,
+        update: async ({ where, data }: any) => {
+          if (where.id !== 'partner-a') throw new Error('Not found');
+          Object.assign(partnerRecord, data);
+          return { ...partnerRecord };
+        },
+      },
+    } as any);
+    await app.register(partnerRoutes);
+
+    const token = buildPartnerToken('partner-a');
+
+    for (const variant of [
+      { logoSize: 'medium', dividerStyle: 'dashed', paperWidth: 58 },
+      { logoSize: 'small', dividerStyle: 'stars', paperWidth: 80 },
+      { logoSize: 'large', dividerStyle: 'dotted', paperWidth: 80 },
+    ]) {
+      const res = await app.inject({
+        method: 'PATCH',
+        url: '/api/partner/profile',
+        headers: { Authorization: `Bearer ${token}` },
+        payload: {
+          receiptHeader: 'MINJA STUDIO CABANG BANDUNG',
+          receiptFooter: 'Terima kasih sudah berfoto!',
+          phone: '0812-0000-1111',
+          receiptAddress: 'Jl. Braga No. 10 Bandung',
+          receiptSocial: '@minja.bandung',
+          receiptPolicy: 'Komplain maksimal 10 menit.',
+          receiptPaperWidth: variant.paperWidth,
+          receiptConfig: {
+            logoUrl: null,
+            logoSize: variant.logoSize,
+            tagline: 'Capture Your Best Moments',
+            dividerStyle: variant.dividerStyle,
+            showLogo: true,
+            showHeader: true,
+            showTagline: true,
+            showBranch: true,
+            showAddress: true,
+            showPhone: true,
+            showSocial: true,
+            showOrderId: true,
+            showDateTime: true,
+            showCashier: true,
+            showKiosk: true,
+            showNote: true,
+            showItems: true,
+            showPayment: true,
+            showPassBox: true,
+            showQr: true,
+            showFooter: true,
+            showPolicy: true,
+            showWatermark: false,
+          },
+          // Pastikan field sensitif tidak dapat diubah sendiri oleh mitra
+          revenueSharePct: 99,
+        },
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.success).toBe(true);
+      expect(body.data.receiptPaperWidth).toBe(variant.paperWidth);
+      expect(body.data.receiptConfig.logoSize).toBe(variant.logoSize);
+      expect(body.data.receiptConfig.dividerStyle).toBe(variant.dividerStyle);
+      expect(body.data.receiptConfig.showWatermark).toBe(false);
+      expect(body.data.revenueSharePct).toBe(70);
+    }
+
+    await app.close();
+  });
 });

@@ -42,9 +42,15 @@ const updatePartnerSchema = z.object({
 
 const partnerReceiptConfigSchema = z.object({
   logoUrl: z.string().max(3_000_000).nullable().optional(),
-  logoSize: z.union([z.enum(['sm', 'md', 'lg']), z.number().int().min(16).max(240)]).optional(),
+  logoSize: z
+    .union([
+      z.enum(['small', 'medium', 'large', 'sm', 'md', 'lg']),
+      z.number().int().min(16).max(240),
+    ])
+    .nullable()
+    .optional(),
   tagline: z.string().max(200).nullable().optional(),
-  dividerStyle: z.enum(['dashed', 'dotted', 'solid', 'double']).optional(),
+  dividerStyle: z.enum(['dashed', 'dotted', 'solid', 'stars', 'double']).nullable().optional(),
   showLogo: z.boolean().optional(),
   showHeader: z.boolean().optional(),
   showTagline: z.boolean().optional(),

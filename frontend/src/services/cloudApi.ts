@@ -1001,7 +1001,14 @@ export class CloudApi {
       });
       if (res.ok) return await res.json();
       const err = await res.json().catch(() => ({}));
-      return errResponse('UPDATE_FAILED', err?.error?.message || 'Gagal menyimpan profil mitra.');
+      const firstIssue = err?.error?.details?.errors?.[0];
+      const detailSuffix = firstIssue?.field
+        ? ` (${firstIssue.field}: ${firstIssue.message || 'tidak valid'})`
+        : '';
+      return errResponse(
+        'UPDATE_FAILED',
+        `${err?.error?.message || 'Gagal menyimpan profil mitra.'}${detailSuffix}`
+      );
     } catch (e: any) {
       return errResponse('NETWORK_ERROR', e?.message || 'Koneksi gagal');
     }

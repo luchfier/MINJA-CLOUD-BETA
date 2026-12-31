@@ -3,9 +3,9 @@ import { QRCodeCanvas } from './QRCodeCanvas';
 
 export interface ThermalReceiptVisibilityConfig {
   logoUrl?: string | null;
-  logoSize?: 'small' | 'medium' | 'large';
+  logoSize?: 'small' | 'medium' | 'large' | 'sm' | 'md' | 'lg' | number;
   tagline?: string | null;
-  dividerStyle?: 'dashed' | 'dotted' | 'solid' | 'stars';
+  dividerStyle?: 'dashed' | 'dotted' | 'solid' | 'stars' | 'double';
   showLogo?: boolean;
   showHeader?: boolean;
   showTagline?: boolean;
@@ -90,7 +90,13 @@ export const ThermalReceiptDocument = React.forwardRef<HTMLDivElement, ThermalRe
     const showWatermark = cfg.showWatermark ?? true;
 
     const logoMaxWidth =
-      cfg.logoSize === 'small' ? '70px' : cfg.logoSize === 'large' ? '150px' : '100px';
+      typeof cfg.logoSize === 'number'
+        ? `${Math.max(40, Math.min(200, cfg.logoSize))}px`
+        : cfg.logoSize === 'small' || cfg.logoSize === 'sm'
+          ? '70px'
+          : cfg.logoSize === 'large' || cfg.logoSize === 'lg'
+            ? '150px'
+            : '100px';
 
     const renderDivider = () => {
       if (dividerStyle === 'dotted') {
@@ -98,6 +104,9 @@ export const ThermalReceiptDocument = React.forwardRef<HTMLDivElement, ThermalRe
       }
       if (dividerStyle === 'solid') {
         return <div className="tr-divider-solid my-2 border-b border-slate-900" />;
+      }
+      if (dividerStyle === 'double') {
+        return <div className="tr-divider-solid my-2 border-b-4 border-double border-slate-900" />;
       }
       if (dividerStyle === 'stars') {
         return (

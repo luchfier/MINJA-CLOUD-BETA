@@ -72,6 +72,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
   const [receiptShowWatermark, setReceiptShowWatermark] = useState(true);
 
   const [isSavingReceipt, setIsSavingReceipt] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isPrintingTest, setIsPrintingTest] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const simulatorPrintRef = useRef<HTMLDivElement | null>(null);
@@ -89,9 +90,23 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
       const cfg = (partnerInfo as any).receiptConfig;
       if (cfg) {
         if (cfg.logoUrl !== undefined) setReceiptLogo(cfg.logoUrl);
-        if (cfg.logoSize !== undefined) setReceiptLogoSize(cfg.logoSize);
-        if (cfg.tagline !== undefined) setReceiptTaglineInput(cfg.tagline);
-        if (cfg.dividerStyle !== undefined) setReceiptDividerStyle(cfg.dividerStyle);
+        if (cfg.logoSize !== undefined) {
+          const normalizedSize =
+            cfg.logoSize === 'small' || cfg.logoSize === 'sm'
+              ? 'small'
+              : cfg.logoSize === 'large' || cfg.logoSize === 'lg'
+                ? 'large'
+                : 'medium';
+          setReceiptLogoSize(normalizedSize);
+        }
+        if (cfg.tagline !== undefined) setReceiptTaglineInput(cfg.tagline || '');
+        if (cfg.dividerStyle !== undefined) {
+          const normalizedDivider =
+            cfg.dividerStyle === 'dotted' || cfg.dividerStyle === 'solid' || cfg.dividerStyle === 'stars'
+              ? cfg.dividerStyle
+              : 'dashed';
+          setReceiptDividerStyle(normalizedDivider);
+        }
         if (cfg.showLogo !== undefined) setReceiptShowLogo(cfg.showLogo);
         if (cfg.showHeader !== undefined) setReceiptShowHeader(cfg.showHeader);
         if (cfg.showTagline !== undefined) setReceiptShowTagline(cfg.showTagline);
@@ -213,6 +228,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
     e.preventDefault();
     if (!partnerToken) return;
     setIsSavingReceipt(true);
+    setSaveFeedback(null);
 
     try {
       const configObj = {
@@ -253,14 +269,26 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
       });
 
       if (res.success) {
-        setPartnerInfo(res.data);
-        localStorage.setItem('minja_partner_info', JSON.stringify(res.data));
-        showNotification('Format struk thermal kasir & simulator berhasil disimpan!');
+        const updatedProfile = res.data;
+        setPartnerInfo((prev) => {
+          const merged = prev ? { ...prev, ...updatedProfile } : updatedProfile;
+          try {
+            localStorage.setItem('minja_partner_info', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+        const okText = 'Format struk thermal kasir & simulator berhasil disimpan!';
+        setSaveFeedback({ type: 'success', text: okText });
+        showNotification(okText);
       } else {
-        showNotification(undefined, res.error?.message || 'Gagal menyimpan format struk.');
+        const errText = res.error?.message || 'Gagal menyimpan format struk.';
+        setSaveFeedback({ type: 'error', text: errText });
+        showNotification(undefined, errText);
       }
     } catch (e: any) {
-      showNotification(undefined, e?.message || 'Koneksi gagal');
+      const errText = e?.message || 'Koneksi gagal';
+      setSaveFeedback({ type: 'error', text: errText });
+      showNotification(undefined, errText);
     } finally {
       setIsSavingReceipt(false);
     }
@@ -479,6 +507,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                   </div>
                   <input
                     type="text"
+                    maxLength={300}
                     value={receiptHeaderInput}
                     onChange={(e) => setReceiptHeaderInput(e.target.value)}
                     placeholder="MINJA PHOTOBOOTH - CABANG ATRIUM"
@@ -503,6 +532,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                   </div>
                   <input
                     type="text"
+                    maxLength={200}
                     value={receiptTaglineInput}
                     onChange={(e) => setReceiptTaglineInput(e.target.value)}
                     placeholder="Capture Your Best Moments Instant Studio"
@@ -527,6 +557,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                   </div>
                   <input
                     type="text"
+                    maxLength={300}
                     value={receiptAddressInput}
                     onChange={(e) => setReceiptAddressInput(e.target.value)}
                     placeholder="Lantai 2, Main Atrium Pondok Indah Mall, Jakarta Selatan"
@@ -551,6 +582,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                   </div>
                   <input
                     type="text"
+                    maxLength={40}
                     value={partnerPhoneInput}
                     onChange={(e) => setPartnerPhoneInput(e.target.value)}
                     placeholder="0812-3456-7890"
@@ -575,6 +607,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                   </div>
                   <input
                     type="text"
+                    maxLength={120}
                     value={receiptSocialInput}
                     onChange={(e) => setReceiptSocialInput(e.target.value)}
                     placeholder="@minja.photobooth"
@@ -710,6 +743,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                   </label>
                   <textarea
                     rows={2}
+                    maxLength={400}
                     value={receiptFooterInput}
                     onChange={(e) => setReceiptFooterInput(e.target.value)}
                     placeholder="Terima kasih telah berfoto bersama kami! Tag foto seru kamu di Instagram."
@@ -723,6 +757,7 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                   </label>
                   <textarea
                     rows={2}
+                    maxLength={500}
                     value={receiptPolicyInput}
                     onChange={(e) => setReceiptPolicyInput(e.target.value)}
                     placeholder="Komplain hasil cetak fisik wajib menyertakan struk ini maksimal 10 menit setelah sesi selesai."
@@ -731,6 +766,18 @@ export const ThermalReceiptSettingsTab: React.FC<ThermalReceiptSettingsTabProps>
                 </div>
               </div>
             </div>
+
+            {saveFeedback && (
+              <div
+                className={`p-3 rounded-xl border text-xs font-semibold ${
+                  saveFeedback.type === 'success'
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                }`}
+              >
+                {saveFeedback.text}
+              </div>
+            )}
 
             {/* Submit Button */}
             <button
