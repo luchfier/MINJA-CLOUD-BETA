@@ -130,6 +130,7 @@ export function usePortalRealtime(options: UsePortalRealtimeOptions): UsePortalR
   useEffect(() => {
     let isCancelled = false;
     let stoppedByAuth = false;
+    let invalidTicketRetried = false;
     reconnectAttemptRef.current = 0;
 
     const clearReconnectTimer = () => {
@@ -224,6 +225,7 @@ export function usePortalRealtime(options: UsePortalRealtimeOptions): UsePortalR
           return;
         }
         reconnectAttemptRef.current = 0;
+        invalidTicketRetried = false;
         setWsStatus('connected');
       };
 
@@ -289,12 +291,20 @@ export function usePortalRealtime(options: UsePortalRealtimeOptions): UsePortalR
       };
 
       ws.onclose = (event) => {
-        if (wsRef.current === ws) {
+        const wasActive = wsRef.current === ws;
+        if (wasActive) {
           wsRef.current = null;
         }
-        if (isCancelled) return;
+        if (isCancelled || !wasActive) return;
         setWsStatus('disconnected');
+        setLiveBoothsById({});
         if (event.code === 4001) {
+          const reason = String(event.reason || '').toUpperCase();
+          if (reason === 'INVALID_TICKET' && !invalidTicketRetried) {
+            invalidTicketRetried = true;
+            scheduleReconnect();
+            return;
+          }
           stoppedByAuth = true;
           return;
         }

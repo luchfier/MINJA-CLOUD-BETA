@@ -67,15 +67,16 @@ export const FleetTab: React.FC<FleetTabProps> = ({
   const q = fleetSearch.trim().toLowerCase();
   const relevantKiosks = baseKiosks.filter((k) => {
     const partnerName = partners.find((p) => p.id === k.partnerId)?.name || 'Pusat Minja';
-    const isWsOnline = Boolean(liveBoothsById?.[k.id]?.online);
+    const live = liveBoothsById?.[k.id];
+    const effectiveOnline = live
+      ? Boolean(live.online)
+      : ['ONLINE', 'IN_SESSION', 'PRINTING'].includes(k.status);
+    const effectiveOffline = live ? !live.online : k.status === 'OFFLINE';
     if (fleetStatusFilter === 'LOCKED' && !(k.isLocked || k.status === 'MAINTENANCE')) return false;
-    if (
-      fleetStatusFilter === 'ONLINE' &&
-      (k.isLocked || (!isWsOnline && !['ONLINE', 'IN_SESSION', 'PRINTING'].includes(k.status)))
-    ) {
+    if (fleetStatusFilter === 'ONLINE' && (k.isLocked || !effectiveOnline)) {
       return false;
     }
-    if (fleetStatusFilter === 'OFFLINE' && (k.isLocked || isWsOnline || k.status !== 'OFFLINE')) {
+    if (fleetStatusFilter === 'OFFLINE' && (k.isLocked || !effectiveOffline)) {
       return false;
     }
     if (q) {

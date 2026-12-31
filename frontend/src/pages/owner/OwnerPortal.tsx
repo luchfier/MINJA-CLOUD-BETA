@@ -965,7 +965,7 @@ export const OwnerPortal: React.FC = () => {
 
   const handleLogsSnapshot = useCallback((snap: BoothLogsSnapshotEvent) => {
     if (!activeLogKioskIdRef.current || snap.kioskId !== activeLogKioskIdRef.current) return;
-    if (activeLogRequestIdRef.current && snap.requestId !== activeLogRequestIdRef.current) return;
+    if (!activeLogRequestIdRef.current || snap.requestId !== activeLogRequestIdRef.current) return;
     setLogSnapshot(snap);
     setIsFetchingLogs(false);
   }, []);
@@ -1772,6 +1772,19 @@ export const OwnerPortal: React.FC = () => {
   // ==========================================
   // NAVIGATION MENU DEFINITION (5 TABS)
   // ==========================================
+  // Helper Status Counts (realtime WS state takes precedence when present)
+  const isKioskEffectivelyOnline = (k: KioskItem) => {
+    const live = liveBoothsById[k.id];
+    return live ? Boolean(live.online) : ['ONLINE', 'IN_SESSION', 'PRINTING'].includes(k.status);
+  };
+  const isKioskEffectivelyOffline = (k: KioskItem) => {
+    const live = liveBoothsById[k.id];
+    return live ? !live.online : k.status === 'OFFLINE';
+  };
+  const onlineKiosksCount = kiosks.filter(isKioskEffectivelyOnline).length;
+  const lockedKiosksCount = kiosks.filter((k) => k.isLocked || k.status === 'MAINTENANCE').length;
+  const offlineKiosksCount = kiosks.filter(isKioskEffectivelyOffline).length;
+
   const navTabs = [
     {
       group: 'RINGKASAN & BISNIS',
@@ -1788,13 +1801,7 @@ export const OwnerPortal: React.FC = () => {
           id: 'fleet' as const,
           label: 'Booth',
           icon: Monitor,
-          badge: kiosks.filter(
-            (k) =>
-              Boolean(liveBoothsById[k.id]?.online) ||
-              k.status === 'ONLINE' ||
-              k.status === 'IN_SESSION' ||
-              k.status === 'PRINTING'
-          ).length,
+          badge: onlineKiosksCount,
         },
       ],
     },
@@ -1811,19 +1818,6 @@ export const OwnerPortal: React.FC = () => {
       ],
     },
   ];
-
-  // Helper Status Counts (merge realtime WS presence)
-  const onlineKiosksCount = kiosks.filter(
-    (k) =>
-      Boolean(liveBoothsById[k.id]?.online) ||
-      k.status === 'ONLINE' ||
-      k.status === 'IN_SESSION' ||
-      k.status === 'PRINTING'
-  ).length;
-  const lockedKiosksCount = kiosks.filter((k) => k.isLocked || k.status === 'MAINTENANCE').length;
-  const offlineKiosksCount = kiosks.filter(
-    (k) => !liveBoothsById[k.id]?.online && k.status === 'OFFLINE'
-  ).length;
 
   const wsBadgeMeta =
     wsStatus === 'connected'

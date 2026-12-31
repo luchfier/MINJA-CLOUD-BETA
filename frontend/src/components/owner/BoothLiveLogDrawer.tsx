@@ -161,6 +161,7 @@ export const BoothLiveLogDrawer: React.FC<BoothLiveLogDrawerProps> = ({
   const isStreamingRef = useRef(isStreaming);
   const kioskIdRef = useRef<string | null>(kiosk?.id ?? null);
   const onStopStreamRef = useRef(onStopStream);
+  const lastFilterResetKioskRef = useRef<string | null>(null);
   const autoFetchedKioskRef = useRef<string | null>(null);
   const listBottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -204,29 +205,36 @@ export const BoothLiveLogDrawer: React.FC<BoothLiveLogDrawerProps> = ({
     });
   }, [kiosk, wsConnected, onFetchLogs, levelFilter, categoryFilter, searchInput]);
 
-  // Reset UI filters & auto-load initial snapshot once when opened for an online booth
+  // Reset UI filters only when drawer closes or switches to a different booth (never on WS reconnect)
   useEffect(() => {
     if (!isOpen || !kiosk) {
+      lastFilterResetKioskRef.current = null;
       autoFetchedKioskRef.current = null;
       setExpandedStacks({});
       setKeepaliveHint(null);
       return;
     }
-    if (autoFetchedKioskRef.current !== kiosk.id) {
+    if (lastFilterResetKioskRef.current !== kiosk.id) {
+      lastFilterResetKioskRef.current = kiosk.id;
       setLevelFilter('ALL');
       setCategoryFilter('ALL');
       setSearchInput('');
       setExpandedStacks({});
-      if (wsConnected && liveState?.online) {
-        autoFetchedKioskRef.current = kiosk.id;
-        const reqId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        onFetchLogs({
-          kioskId: kiosk.id,
-          requestId: reqId,
-          limit: 100,
-        });
-      }
+      setKeepaliveHint(null);
     }
+  }, [isOpen, kiosk?.id]);
+
+  // Auto-load initial snapshot once when opened for an online booth
+  useEffect(() => {
+    if (!isOpen || !kiosk || !wsConnected || !liveState?.online) return;
+    if (autoFetchedKioskRef.current === kiosk.id) return;
+    autoFetchedKioskRef.current = kiosk.id;
+    const reqId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    onFetchLogs({
+      kioskId: kiosk.id,
+      requestId: reqId,
+      limit: 100,
+    });
   }, [isOpen, kiosk, wsConnected, liveState?.online, onFetchLogs]);
 
   // Auto-clear keepalive confirmation text
@@ -236,12 +244,12 @@ export const BoothLiveLogDrawer: React.FC<BoothLiveLogDrawerProps> = ({
     return () => clearTimeout(t);
   }, [keepaliveHint]);
 
-  // Scroll softly to latest streamed entry while streaming
+  // Scroll softly to latest streamed entry while streaming (depend on streamLines ref, not length capped at 300)
   useEffect(() => {
     if (isStreaming && streamLines.length > 0) {
       listBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [isStreaming, streamLines.length]);
+  }, [isStreaming, streamLines]);
 
   const handleClose = useCallback(() => {
     if (isStreamingRef.current && kioskIdRef.current) {
@@ -261,6 +269,12 @@ export const BoothLiveLogDrawer: React.FC<BoothLiveLogDrawerProps> = ({
   }, [isOpen, handleClose]);
 
   const snapshotEntries = snapshot?.entries ?? [];
+  const filteredSnapshotEntries = useMemo(() => {
+    return snapshotEntries.filter(
+      (entry) => Boolean(entry) && matchesClientFilter(entry, levelFilter, categoryFilter, searchInput)
+    );
+  }, [snapshotEntries, levelFilter, categoryFilter, searchInput]);
+
   const filteredStreamLines = useMemo(() => {
     const snapshotIds = new Set(snapshotEntries.map((e) => e.id).filter(Boolean));
     return streamLines.filter((entry) => {
@@ -271,8 +285,8 @@ export const BoothLiveLogDrawer: React.FC<BoothLiveLogDrawerProps> = ({
   }, [snapshotEntries, streamLines, levelFilter, categoryFilter, searchInput]);
 
   const allDisplayedForExport = useMemo(() => {
-    return [...snapshotEntries, ...filteredStreamLines];
-  }, [snapshotEntries, filteredStreamLines]);
+    return [...filteredSnapshotEntries, ...filteredStreamLines];
+  }, [filteredSnapshotEntries, filteredStreamLines]);
 
   const handleToggleStream = () => {
     if (!kiosk) return;
@@ -568,19 +582,25 @@ export const BoothLiveLogDrawer: React.FC<BoothLiveLogDrawerProps> = ({
               <RefreshCw className="w-5 h-5 animate-spin text-indigo-400" />
               <span className="text-xs font-sans">Menarik snapshot log langsung dari SSD booth...</span>
             </div>
-          ) : snapshotEntries.length === 0 && filteredStreamLines.length === 0 ? (
+          ) : filteredSnapshotEntries.length === 0 && filteredStreamLines.length === 0 ? (
             <div className="py-16 text-center text-slate-500 space-y-1 font-sans">
               <Terminal className="w-7 h-7 mx-auto text-slate-700 mb-2" />
-              <p className="text-xs font-semibold text-slate-400">Belum ada entri log yang ditampilkan</p>
+              <p className="text-xs font-semibold text-slate-400">
+                {snapshotEntries.length > 0 || streamLines.length > 0
+                  ? 'Tidak ada entri log yang cocok dengan filter aktif'
+                  : 'Belum ada entri log yang ditampilkan'}
+              </p>
               <p className="text-[11px]">
-                {isBoothOnline
+                {snapshotEntries.length > 0 || streamLines.length > 0
+                  ? 'Ubah filter level/kategori/pencarian atau klik "Muat Ulang Snapshot".'
+                  : isBoothOnline
                   ? 'Klik "Muat Ulang Snapshot" atau "Mulai Live Stream" untuk memeriksa log booth.'
                   : 'Booth sedang offline — log hanya dapat ditarik saat booth terhubung via WebSocket.'}
               </p>
             </div>
           ) : (
             <>
-              {snapshotEntries.map((entry, idx) => {
+              {filteredSnapshotEntries.map((entry, idx) => {
                 const rowKey = entry.id || `snap_${idx}`;
                 const hasStack = Boolean(entry.stack && entry.stack.trim());
                 const isExpanded = Boolean(expandedStacks[rowKey]);
@@ -725,8 +745,13 @@ export const BoothLiveLogDrawer: React.FC<BoothLiveLogDrawerProps> = ({
         {/* Footer */}
         <div className="px-4 py-2.5 bg-slate-900/80 border-t border-slate-800 flex items-center justify-between text-[10px] text-slate-400 shrink-0">
           <span>
-            Snapshot: <strong className="text-slate-200">{snapshotEntries.length}</strong> • Live RAM:{' '}
-            <strong className="text-slate-200">{streamLines.length}</strong> (maks 300)
+            Snapshot:{' '}
+            <strong className="text-slate-200">
+              {filteredSnapshotEntries.length === snapshotEntries.length
+                ? snapshotEntries.length
+                : `${filteredSnapshotEntries.length}/${snapshotEntries.length}`}
+            </strong>{' '}
+            • Live RAM: <strong className="text-slate-200">{streamLines.length}</strong> (maks 300)
           </span>
           <span className="font-mono text-slate-500">ESC untuk tutup</span>
         </div>
