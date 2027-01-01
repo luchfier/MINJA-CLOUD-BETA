@@ -1,6 +1,6 @@
 {
   "name": "minja-cloud-platform",
-  "version": "0.8.0-beta.1",
+  "version": "0.9.0",
   "private": true,
   "description": "Minja Cloud Platform — Central Fleet Management, Owner, Partner, Operator, and Mobile Web Gallery",
   "type": "module",

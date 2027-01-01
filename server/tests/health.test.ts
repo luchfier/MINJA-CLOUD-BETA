@@ -42,7 +42,7 @@ describe('System Health Check', () => {
     expect(body.success).toBe(true);
     expect(body.data).toBeDefined();
     expect(body.data.status).toBeDefined();
-    expect(SERVER_PKG_VERSION).toBe('0.8.0-beta.1');
+    expect(SERVER_PKG_VERSION).toBe('0.9.0');
     expect(body.data.version).toBe(SERVER_PKG_VERSION);
     expect(body.data.uptime).toBeTypeOf('number');
     expect(body.data.database).toBeDefined();

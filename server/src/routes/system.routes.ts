@@ -15,7 +15,7 @@ function readServerPackageVersion(): string {
   } catch {
     // Fallback aman bila file tidak dapat dibaca
   }
-  return '0.8.0-beta.1';
+  return '0.9.0';
 }
 
 const APP_VERSION = readServerPackageVersion();

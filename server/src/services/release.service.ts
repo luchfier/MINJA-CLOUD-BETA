@@ -45,7 +45,7 @@ function readCloudServerVersion(): string {
   } catch {
     // fallback aman
   }
-  return '0.8.0-beta.1';
+  return '0.9.0';
 }
 
 const CLOUD_SERVER_VERSION = readCloudServerVersion();

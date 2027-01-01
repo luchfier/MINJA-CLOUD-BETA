@@ -11,7 +11,7 @@ function readCloudFrontendVersion(): string {
       return parsed.version.trim();
     }
   } catch {}
-  return '0.8.0-beta.1';
+  return '0.9.0';
 }
 
 // Vite configuration for Minja Cloud Web Portals (Owner, Partner, Operator, Gallery)
