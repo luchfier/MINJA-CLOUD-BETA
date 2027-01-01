@@ -193,4 +193,40 @@ describe('Kiosk OTA Release Endpoints (Zero-Egress RAM Cache + Private R2 Bucket
 
     await app.close();
   });
+
+  it('coalesces concurrent R2 cache-miss reads into 1 R2 GET and rejects unsafe r2Key traversal', async () => {
+    let r2Calls = 0;
+    const svc = new ReleaseService();
+    svc.setProviderForTesting({
+      async fetchManifestJson() {
+        r2Calls += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        return JSON.stringify(SAMPLE_MANIFEST);
+      },
+      async createPresignedDownloadUrl() {
+        return 'https://r2.example.com/signed';
+      },
+    });
+
+    const [a, b, c] = await Promise.all([
+      svc.getLatestRelease('stable'),
+      svc.getLatestRelease('stable'),
+      svc.getLatestRelease('stable'),
+    ]);
+    expect(r2Calls).toBe(1);
+    expect(a.manifest?.version).toBe('0.8.0-beta.2');
+    expect(b.manifest?.version).toBe('0.8.0-beta.2');
+    expect(c.manifest?.version).toBe('0.8.0-beta.2');
+
+    // Reject path traversal in r2Key
+    svc.setProviderForTesting({
+      async fetchManifestJson() {
+        return JSON.stringify({ ...SAMPLE_MANIFEST, r2Key: 'releases/stable/../evil.exe' });
+      },
+      async createPresignedDownloadUrl() {
+        return 'https://r2.example.com/signed';
+      },
+    });
+    await expect(svc.getLatestRelease('stable')).rejects.toThrow(/tidak valid/i);
+  });
 });

@@ -1,6 +1,7 @@
 // src/services/release.service.ts
 // Layanan Rilis OTA Kiosk Zero-Egress (100% R2 + RAM Cache 60 Detik — 0 Query Supabase/Prisma)
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -32,6 +33,7 @@ export interface ReleaseStorageProvider {
 const MANIFEST_CACHE_TTL_MS = 60_000;
 const PRESIGNED_DOWNLOAD_TTL_SECONDS = 600;
 const VALID_CHANNELS = new Set<ReleaseChannel>(['stable', 'beta']);
+const SAFE_R2_KEY_REGEX = /^releases\/(stable|beta)\/[A-Za-z0-9._+-]+\.exe$/;
 
 function readCloudServerVersion(): string {
   try {
@@ -50,6 +52,7 @@ const CLOUD_SERVER_VERSION = readCloudServerVersion();
 
 export class ReleaseService {
   private cache = new Map<ReleaseChannel, { manifest: KioskReleaseManifest | null; fetchedAtMs: number }>();
+  private inFlightFetches = new Map<ReleaseChannel, Promise<KioskReleaseManifest | null>>();
   private customProvider: ReleaseStorageProvider | null = null;
   private s3Client: S3Client | null = null;
   private s3ClientFingerprint = '';
@@ -81,19 +84,23 @@ export class ReleaseService {
   public invalidateCache(channel?: ReleaseChannel): void {
     if (channel) {
       this.cache.delete(channel);
+      this.inFlightFetches.delete(channel);
     } else {
       this.cache.clear();
+      this.inFlightFetches.clear();
     }
   }
 
   public setProviderForTesting(provider: ReleaseStorageProvider): void {
     this.customProvider = provider;
     this.cache.clear();
+    this.inFlightFetches.clear();
   }
 
   public resetProviderForTesting(): void {
     this.customProvider = null;
     this.cache.clear();
+    this.inFlightFetches.clear();
   }
 
   private getOrCreateS3Client(): S3Client {
@@ -116,7 +123,8 @@ export class ReleaseService {
       );
     }
 
-    const fingerprint = `${endpoint}|${accessKeyId}|${region}`;
+    const secretHash = crypto.createHash('sha256').update(secretAccessKey).digest('hex').slice(0, 16);
+    const fingerprint = `${endpoint}|${accessKeyId}|${secretHash}|${region}`;
     if (!this.s3Client || this.s3ClientFingerprint !== fingerprint) {
       this.s3Client = new S3Client({
         region,
@@ -182,7 +190,9 @@ export class ReleaseService {
       !parsed.version.trim() ||
       typeof parsed.r2Key !== 'string' ||
       !parsed.r2Key.startsWith(`releases/${expectedChannel}/`) ||
-      typeof parsed.sizeBytes !== 'number' ||
+      parsed.r2Key.includes('..') ||
+      !SAFE_R2_KEY_REGEX.test(parsed.r2Key.trim()) ||
+      !Number.isSafeInteger(parsed.sizeBytes) ||
       parsed.sizeBytes <= 0 ||
       typeof parsed.sha512 !== 'string' ||
       typeof parsed.signature !== 'string'
@@ -223,18 +233,38 @@ export class ReleaseService {
       };
     }
 
+    const existingInFlight = this.inFlightFetches.get(channel);
+    if (existingInFlight) {
+      const manifest = await existingInFlight;
+      return {
+        cloudVersion: this.getCloudVersion(),
+        channel,
+        manifest,
+      };
+    }
+
     const bucket = this.getReleaseBucketName();
     const manifestKey = `releases/${channel}/latest.json`;
-    const raw = await this.getProvider().fetchManifestJson(bucket, manifestKey);
-    const manifest = raw ? this.parseManifest(raw, channel) : null;
+    const fetchPromise = (async () => {
+      const raw = await this.getProvider().fetchManifestJson(bucket, manifestKey);
+      const parsedManifest = raw ? this.parseManifest(raw, channel) : null;
+      this.cache.set(channel, { manifest: parsedManifest, fetchedAtMs: Date.now() });
+      return parsedManifest;
+    })();
 
-    this.cache.set(channel, { manifest, fetchedAtMs: now });
-
-    return {
-      cloudVersion: this.getCloudVersion(),
-      channel,
-      manifest,
-    };
+    this.inFlightFetches.set(channel, fetchPromise);
+    try {
+      const manifest = await fetchPromise;
+      return {
+        cloudVersion: this.getCloudVersion(),
+        channel,
+        manifest,
+      };
+    } finally {
+      if (this.inFlightFetches.get(channel) === fetchPromise) {
+        this.inFlightFetches.delete(channel);
+      }
+    }
   }
 
   public async createReleaseDownloadUrl(
