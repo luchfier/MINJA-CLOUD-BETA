@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { KioskService } from '../services/kiosk.service.js';
 import { storageService } from '../services/storage.service.js';
+import { releaseService } from '../services/release.service.js';
 import { requireAdminAuth, requireBoothAuth } from '../middleware/auth.middleware.js';
 import { createRateLimiter } from '../middleware/rateLimit.middleware.js';
 import { sendSuccess } from '../middleware/error.middleware.js';
@@ -215,6 +216,45 @@ export async function kioskRoutes(app: FastifyInstance): Promise<void> {
         uploadUrls,
         expiresInSeconds: 600,
       });
+    }
+  );
+
+  const releaseCheckRateLimiter = createRateLimiter({
+    max: 30,
+    timeWindowMs: 60_000,
+    keyPrefix: 'kiosk-release',
+  });
+
+  /**
+   * GET /api/kiosk/release/latest?channel=stable|beta
+   * Mengembalikan manifest rilis tertandatangani Ed25519 dari R2 (RAM cache 60 dtk, 0 query Supabase)
+   */
+  app.get(
+    '/api/kiosk/release/latest',
+    { preHandler: [releaseCheckRateLimiter, requireBoothAuth] },
+    async (request, reply) => {
+      const query = (request.query || {}) as { channel?: string };
+      const data = await releaseService.getLatestRelease(query.channel || 'stable');
+      sendSuccess(reply, data);
+    }
+  );
+
+  /**
+   * POST /api/kiosk/release/download-url
+   * Menerbitkan Presigned GET URL 10 menit langsung ke bucket R2 privat rilis (0 bandwidth VPS)
+   */
+  app.post(
+    '/api/kiosk/release/download-url',
+    { preHandler: [releaseCheckRateLimiter, requireBoothAuth] },
+    async (request, reply) => {
+      const body = z
+        .object({
+          channel: z.enum(['stable', 'beta']).default('stable'),
+          version: z.string().trim().min(1).max(64),
+        })
+        .parse(request.body || {});
+      const data = await releaseService.createReleaseDownloadUrl(body.channel, body.version);
+      sendSuccess(reply, data);
     }
   );
 

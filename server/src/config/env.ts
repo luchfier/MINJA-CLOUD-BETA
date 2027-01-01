@@ -33,11 +33,12 @@ const envSchema = z.object({
   RESEND_API_KEY: z.string().default(''),
   RESEND_FROM: z.string().default('Minja Photobooth <onboarding@resend.dev>'),
 
-  // Cloudflare R2 / AWS S3 Object Storage (Galeri Publik 48 Jam)
+  // Cloudflare R2 / AWS S3 Object Storage (Galeri Publik 48 Jam & Bucket Privat Rilis OTA)
   S3_ENDPOINT: z.string().default(''),
   S3_ACCESS_KEY: z.string().default(''),
   S3_SECRET_KEY: z.string().default(''),
   S3_BUCKET_NAME: z.string().default('minjaphotobooth'),
+  R2_RELEASE_BUCKET_NAME: z.string().default(''),
   S3_REGION: z.string().default('auto'),
 
   // Digital Gallery Public Domain & Private R2 Signed URLs

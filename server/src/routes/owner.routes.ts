@@ -8,6 +8,8 @@ import { formatWibDateYmd, parseSafeInt } from '../utils/date.util.js';
 import { VoucherService } from '../services/voucher.service.js';
 import { TransactionEngineService } from '../services/transactionEngine.service.js';
 import { DokuService } from '../services/doku.service.js';
+import { releaseService } from '../services/release.service.js';
+import { realtimeHub } from '../services/realtimeHub.service.js';
 import { requireAdminAuth } from '../middleware/auth.middleware.js';
 
 export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
@@ -360,6 +362,35 @@ export const ownerRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       return reply.send({
         success: true,
         data: result,
+      });
+    }
+  );
+
+  // 15. POST /api/owner/releases/notify
+  // Hapus cache RAM manifest OTA segera & kirim notifikasi ringan UPDATE_AVAILABLE via WS VPS (0 egress Supabase)
+  app.post(
+    '/api/owner/releases/notify',
+    { preHandler: [requireAdminAuth] },
+    async (req, reply) => {
+      const body = z
+        .object({
+          channel: z.enum(['stable', 'beta']).default('stable'),
+          version: z.string().trim().max(64).optional(),
+        })
+        .parse(req.body || {});
+      releaseService.invalidateCache(body.channel);
+      const notifiedBooths = realtimeHub.broadcastReleaseNotice({
+        channel: body.channel,
+        version: body.version,
+      });
+      return reply.send({
+        success: true,
+        data: {
+          channel: body.channel,
+          version: body.version || null,
+          cacheInvalidated: true,
+          notifiedBooths,
+        },
       });
     }
   );

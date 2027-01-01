@@ -1166,6 +1166,25 @@ export class RealtimeHubService {
     });
   }
 
+  /**
+   * Menyiarkan notifikasi ringan UPDATE_AVAILABLE ke seluruh booth online di RAM VPS (0 egress Supabase).
+   */
+  public broadcastReleaseNotice(payload: { channel: 'stable' | 'beta'; version?: string }): number {
+    let notifiedCount = 0;
+    const msg = {
+      type: 'UPDATE_AVAILABLE',
+      channel: payload.channel,
+      version: payload.version || null,
+      timestamp: new Date().toISOString(),
+    };
+    for (const [, state] of this.boothSockets.entries()) {
+      if (this.safeSend(state.socket, msg, true)) {
+        notifiedCount += 1;
+      }
+    }
+    return notifiedCount;
+  }
+
   // ---------------------------------------------------------------------------
   // Zombie Reaper & Clean Shutdown
   // ---------------------------------------------------------------------------
