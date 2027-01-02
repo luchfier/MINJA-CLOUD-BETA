@@ -652,6 +652,22 @@ export const PartnerPassesTab: React.FC<PartnerPassesTabProps> = ({
         })()}
       </div>
 
+      <PassDetailModal
+        selectedPassDetail={selectedPassDetail}
+        onClose={() => setSelectedPassDetail(null)}
+        onRequestDelete={(pass) => setPassToDelete(pass)}
+        onRequestRevoke={(pass) => {
+          setPassToRevoke(pass);
+          setRevokeReason('');
+        }}
+        onRequestExtend={(pass) => {
+          setPassToExtend(pass);
+          setExtendHours(24);
+        }}
+        onOpenReceipt={onOpenPassReceipt}
+        showNotification={showNotification}
+      />
+
       <PartnerPassActionModals
         myKiosks={myKiosks}
         showCreatePassModal={showCreatePassModal}
@@ -688,22 +704,6 @@ export const PartnerPassesTab: React.FC<PartnerPassesTabProps> = ({
         isExtendingPass={isExtendingPass}
         onCloseExtendPass={() => setPassToExtend(null)}
         onExtendPass={handleExtendPass}
-      />
-
-      <PassDetailModal
-        selectedPassDetail={selectedPassDetail}
-        onClose={() => setSelectedPassDetail(null)}
-        onRequestDelete={(pass) => setPassToDelete(pass)}
-        onRequestRevoke={(pass) => {
-          setPassToRevoke(pass);
-          setRevokeReason('');
-        }}
-        onRequestExtend={(pass) => {
-          setPassToExtend(pass);
-          setExtendHours(24);
-        }}
-        onOpenReceipt={onOpenPassReceipt}
-        showNotification={showNotification}
       />
     </div>
   );

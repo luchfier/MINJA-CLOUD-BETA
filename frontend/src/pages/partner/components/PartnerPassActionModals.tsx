@@ -327,7 +327,7 @@ export const PartnerPassActionModals: React.FC<PartnerPassActionModalsProps> = (
       {/* MODAL 12: KONFIRMASI HAPUS KODE PASS */}
       <AnimatePresence>
         {passToDelete && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <div className="fixed inset-0 z-[55] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -410,7 +410,7 @@ export const PartnerPassActionModals: React.FC<PartnerPassActionModalsProps> = (
       {/* MODAL 13: KONFIRMASI BATALKAN KODE PASS */}
       <AnimatePresence>
         {passToRevoke && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <div className="fixed inset-0 z-[55] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -489,7 +489,7 @@ export const PartnerPassActionModals: React.FC<PartnerPassActionModalsProps> = (
       {/* MODAL 14: PERPANJANG MASA BERLAKU KODE PASS */}
       <AnimatePresence>
         {passToExtend && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <div className="fixed inset-0 z-[55] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}

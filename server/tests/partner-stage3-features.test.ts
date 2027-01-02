@@ -1,6 +1,8 @@
 // tests/partner-stage3-features.test.ts
 // Verifikasi Tahap 3 (/gaskanpertahap): Edit Voucher Partner, Resend Email Sesi Partner & customerEmail (100% Offline)
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, beforeEach } from 'vitest';
 import Fastify from 'fastify';
 import { reloadEnv } from '../src/config/env.js';
@@ -353,5 +355,28 @@ describe('Stage 3 Partner Portal Backend Endpoints (100% Offline)', () => {
     }
 
     await app.close();
+  });
+
+  it('5. PartnerPassesTab merender PassDetailModal sebelum PartnerPassActionModals dengan z-[55] agar dialog konfirmasi Hapus/Batalkan/Perpanjang tidak tertutup', () => {
+    const passesTabPath = path.resolve(
+      process.cwd(),
+      '../frontend/src/pages/partner/tabs/PartnerPassesTab.tsx'
+    );
+    const actionModalsPath = path.resolve(
+      process.cwd(),
+      '../frontend/src/pages/partner/components/PartnerPassActionModals.tsx'
+    );
+    const passesTabSrc = fs.readFileSync(passesTabPath, 'utf8');
+    const actionModalsSrc = fs.readFileSync(actionModalsPath, 'utf8');
+
+    const detailIdx = passesTabSrc.indexOf('<PassDetailModal');
+    const actionsIdx = passesTabSrc.indexOf('<PartnerPassActionModals');
+    expect(detailIdx).toBeGreaterThan(-1);
+    expect(actionsIdx).toBeGreaterThan(-1);
+    expect(detailIdx).toBeLessThan(actionsIdx);
+
+    // Delete, Revoke, dan Extend confirmation overlays harus berada di z-[55] di atas PassDetailModal (z-50)
+    const z55Matches = actionModalsSrc.match(/fixed inset-0 z-\[55\]/g) || [];
+    expect(z55Matches.length).toBe(3);
   });
 });
